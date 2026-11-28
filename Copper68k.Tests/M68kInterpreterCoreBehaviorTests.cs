@@ -452,6 +452,39 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		Assert.Equal(0x100Au, cpu.State.ProgramCounter);
 	}
 
+	[Theory]
+	[InlineData(0)]
+	[InlineData(1)]
+	[InlineData(2)]
+	public void WordDisplacementTestRefillsBeforeTheBranchAfterAWaitedOperand(int dispatch)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedWordReadAddress = 0x2008,
+			DelayedWordReadCycles = 10
+		};
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x4A6C, 8, 0x6740, 0x4E71));
+		Write(bus.Memory, 0x2008, Words(0x3000));
+		using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+		cpu.Reset(0x1000, 0x8000);
+		cpu.State.A[4] = 0x2000;
+		cpu.State.StatusRegister = 0x2000;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var phases = bus.CpuBusPhases;
+		Assert.Equal(new uint[] { 0x1008, 0x2008, 0x100A }, phases.Select(phase => phase.Address));
+		Assert.Equal(M68kBusAccessKind.CpuDataRead, phases[1].AccessKind);
+		Assert.Equal(M68kBusAccessKind.CpuInstructionFetch, phases[2].AccessKind);
+		var recognition = (IM68000InterruptRecognition)cpu;
+		Assert.Equal(phases[0].CompletedCycle, recognition.LastInterruptSampleCycle);
+		Assert.True(recognition.HasRecognizedInterrupt(3, phases[0].CompletedCycle - 2, 0));
+		Assert.False(cpu.State.GetFlag(M68kCpuState.Zero));
+		Assert.Equal(0x1008u, cpu.State.ProgramCounter);
+	}
+
 	[Fact]
 	public void CpuDataReadWaitsBehindPendingPrefetch()
 	{

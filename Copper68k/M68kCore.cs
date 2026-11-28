@@ -1135,6 +1135,8 @@ namespace Copper68k
 
     internal interface IM68000PipelineStateTransfer
     {
+        bool IsNextBusTransferAt(long cycle, int clocksAfterReady);
+
         M68000PipelineState ExportM68000PipelineState();
 
         void ImportM68000PipelineState(in M68000PipelineState state);
@@ -9612,6 +9614,10 @@ namespace Copper68k
 
         void IM68kJitFallbackFetchSynchronization.SynchronizeInstructionFetch()
             => ResetPrefetchPipeline();
+
+        bool IM68000PipelineStateTransfer.IsNextBusTransferAt(long cycle, int clocksAfterReady)
+            => cycle == _cpuBusCycle && cycle - _cpuBusReadyCycle == clocksAfterReady;
+
         M68000PipelineState IM68000PipelineStateTransfer.ExportM68000PipelineState()
             => new M68000PipelineState(
                 _prefetchAddress,
@@ -11562,6 +11568,8 @@ namespace Copper68k
                 !clearWithoutRead && _m68000BusCycleTiming is not null;
             var timedAbsoluteByteTest = unary == 0x4A00 && size == M68kOperandSize.Byte &&
                 mode == 7 && reg == 1 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
+            var timedDisplacementWordTest = unary == 0x4A00 && size == M68kOperandSize.Word &&
+                mode == 5 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var writesEffectiveAddress = unary != 0x4A00;
             var addressErrorStackedProgramCounterOffset = writesEffectiveAddress &&
                 size == M68kOperandSize.Long &&
@@ -11607,6 +11615,8 @@ namespace Copper68k
                 unary == 0x4A00 && size == M68kOperandSize.Long;
             if (timedAbsoluteWordClear)
                 SampleM68000IplAtQueuedOpcode();
+            if (timedDisplacementWordTest)
+                SampleM68000IplAtCurrentBusPhase(immediate: true);
 
             var value = isMemoryTstLong
                 ? ea.ReadTstLongWithIplSampleBetweenWords()
@@ -11642,8 +11652,10 @@ namespace Copper68k
                     break;
                 case 0x4A00:
                     State.SetSizedLogicFlags(value, size);
-                    if (isMemoryTstLong || timedAbsoluteByteTest)
+                    if (isMemoryTstLong || timedAbsoluteByteTest || timedDisplacementWordTest)
                     {
+                        // The tested operand and the successor refill both
+                        // complete before the following instruction starts.
                         CommitRequiredSequentialFinalPrefetch(
                             requireTransferRetirementEdge: true);
                     }
