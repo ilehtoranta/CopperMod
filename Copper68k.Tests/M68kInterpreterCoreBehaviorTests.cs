@@ -465,6 +465,57 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		Assert.Equal(0x1234u, cpu.State.D[0] & 0xFFFF);
 		Assert.Contains((Address: 0x2000u, Cycle: 4L), bus.DataReadCycles);
 	}
+
+	[Theory]
+	[InlineData(0)]
+	[InlineData(1)]
+	[InlineData(2)]
+	public void LongAddressRegisterMoveSamplesIplBeforeTheDisplacedWrite(int dispatch)
+	{
+		var bus = new M68000CycleCountingBus();
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x2D4A, 4, 0x4E71, 0x4E71));
+		using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+		cpu.Reset(0x1000, 0x8000);
+		cpu.State.A[2] = 0x12345678;
+		cpu.State.A[6] = 0x2000;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var phases = bus.CpuBusPhases;
+		Assert.Equal(new uint[] { 0x1008, 0x2004, 0x100A }, phases.Select(phase => phase.Address));
+		Assert.Equal(M68kBusAccessKind.CpuDataWrite, phases[1].AccessKind);
+		Assert.Equal(phases[0].CompletedCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+		Assert.Equal(0x1234, ReadWord(bus.Memory, 0x2004));
+		Assert.Equal(0x5678, ReadWord(bus.Memory, 0x2006));
+	}
+
+	[Theory]
+	[InlineData(0)]
+	[InlineData(1)]
+	[InlineData(2)]
+	public void LongMovemToDisplacementRefillsAfterRegisterWrites(int dispatch)
+	{
+		var bus = new M68000CycleCountingBus();
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x48EB, 0x0003, 4, 0x4E71, 0x4E71));
+		using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+		cpu.Reset(0x1000, 0x8000);
+		cpu.State.D[0] = 0x12345678;
+		cpu.State.D[1] = 0xABCDEF01;
+		cpu.State.A[3] = 0x2000;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var phases = bus.CpuBusPhases;
+		Assert.Equal(new uint[] { 0x1008, 0x100A, 0x2004, 0x2008, 0x100C },
+			phases.Select(phase => phase.Address));
+		Assert.Equal(M68kBusAccessKind.CpuDataWrite, phases[2].AccessKind);
+		Assert.Equal(M68kBusAccessKind.CpuDataWrite, phases[3].AccessKind);
+		Assert.Equal(phases[3].CompletedCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+	}
 	[Theory]
 	[InlineData(0, 0x1039)]
 	[InlineData(1, 0x1039)]

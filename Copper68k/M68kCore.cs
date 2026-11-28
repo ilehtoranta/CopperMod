@@ -7266,7 +7266,9 @@ namespace Copper68k
                 MoveDestinationHasExtensionWord(destinationMode, destinationRegister) &&
                 !indexedWordToAbsoluteLong)
             {
-                PrefetchNextOpcodeBeforeMoveMemoryWriteback();
+                PrefetchNextOpcodeBeforeMoveMemoryWriteback(
+                    sampleIplBeforeWrite: size == M68kOperandSize.Long && sourceMode == 1 &&
+                        destinationMode == 5 && (destination.Address & 1) == 0);
             }
 
             WritePlannedEaValue(in destination, value);
@@ -8490,7 +8492,9 @@ namespace Copper68k
                 MoveDestinationHasExtensionWord(plan.DestinationMode, plan.DestinationRegister) &&
                 !indexedWordToAbsoluteLong)
             {
-                PrefetchNextOpcodeBeforeMoveMemoryWriteback();
+                PrefetchNextOpcodeBeforeMoveMemoryWriteback(
+                    sampleIplBeforeWrite: plan.Size == M68kOperandSize.Long && plan.SourceMode == 1 &&
+                        plan.DestinationMode == 5 && (destination.Address & 1) == 0);
             }
 
             WritePlannedEaValue(in destination, value);
@@ -9893,7 +9897,9 @@ namespace Copper68k
                 MoveDestinationHasExtensionWord(destMode, destReg) &&
                 !indexedWordToAbsoluteLong)
             {
-                PrefetchNextOpcodeBeforeMoveMemoryWriteback();
+                PrefetchNextOpcodeBeforeMoveMemoryWriteback(
+                    sampleIplBeforeWrite: size == M68kOperandSize.Long && srcMode == 1 &&
+                        destMode == 5 && (dest.Address & 1) == 0);
             }
 
             dest.Write(value);
@@ -12566,7 +12572,16 @@ namespace Copper68k
                 return;
             }
 
-            var ea = ResolveEa(mode, reg, size, write: !directionMemoryToRegisters, addressOnly: true);
+            var m68000LongDisplacementStore = !directionMemoryToRegisters &&
+                size == M68kOperandSize.Long && mode == 5 && !UsesFormatWordExceptionFrames;
+            var ea = m68000LongDisplacementStore
+                ? ResolveEaWithoutPrefetchTopUp(mode, reg, size, write: true, addressOnly: true)
+                : ResolveEa(mode, reg, size, write: !directionMemoryToRegisters, addressOnly: true);
+            if (m68000LongDisplacementStore)
+            {
+                // MOVEM selects the opcode before the stores and refills IRC afterward.
+                PrefetchNextOpcodeBeforeMoveMemoryWriteback();
+            }
             var current = ea.Address;
             _dataAccessStackedProgramCounter = State.ProgramCounter + 2;
             _dataReadFaultAccessKind = ea.ReadFaultAccessKind;
@@ -12649,6 +12664,11 @@ namespace Copper68k
                     commitPendingSuccessor: true);
                 _cpuRetireBusCycle = Math.Max(_cpuRetireBusCycle, readyCycle);
                 _skipRetirePrefetchTopUp = true;
+            }
+            else if (m68000LongDisplacementStore)
+            {
+                CommitRequiredSequentialFinalPrefetch(
+                    sampleIplBeforeFetch: true, requireTransferRetirementEdge: true);
             }
         }
 
@@ -13845,7 +13865,7 @@ namespace Copper68k
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void PrefetchNextOpcodeBeforeMoveMemoryWriteback()
+        private void PrefetchNextOpcodeBeforeMoveMemoryWriteback(bool sampleIplBeforeWrite = false)
         {
             if ((State.ProgramCounter & 1) != 0)
             {
@@ -13866,6 +13886,10 @@ namespace Copper68k
                 TopUpPrefetchOne();
             }
 
+            if (sampleIplBeforeWrite && !UsesFormatWordExceptionFrames)
+            {
+                SampleM68000IplAtQueuedOpcode();
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
