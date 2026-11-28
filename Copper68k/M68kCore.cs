@@ -261,7 +261,8 @@ namespace Copper68k
 
     internal readonly record struct M68000InterruptSample(
         long Cycle,
-        ulong DeferredFetchToken = 0)
+        ulong DeferredFetchToken = 0,
+        bool Immediate = false)
     {
         // Zero denotes an already-physical sample. Equal cycle numbers do not
         // associate that sample with an unrelated deferred transfer.
@@ -275,7 +276,7 @@ namespace Copper68k
 
             return resolution.ReadyCycle == long.MinValue
                 ? this
-                : new M68000InterruptSample(resolution.ReadyCycle);
+                : new M68000InterruptSample(resolution.ReadyCycle, Immediate: Immediate);
         }
 
         public M68000InterruptSample ResolveDeferredFetch(ulong token, long readyCycle)
@@ -951,6 +952,7 @@ namespace Copper68k
             int pinLevel,
             long pinChangeCycle,
             long sampleCycle,
+            bool immediate,
             out int sampledLevel)
         {
             pinLevel &= 7;
@@ -978,7 +980,15 @@ namespace Copper68k
 
             var latchedLevel = state.LatchedLevel;
             var secondaryLevel = 0;
-            if (IsStableBefore(
+            if (immediate)
+            {
+                // An operand-phase poll has time before retirement to use the
+                // pin visible at the sample. The later poll needs setup time.
+                latchedLevel = state.PinChangeCycle <= sampleCycle
+                    ? state.PinLevel
+                    : state.PreviousPinLevel;
+            }
+            else if (IsStableBefore(
                 state.PinChangeCycle,
                 sampleCycle,
                 CurrentPinSetupCycles,
@@ -1119,6 +1129,7 @@ namespace Copper68k
     {
         public ulong LastBusReadyTimingToken { get; init; }
         public ulong LastInterruptSampleTimingToken { get; init; }
+        public bool LastInterruptSampleImmediate { get; init; }
         public bool PendingPrefetchAddressPhaseIssued { get; init; }
     }
 
@@ -4915,12 +4926,16 @@ namespace Copper68k
             context.InstructionEntryReadyCycle1 += advancedCycles;
             if (context.InstructionInterruptSampleCycle != long.MinValue)
             {
-                context.InstructionInterruptSampleCycle += advancedCycles;
+                context.InstructionInterruptSample = new M68000InterruptSample(
+                    context.InstructionInterruptSampleCycle + advancedCycles,
+                    Immediate: context.InstructionInterruptSample.Immediate);
             }
 
             if (context.LastInterruptSampleCycle != long.MinValue)
             {
-                context.LastInterruptSampleCycle += advancedCycles;
+                context.LastInterruptSample = new M68000InterruptSample(
+                    context.LastInterruptSampleCycle + advancedCycles,
+                    Immediate: context.LastInterruptSample.Immediate);
             }
 
             RegisterDeferredInterruptSamples(in context);
@@ -9472,6 +9487,7 @@ namespace Copper68k
                 pinLevel,
                 pinChangeCycle,
                 _lastInterruptSampleCycle,
+                _lastInterruptSample.Immediate,
                 out var sampledLevel);
             return sampledLevel > (interruptMask & 7);
         }
@@ -9612,6 +9628,7 @@ namespace Copper68k
             {
                 LastBusReadyTimingToken = _cpuBusReadyTimingToken,
                 LastInterruptSampleTimingToken = _lastInterruptSample.DeferredFetchToken,
+                LastInterruptSampleImmediate = _lastInterruptSample.Immediate,
                 PendingPrefetchAddressPhaseIssued =
                     _pendingPrefetchAddressPhaseIssued
             };
@@ -9657,7 +9674,8 @@ namespace Copper68k
                 : state.IplPipelineState;
             _lastInterruptSample = new M68000InterruptSample(
                 state.LastInterruptSampleCycle,
-                state.LastInterruptSampleTimingToken);
+                state.LastInterruptSampleTimingToken,
+                state.LastInterruptSampleImmediate);
             RegisterDeferredInterruptSamples();
         }
 
@@ -14203,12 +14221,12 @@ namespace Copper68k
             if (sourceMode == 7 && sourceRegister == 4 && destinationMode == 3 &&
                 size is M68kOperandSize.Byte or M68kOperandSize.Word && !UsesFormatWordExceptionFrames)
             {
-                SampleM68000IplAtCurrentBusPhase();
+                SampleM68000IplAtCurrentBusPhase(immediate: true);
             }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void SampleM68000IplAtCurrentBusPhase()
+        private void SampleM68000IplAtCurrentBusPhase(bool immediate = false)
         {
             if (_useM68020BriefIndexedAddressing ||
                 _instructionInterruptSampleCycle != long.MinValue)
@@ -14218,7 +14236,8 @@ namespace Copper68k
 
             _instructionInterruptSample = new M68000InterruptSample(
                 _cpuBusReadyCycle,
-                _cpuBusReadyTimingToken);
+                _cpuBusReadyTimingToken,
+                Immediate: immediate);
             RegisterDeferredInterruptSamples();
         }
 

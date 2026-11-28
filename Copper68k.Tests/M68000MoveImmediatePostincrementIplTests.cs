@@ -36,6 +36,35 @@ public sealed class M68000MoveImmediatePostincrementIplTests
         Assert.False(recognition.HasRecognizedInterrupt(6, bus.Accesses[0].Cycle, 0));
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void RecognizesPinChangeTwoClocksBeforeImmediateOperandSample(int dispatch)
+    {
+        var bus = new WaitedWriteBus();
+        bus.Words[0x1000] = 0x6002;
+        bus.Words[0x1004] = 0x30FC;
+        bus.Words[0x1006] = 0x0012;
+        bus.Words[0x1008] = 0x51C8;
+        bus.Words[0x100A] = 0xFFFA;
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[0] = 0x2000;
+        cpu.State.StatusRegister = 0x2000;
+        cpu.ExecuteInstruction();
+        var operandReady = bus.Accesses[^1].Cycle;
+
+        cpu.ExecuteInstruction();
+
+        var recognition = (IM68000InterruptRecognition)cpu;
+        Assert.Equal(operandReady, recognition.LastInterruptSampleCycle);
+        Assert.Equal(0x1008u, cpu.State.ProgramCounter);
+        var pipeline = (IM68000PipelineStateTransfer)cpu;
+        pipeline.ImportM68000PipelineState(pipeline.ExportM68000PipelineState());
+        Assert.True(recognition.HasRecognizedInterrupt(3, operandReady - 2, 0));
+    }
+
     private sealed class WaitedWriteBus : IM68kBus, IM68000BusCycleTiming
     {
         internal Dictionary<uint, ushort> Words { get; } = [];
