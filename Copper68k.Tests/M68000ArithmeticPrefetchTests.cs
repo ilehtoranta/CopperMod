@@ -1,0 +1,112 @@
+namespace Copper68k.Tests;
+
+public sealed class M68000ArithmeticPrefetchTests
+{
+    public static TheoryData<int, ushort, int, bool> WaitedRefills => new()
+    {
+        // LSR.W #1,D0, ADDA.W D0,A2, and MULU.W #2,D6.
+        { 0, 0xE248, 4, false }, { 1, 0xE248, 4, false }, { 2, 0xE248, 4, false },
+        { 0, 0xD4C0, 4, false }, { 1, 0xD4C0, 4, false }, { 2, 0xD4C0, 4, false },
+        { 0, 0xCCFC, 36, true }, { 1, 0xCCFC, 36, true }, { 2, 0xCCFC, 36, true }
+    };
+
+    [Theory]
+    [MemberData(nameof(WaitedRefills))]
+    public void PreservesInternalCyclesAfterAWaitedFinalRefill(
+        int dispatch, ushort opcode, int internalCycles, bool immediate)
+    {
+        var finalAddress = immediate ? 0x100Au : 0x1008u;
+        var bus = new WaitedFetchBus(finalAddress)
+        {
+            Words =
+            {
+                [0x1000] = 0x6002, // Prime the target queue through a taken branch.
+                [0x1004] = opcode,
+                [0x1006] = immediate ? (ushort)2 : (ushort)0x4E71,
+                [0x1008] = 0x4E71,
+                [0x100A] = 0x4E71
+            }
+        };
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.ExecuteInstruction();
+
+        cpu.ExecuteInstruction();
+
+        var finalFetch = bus.Fetches[^1];
+        Assert.Equal(finalAddress, finalFetch.Address);
+        Assert.Equal(finalFetch.ReadyCycle + internalCycles, cpu.State.Cycles);
+        var recognition = (IM68000InterruptRecognition)cpu;
+        Assert.Equal(bus.Fetches[^2].ReadyCycle, recognition.LastInterruptSampleCycle);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ClearLongKeepsItsTwoClocksBeforeTheFinalRefill(int dispatch)
+    {
+        var bus = new WaitedFetchBus(0x1008)
+        {
+            Words =
+            {
+                [0x1000] = 0x6002,
+                [0x1004] = 0x4280, // CLR.L D0
+                [0x1006] = 0x4E71,
+                [0x1008] = 0x4E71
+            }
+        };
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.D[0] = 0x89ABCDEF;
+        cpu.ExecuteInstruction();
+        var startCycle = cpu.State.Cycles;
+
+        cpu.ExecuteInstruction();
+
+        var finalFetch = bus.Fetches[^1];
+        Assert.Equal(0x1008u, finalFetch.Address);
+        Assert.Equal(startCycle + 2 + bus.M68000BusCycleStartDelay, finalFetch.RequestedCycle);
+        var recognition = (IM68000InterruptRecognition)cpu;
+        Assert.Equal(startCycle + 2, recognition.LastInterruptSampleCycle);
+        Assert.Equal(0u, cpu.State.D[0]);
+    }
+
+    private sealed class WaitedFetchBus(uint finalAddress) : IM68kBus, IM68000BusCycleTiming
+    {
+        internal Dictionary<uint, ushort> Words { get; } = [];
+        internal List<(uint Address, long RequestedCycle, long ReadyCycle)> Fetches { get; } = [];
+        public int M68000BusCycleStartDelay => 2;
+        public bool RequiresExactM68000PipelineFallback => true;
+
+        public M68000BusAccessTiming GetM68000BusAccessTiming(
+            uint address, M68kOperandSize size, M68kBusAccessKind kind, bool write, long requested, long completed)
+            => new(completed, completed + 2);
+
+        public ushort ReadWord(uint address, ref long cycle, M68kBusAccessKind kind)
+        {
+            Assert.Equal(M68kBusAccessKind.CpuInstructionFetch, kind);
+            var requestedCycle = cycle;
+            cycle += address == finalAddress ? 20 : 2;
+            Fetches.Add((address, requestedCycle, cycle));
+            return Words.GetValueOrDefault(address);
+        }
+
+        public byte ReadByte(uint address, ref long cycle, M68kBusAccessKind kind)
+            => throw new InvalidOperationException("Unexpected byte read.");
+
+        public uint ReadLong(uint address, ref long cycle, M68kBusAccessKind kind)
+            => throw new InvalidOperationException("Unexpected longword read.");
+
+        public void WriteByte(uint address, byte value, ref long cycle, M68kBusAccessKind kind)
+            => throw new InvalidOperationException("Unexpected byte write.");
+
+        public void WriteWord(uint address, ushort value, ref long cycle, M68kBusAccessKind kind)
+            => throw new InvalidOperationException("Unexpected word write.");
+
+        public void WriteLong(uint address, uint value, ref long cycle, M68kBusAccessKind kind)
+            => throw new InvalidOperationException("Unexpected longword write.");
+
+        public void ResetExternalDevices(long cycle) { }
+    }
+}

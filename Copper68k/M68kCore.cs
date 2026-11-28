@@ -6772,7 +6772,9 @@ namespace Copper68k
                 case M68kOpcodePlanKind.RegisterShift:
                     ExecutePlannedRegisterShift(opcode);
                     RecordPlannedFast(kind);
-                    return PlannedRetireMode.SequentialOneWordRefill;
+                    return _skipRetirePrefetchTopUp
+                        ? PlannedRetireMode.General
+                        : PlannedRetireMode.SequentialOneWordRefill;
                 case M68kOpcodePlanKind.RegisterAddSubExtend:
                     ExecutePlannedRegisterAddSubExtend(opcode);
                     RecordPlannedFast(kind);
@@ -6783,7 +6785,9 @@ namespace Copper68k
                         opcode & 7,
                         DecodeImmediateSize(opcode));
                     RecordPlannedFast(kind);
-                    return PlannedRetireMode.SequentialOneWordRefill;
+                    return _skipRetirePrefetchTopUp
+                        ? PlannedRetireMode.General
+                        : PlannedRetireMode.SequentialOneWordRefill;
                 case M68kOpcodePlanKind.TestByteDisplacement:
                     ExecutePlannedTestByteDisplacement(opcode, instructionPc);
                     RecordPlannedFast(kind);
@@ -6875,7 +6879,9 @@ namespace Copper68k
                 case M68kOpcodePlanKind.RegisterShift:
                     ExecutePlannedRegisterShift(opcode);
                     RecordPlannedFast(kind);
-                    return PlannedRetireMode.SequentialOneWordRefill;
+                    return _skipRetirePrefetchTopUp
+                        ? PlannedRetireMode.General
+                        : PlannedRetireMode.SequentialOneWordRefill;
                 case M68kOpcodePlanKind.RegisterAddSubExtend:
                     ExecutePlannedRegisterAddSubExtend(opcode);
                     RecordPlannedFast(kind);
@@ -6883,7 +6889,9 @@ namespace Copper68k
                 case M68kOpcodePlanKind.DataRegisterUnary:
                     ExecuteDataRegisterUnaryOperation(plan.Variant << 8, plan.Register, plan.Size);
                     RecordPlannedFast(kind);
-                    return PlannedRetireMode.SequentialOneWordRefill;
+                    return _skipRetirePrefetchTopUp
+                        ? PlannedRetireMode.General
+                        : PlannedRetireMode.SequentialOneWordRefill;
                 case M68kOpcodePlanKind.TestByteDisplacement:
                     ExecutePlannedTestByteDisplacement(opcode, instructionPc);
                     RecordPlannedFast(kind);
@@ -7856,7 +7864,18 @@ namespace Copper68k
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void ExecutePlannedRegisterShift(ushort opcode)
-            => AddInstructionCycles(ExecutePlannedRegisterShiftWithoutCycles(opcode));
+            => CompleteRegisterShift(ExecutePlannedRegisterShiftWithoutCycles(opcode));
+
+        private void CompleteRegisterShift(int cycles)
+        {
+            if (UsesFormatWordExceptionFrames)
+            {
+                AddInstructionCycles(cycles);
+                return;
+            }
+
+            CompleteM68000PrefetchWithInternalTail(cycles, cycles - 4, sampleIplBeforeFetch: true);
+        }
 
         /// <summary>
         /// The register and condition-code effect of a register shift or rotate
@@ -11450,6 +11469,15 @@ namespace Copper68k
             int register,
             M68kOperandSize size)
         {
+            if (operation == 0x4200 && size == M68kOperandSize.Long &&
+                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
+            {
+                // CLR.L Dn spends two clocks before polling and refilling IRC.
+                AddPendingInternalCycles(2);
+                SampleM68000IplBeforeSequentialRefill();
+                CommitRequiredSequentialFinalPrefetch();
+            }
+
             ExecuteDataRegisterUnaryOperationWithoutCycles(operation, register, size);
             AddInstructionCycles(GetDataRegisterUnaryCycles(operation, size));
         }
@@ -11857,10 +11885,7 @@ namespace Copper68k
                 State.SetNegativeZeroLong(State.D[reg]);
                 State.SetFlag(M68kCpuState.Overflow, false);
                 State.SetFlag(M68kCpuState.Carry, false);
-                AddInternalNoBusInstructionCycles(
-                    GetMultiplyCycles(sourceEa.EaCycles, source, signed: false),
-                    GetMultiplyCoreCycles(source, signed: false),
-                    M68kInternalNoBusWindowKind.Multiply);
+                CompleteMultiply(sourceEa.EaCycles, (ushort)source, signed: false);
                 return true;
             }
 
@@ -11887,10 +11912,7 @@ namespace Copper68k
                 State.SetNegativeZeroLong(State.D[reg]);
                 State.SetFlag(M68kCpuState.Overflow, false);
                 State.SetFlag(M68kCpuState.Carry, false);
-                AddInternalNoBusInstructionCycles(
-                    GetMultiplyCycles(sourceEa.EaCycles, (ushort)source, signed: true),
-                    GetMultiplyCoreCycles((ushort)source, signed: true),
-                    M68kInternalNoBusWindowKind.Multiply);
+                CompleteMultiply(sourceEa.EaCycles, (ushort)source, signed: true);
                 return true;
             }
 
@@ -12024,9 +12046,22 @@ namespace Copper68k
                     SetAddressRegister(reg, State.A[reg] + M68kCpuState.SignExtend(value, size));
                 }
 
-                AddInstructionCycles(line == 0xB
-                    ? GetCompareAddressCycles(mode, eaReg, sourceIsRegister, sourceEaCycles, size)
-                    : GetAddressArithmeticCycles(mode, eaReg, sourceIsRegister, sourceEaCycles, size));
+                if (line == 0xB)
+                {
+                    AddInstructionCycles(GetCompareAddressCycles(mode, eaReg, sourceIsRegister, sourceEaCycles, size));
+                }
+                else
+                {
+                    var addressCycles = GetAddressArithmeticCycles(mode, eaReg, sourceIsRegister, sourceEaCycles, size);
+                    if (!UsesFormatWordExceptionFrames && (sourceIsRegister || (mode == 7 && eaReg == 4)))
+                    {
+                        CompleteM68000PrefetchWithInternalTail(addressCycles, 4, sampleIplBeforeFetch: true);
+                    }
+                    else
+                    {
+                        AddInstructionCycles(addressCycles);
+                    }
+                }
                 return true;
             }
 
@@ -12328,6 +12363,21 @@ namespace Copper68k
             return true;
         }
 
+        private void CompleteMultiply(int sourceEaCycles, ushort source, bool signed)
+        {
+            var multiplyCycles = GetMultiplyCoreCycles(source, signed);
+            if (_m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
+            {
+                CompleteM68000PrefetchWithInternalTail(
+                    sourceEaCycles + multiplyCycles, multiplyCycles - 4, sampleIplBeforeFetch: true);
+            }
+            else
+            {
+                AddInternalNoBusInstructionCycles(
+                    sourceEaCycles + multiplyCycles, multiplyCycles, M68kInternalNoBusWindowKind.Multiply);
+            }
+        }
+
         private void CompleteM68000PrefetchWithInternalTail(
             int cycles, int internalCycles, bool sampleIplBeforeFetch = false)
         {
@@ -12529,7 +12579,7 @@ namespace Copper68k
             var valueRegister = State.D[reg] & M68kCpuState.Mask(size);
             var shifted = Shift(valueRegister, count, size, typeRegister, leftRegister);
             WriteDataRegister(reg, shifted, size);
-            AddInstructionCycles((size == M68kOperandSize.Long ? 8 : 6) + (count * 2));
+            CompleteRegisterShift(GetRegisterShiftCycles(size, count));
             return true;
         }
 
@@ -14012,7 +14062,7 @@ namespace Copper68k
                     selectedReadyCycle);
             }
 
-            SampleM68000IplAtShortConditionalBranchControlPhase();
+            SampleM68000IplBeforeSequentialRefill();
 
             if (_prefetchCount < 2)
             {
@@ -14033,7 +14083,7 @@ namespace Copper68k
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void SampleM68000IplAtShortConditionalBranchControlPhase()
+        private void SampleM68000IplBeforeSequentialRefill()
         {
             if (_pendingInternalCycles != 0)
             {
@@ -15360,9 +15410,6 @@ namespace Copper68k
 
             return baseCycles;
         }
-
-        private static int GetMultiplyCycles(int sourceEaCycles, uint sourceValue, bool signed)
-            => M68kIntegerSemantics.GetMultiplyCycles(sourceEaCycles, sourceValue, signed);
 
         private static int GetDivideCycles(int sourceEaCycles, uint dividend, ushort divisor, bool signed)
             => M68kIntegerSemantics.GetDivideCycles(sourceEaCycles, dividend, divisor, signed);
