@@ -10689,8 +10689,7 @@ namespace Copper68k
             switch (opcode)
             {
                 case 0x44FC:
-                    SetCcr((ushort)(FetchWord() & 0x001F));
-                    AddInstructionCycles(16);
+                    CompleteMoveToCcr(FetchWord(), 16);
                     return true;
                 case 0x46FC:
                     if (!State.GetFlag(M68kCpuState.Supervisor))
@@ -10907,8 +10906,7 @@ namespace Copper68k
                     AddInstructionCycles(4);
                 }
 
-                SetCcr((ushort)ea.Read());
-                AddInstructionCycles(12 + (ea.IsRegister ? 0 : ea.EaCycles));
+                CompleteMoveToCcr((ushort)ea.Read(), 12 + (ea.IsRegister ? 0 : ea.EaCycles));
                 return true;
             }
 
@@ -13301,6 +13299,33 @@ namespace Copper68k
             State.StatusRegister = (ushort)((State.StatusRegister & 0xFFE0) | (value & 0x001F));
         }
 
+        private void CompleteMoveToCcr(ushort value, int cycles)
+        {
+            if (_m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames &&
+                ExternalInstructionWordReader is null)
+            {
+                // The original fetch of the next opcode is discarded. After
+                // four internal clocks, the 68000 reads it again and polls IPL
+                // before refilling the second word of the queue.
+                CommitIssuedPendingPrefetch();
+                FlushDeferredCpuTimingBoundary();
+                State.Cycles = Math.Max(State.Cycles, _cpuBusReadyCycle);
+                AddPendingInternalCycles(4);
+                SetCcr(value);
+                FlushPrefetch();
+                _prefetchAddress = State.ProgramCounter;
+                TopUpPrefetchOne();
+                CommitRequiredSequentialFinalPrefetch(
+                    sampleIplBeforeFetch: true, requireTransferRetirementEdge: true);
+            }
+            else
+            {
+                SetCcr(value);
+            }
+
+            AddInstructionCycles(cycles);
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void SetLogicFlags(uint value, M68kOperandSize size)
         {
@@ -14379,6 +14404,15 @@ namespace Copper68k
         private bool PrefetchMoveSourceExtensionsBeforeRead(
             int sourceMode, int sourceRegister, int destinationMode, M68kOperandSize size)
         {
+            if (sourceMode == 4 && destinationMode == 0 && size == M68kOperandSize.Long &&
+                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
+            {
+                // The 68000 forms the decremented address before the first
+                // operand read and polls IPL between the two data words.
+                AddPendingInternalCycles(2);
+                return true;
+            }
+
             var extensionWordCount = GetMoveSourcePrefetchCount(sourceMode, sourceRegister, size);
             if (extensionWordCount <= 0)
             {

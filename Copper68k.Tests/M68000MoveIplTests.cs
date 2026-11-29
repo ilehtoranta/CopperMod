@@ -99,6 +99,35 @@ public sealed class M68000MoveIplTests
         Assert.True(recognition.HasRecognizedInterrupt(3, operandReady - 2, 0));
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void MoveLongFromPredecrementWaitsBeforeReadingAndPollsBetweenWords(int dispatch)
+    {
+        var bus = new WaitedWriteBus();
+        bus.Words[0x1000] = 0x6002;
+        bus.Words[0x1004] = 0x2020; // MOVE.L -(A0),D0
+        bus.Words[0x1006] = 0x4E71;
+        bus.Words[0x1008] = 0x4E71;
+        bus.Words[0x2000] = 0x1234;
+        bus.Words[0x2002] = 0xABCD;
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[0] = 0x2004;
+        cpu.ExecuteInstruction();
+        var startCycle = cpu.State.Cycles;
+        bus.Accesses.Clear();
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(new uint[] { 0x2000, 0x2002, 0x1008 }, bus.Accesses.Select(a => a.Address));
+        Assert.Equal(startCycle + 6, bus.Accesses[0].Cycle);
+        Assert.Equal(bus.Accesses[0].Cycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+        Assert.Equal(0x1234ABCDu, cpu.State.D[0]);
+        Assert.Equal(0x2000u, cpu.State.A[0]);
+    }
+
     private sealed class WaitedWriteBus : IM68kBus, IM68000BusCycleTiming
     {
         internal Dictionary<uint, ushort> Words { get; } = [];

@@ -212,6 +212,38 @@ public sealed class M68000ArithmeticPrefetchTests
         Assert.Equal(0x1234000Au, cpu.State.D[1]);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void MoveImmediateToCcrRefetchesTheFollowingOpcodeAfterTheInternalClocks(int dispatch)
+    {
+        var bus = new WaitedFetchBus(0x1008)
+        {
+            Words =
+            {
+                [0x1000] = 0x6002,
+                [0x1004] = 0x44FC, // MOVE #$10,CCR
+                [0x1006] = 0x0010,
+                [0x1008] = 0x4E71,
+                [0x100A] = 0x4E71
+            }
+        };
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.ExecuteInstruction();
+        var begin = bus.Fetches.Count;
+
+        cpu.ExecuteInstruction();
+
+        var reads = bus.Fetches.Skip(begin).ToArray();
+        Assert.Equal(new uint[] { 0x1008, 0x1008, 0x100A }, reads.Select(fetch => fetch.Address));
+        Assert.Equal(reads[0].ReadyCycle + 4 + bus.M68000BusCycleStartDelay, reads[1].RequestedCycle);
+        Assert.Equal(reads[1].ReadyCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+        Assert.Equal(reads[2].ReadyCycle, cpu.State.Cycles);
+        Assert.Equal(0x10, cpu.State.StatusRegister & 0x1F);
+    }
+
     private sealed class WaitedFetchBus(uint finalAddress, bool waitedDataRead = false) : IM68kBus, IM68000BusCycleTiming
     {
         internal Dictionary<uint, ushort> Words { get; } = [];
