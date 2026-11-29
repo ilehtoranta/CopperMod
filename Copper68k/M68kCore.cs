@@ -11232,6 +11232,11 @@ namespace Copper68k
             var result = subtract
                 ? Subtract(old, (uint)count, size, setExtend: true)
                 : Add(old, (uint)count, size, setExtend: true);
+            if (mode != 0 && !UsesFormatWordExceptionFrames)
+            {
+                PrefetchFallthroughBeforeMemoryWriteback();
+            }
+
             ea.Write(result, readModifyWrite: true);
             AddInstructionCycles(GetAddqSubqCycles(mode, opcode & 7, size));
             return true;

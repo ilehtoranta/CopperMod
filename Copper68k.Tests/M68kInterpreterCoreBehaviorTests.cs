@@ -5099,6 +5099,43 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		Assert.False(cpu.State.GetFlag(M68kCpuState.Overflow));
 		Assert.False(cpu.State.GetFlag(M68kCpuState.Carry));
 	}
+
+	[Theory]
+	[InlineData(0x5239, 0x02020304u, false)]
+	[InlineData(0x5339, 0x00020304u, false)]
+	[InlineData(0x5279, 0x01030304u, false)]
+	[InlineData(0x5379, 0x01010304u, false)]
+	[InlineData(0x52B9, 0x01020305u, true)]
+	[InlineData(0x53B9, 0x01020303u, true)]
+	public void MemoryQuickArithmeticRefillsAfterReadBeforeWriteback(
+		ushort opcode, uint expected, bool longOperand)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = 0x100C,
+			DelayedInstructionFetchCycles = 6
+		};
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0x0000, 0x2000, 0x4E71, 0x4E71));
+		Write(bus.Memory, 0x2000, 1, 2, 3, 4);
+		using var cpu = new M68kInterpreter(bus);
+		cpu.Reset(0x1000, 0x3000);
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var phases = bus.CpuBusPhases;
+		var read = phases.FindIndex(phase => phase.Address == 0x2000 && phase.AccessKind == M68kBusAccessKind.CpuDataRead);
+		var refill = phases.FindIndex(phase => phase.Address == 0x100C && phase.AccessKind == M68kBusAccessKind.CpuInstructionFetch);
+		var write = phases.FindIndex(phase => phase.IsWrite);
+		Assert.True(read >= 0 && read < refill && refill < write);
+		Assert.True(phases[write].RequestedCycle >= phases[refill].CompletedCycle);
+		Assert.Equal(
+			longOperand ? new uint[] { 0x2002, 0x2000 } : new uint[] { 0x2000 },
+			phases.Where(phase => phase.IsWrite).Select(phase => phase.Address));
+		Assert.Equal(expected, ReadBigEndianUInt32(bus.Memory, 0x2000, "quick arithmetic result"));
+	}
+
 	[Fact]
 	public void InterpreterUsesExactCpuDataBusForMemoryOperands()
 	{
