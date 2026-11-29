@@ -5283,6 +5283,54 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(0x4210, 0x00345678u)] // CLR.B (A0)
+	[InlineData(0x4250, 0x00005678u)]
+	[InlineData(0x4290, 0x00000000u)]
+	[InlineData(0x4010, 0xED345678u)] // NEGX.B (A0), X set
+	[InlineData(0x4050, 0xEDCB5678u)]
+	[InlineData(0x4090, 0xEDCBA987u)]
+	[InlineData(0x4410, 0xEE345678u)] // NEG.B (A0)
+	[InlineData(0x4450, 0xEDCC5678u)]
+	[InlineData(0x4490, 0xEDCBA988u)]
+	[InlineData(0x4610, 0xED345678u)] // NOT.B (A0)
+	[InlineData(0x4650, 0xEDCB5678u)]
+	[InlineData(0x4690, 0xEDCBA987u)]
+	public void MemoryUnaryRefillsAfterReadBeforeWriteback(ushort opcode, uint expected)
+	{
+		var longOperand = (opcode & 0xC0) == 0x80;
+		foreach (var dispatch in new[] { -1, (int)M68kOpcodePlanDispatch.KindTable, (int)M68kOpcodePlanDispatch.PackedPlan })
+		{
+			var bus = new M68000CycleCountingBus
+			{
+				DelayedInstructionFetchAddress = 0x1008,
+				DelayedInstructionFetchCycles = 6
+			};
+			Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0x4E71, 0x4E71));
+			Write(bus.Memory, 0x2000, Words(0x1234, 0x5678));
+			using var cpu = CreateCycleParityCpu(bus, dispatch >= 0,
+				dispatch < 0 ? M68kOpcodePlanDispatch.KindTable : (M68kOpcodePlanDispatch)dispatch);
+			cpu.State.A[0] = 0x2000;
+			cpu.State.SetFlag(M68kCpuState.Extend, true);
+			cpu.ExecuteInstruction();
+			bus.CpuBusPhases.Clear();
+
+			cpu.ExecuteInstruction();
+
+			var phases = bus.CpuBusPhases;
+			var read = phases.FindLastIndex(phase => phase.AccessKind == M68kBusAccessKind.CpuDataRead);
+			var refill = phases.FindIndex(phase => phase.Address == 0x1008 &&
+				phase.AccessKind == M68kBusAccessKind.CpuInstructionFetch);
+			var write = phases.FindIndex(phase => phase.IsWrite);
+			Assert.True(read >= 0 && read < refill && refill < write);
+			Assert.True(phases[write].RequestedCycle >= phases[refill].CompletedCycle);
+			Assert.Equal(
+				longOperand ? new uint[] { 0x2002, 0x2000 } : new uint[] { 0x2000 },
+				phases.Where(phase => phase.IsWrite).Select(phase => phase.Address));
+			Assert.Equal(expected, ReadLong(bus.Memory, 0x2000));
+		}
+	}
+
+	[Theory]
 	[InlineData(0x5239, 0x02020304u, false)]
 	[InlineData(0x5339, 0x00020304u, false)]
 	[InlineData(0x5279, 0x01030304u, false)]

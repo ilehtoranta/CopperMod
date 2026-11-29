@@ -11606,15 +11606,16 @@ namespace Copper68k
 
             var clearWithoutRead = unary == 0x4200 &&
                 (typeof(TBus) == typeof(M68010AddressMaskedBus) || _useM68020BriefIndexedAddressing);
+            var writesEffectiveAddress = unary != 0x4A00;
+            var prefetchBeforeWriteback = writesEffectiveAddress &&
+                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var timedAbsoluteWordClear = unary == 0x4200 &&
-                size == M68kOperandSize.Word && mode == 7 && reg == 1 &&
-                !clearWithoutRead && _m68000BusCycleTiming is not null;
+                size == M68kOperandSize.Word && mode == 7 && reg == 1 && prefetchBeforeWriteback;
             var timedAbsoluteTest = unary == 0x4A00 && size is M68kOperandSize.Byte or M68kOperandSize.Word &&
                 mode == 7 && reg == 1 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var timedAbsoluteByteTest = timedAbsoluteTest && size == M68kOperandSize.Byte;
             var timedDisplacementWordTest = unary == 0x4A00 && size == M68kOperandSize.Word &&
                 mode == 5 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
-            var writesEffectiveAddress = unary != 0x4A00;
             var addressErrorStackedProgramCounterOffset = writesEffectiveAddress &&
                 size == M68kOperandSize.Long &&
                 mode is 4 or 5 or 6
@@ -11669,30 +11670,15 @@ namespace Copper68k
             {
                 case 0x4000:
                     value = SubtractWithExtend(0, value, size);
-                    ea.Write(value, readModifyWrite: true);
                     break;
                 case 0x4200:
                     value = 0;
-                    if (timedAbsoluteWordClear)
-                    {
-                        // The MC68000 reads the destination, refills the queue,
-                        // and only then writes the cleared word.
-                        State.SetSizedLogicFlags(0, size);
-                        PrefetchFallthroughBeforeMemoryWriteback();
-                        ea.Write(0, readModifyWrite: true);
-                        break;
-                    }
-                    ea.Write(value, readModifyWrite: true);
-                    State.SetSizedLogicFlags(0, size);
                     break;
                 case 0x4400:
                     value = Subtract(0, value, size, setExtend: true);
-                    ea.Write(value, readModifyWrite: true);
                     break;
                 case 0x4600:
                     value = (~value) & M68kCpuState.Mask(size);
-                    ea.Write(value, readModifyWrite: true);
-                    SetLogicFlags(value, size);
                     break;
                 case 0x4A00:
                     State.SetSizedLogicFlags(value, size);
@@ -11704,6 +11690,23 @@ namespace Copper68k
                             requireTransferRetirementEdge: true);
                     }
                     break;
+            }
+
+            if (writesEffectiveAddress)
+            {
+                var setsLogicFlags = unary is 0x4200 or 0x4600;
+                if (prefetchBeforeWriteback)
+                {
+                    if (setsLogicFlags) State.SetSizedLogicFlags(value, size);
+                    // The MC68000 refills the queue between the operand read and writeback.
+                    PrefetchFallthroughBeforeMemoryWriteback();
+                }
+
+                ea.Write(value, readModifyWrite: true);
+                if (setsLogicFlags && !prefetchBeforeWriteback)
+                {
+                    State.SetSizedLogicFlags(value, size);
+                }
             }
 
             AddInstructionCycles(GetUnaryCycles(unary, mode, reg, size));
