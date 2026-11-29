@@ -577,6 +577,30 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(0)]
+	[InlineData(1)]
+	[InlineData(2)]
+	public void AbsoluteLongMoveReadsBothWordsBeforeRefillingAndSamplesIplBetweenThem(int dispatch)
+	{
+		var bus = new M68000CycleCountingBus { DelayedWordReadAddress = 0x2002, DelayedWordReadCycles = 10 };
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x2039, 0, 0x2000, 0x4E71, 0x4E71));
+		Write(bus.Memory, 0x2000, Words(0x8123, 0x4567));
+		using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+		cpu.Reset(0x1000, 0x3000);
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		Assert.Equal(new uint[] { 0x1008, 0x100A, 0x2000, 0x2002, 0x100C },
+			bus.CpuBusPhases.Select(phase => phase.Address));
+		Assert.Equal(M68kBusAccessKind.CpuDataRead, bus.CpuBusPhases[2].AccessKind);
+		Assert.Equal(M68kBusAccessKind.CpuDataRead, bus.CpuBusPhases[3].AccessKind);
+		Assert.Equal(bus.CpuBusPhases[2].CompletedCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+		Assert.Equal(0x8123_4567u, cpu.State.D[0]);
+	}
+
+	[Theory]
 	[InlineData(false, (int)M68kOpcodePlanDispatch.KindTable)]
 	[InlineData(true, (int)M68kOpcodePlanDispatch.KindTable)]
 	[InlineData(true, (int)M68kOpcodePlanDispatch.PackedPlan)]

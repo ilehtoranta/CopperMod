@@ -7147,9 +7147,9 @@ namespace Copper68k
                 AddPendingInternalCycles(2);
             }
 
-            PrefetchMoveSourceExtensionsBeforeRead(sourceMode, sourceRegister, destinationMode, size);
-
-            var value = ReadPlannedEaValue(in source);
+            var sampleIplBetweenWords =
+                PrefetchMoveSourceExtensionsBeforeRead(sourceMode, sourceRegister, destinationMode, size);
+            var value = ReadPlannedEaValue(in source, sampleIplBetweenWords);
             if (!moveWritesMemory)
             {
                 PrefetchFallthroughAfterMoveSourceRead(
@@ -8369,9 +8369,9 @@ namespace Copper68k
                 AddPendingInternalCycles(2);
             }
 
-            PrefetchMoveSourceExtensionsBeforeRead(plan.SourceMode, plan.SourceRegister, plan.DestinationMode, plan.Size);
-
-            var value = ReadPlannedEaValue(in source);
+            var sampleIplBetweenWords =
+                PrefetchMoveSourceExtensionsBeforeRead(plan.SourceMode, plan.SourceRegister, plan.DestinationMode, plan.Size);
+            var value = ReadPlannedEaValue(in source, sampleIplBetweenWords);
             if (!moveWritesMemory)
             {
                 PrefetchFallthroughAfterMoveSourceRead(
@@ -8952,20 +8952,20 @@ namespace Copper68k
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private uint ReadPlannedEaValue(in PlannedEaOperand operand)
+        private uint ReadPlannedEaValue(in PlannedEaOperand operand, bool sampleIplBetweenWords = false)
         {
             return operand.Kind switch
             {
                 0 => State.D[operand.Register] & M68kCpuState.Mask(operand.Size),
                 1 => operand.Size == M68kOperandSize.Word ? State.A[operand.Register] & 0xFFFF : State.A[operand.Register],
-                2 => ReadPlannedMemoryEaValue(in operand),
+                2 => ReadPlannedMemoryEaValue(in operand, sampleIplBetweenWords),
                 3 => operand.Immediate & M68kCpuState.Mask(operand.Size),
                 _ => 0
             };
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private uint ReadPlannedMemoryEaValue(in PlannedEaOperand operand)
+        private uint ReadPlannedMemoryEaValue(in PlannedEaOperand operand, bool sampleIplBetweenWords = false)
         {
             _dataAccessStackedProgramCounter = operand.AddressErrorStackedProgramCounter;
             _dataReadFaultAccessKind = operand.ReadFaultAccessKind;
@@ -8983,6 +8983,7 @@ namespace Copper68k
             {
                 M68kOperandSize.Byte => ReadByte(operand.Address),
                 M68kOperandSize.Word => ReadWord(operand.Address),
+                _ when sampleIplBetweenWords => ReadLongWithIplSampleBetweenWords(operand.Address),
                 _ => ReadLong(operand.Address)
             };
             if (operand.CompletePostIncrementOnRead && !operand.CompletePostIncrementBeforeRead)
@@ -9801,9 +9802,8 @@ namespace Copper68k
                 AddPendingInternalCycles(2);
             }
 
-            PrefetchMoveSourceExtensionsBeforeRead(srcMode, srcReg, destMode, size);
-
-            var value = src.Read();
+            var sampleIplBetweenWords = PrefetchMoveSourceExtensionsBeforeRead(srcMode, srcReg, destMode, size);
+            var value = sampleIplBetweenWords ? src.ReadLongWithIplSampleBetweenWords() : src.Read();
             if (!moveWritesMemory)
             {
                 PrefetchFallthroughAfterMoveSourceRead(
@@ -11633,7 +11633,7 @@ namespace Copper68k
                 SampleM68000IplAtCurrentBusPhase(immediate: true);
 
             var value = isMemoryTstLong
-                ? ea.ReadTstLongWithIplSampleBetweenWords()
+                ? ea.ReadLongWithIplSampleBetweenWords()
                 : clearWithoutRead ? 0u : ea.Read();
             switch (unary)
             {
@@ -14166,11 +14166,7 @@ namespace Copper68k
             => mode is 5 or 6 || (mode == 7 && register <= 1);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private int GetMoveSourcePrefetchCount(
-            int mode,
-            int register,
-            int destinationMode,
-            M68kOperandSize size)
+        private static int GetMoveSourcePrefetchCount(int mode, int register, M68kOperandSize size)
         {
             if (mode is 5 or 6)
             {
@@ -14180,14 +14176,6 @@ namespace Copper68k
             if (mode != 7)
             {
                 return 0;
-            }
-
-            if (register == 1 && size == M68kOperandSize.Word && destinationMode == 0 &&
-                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
-            {
-                // The MC68000 loads the next opcode before reading the word
-                // operand. The final queue refill follows the operand read.
-                return 1;
             }
 
             return register switch
@@ -14200,28 +14188,31 @@ namespace Copper68k
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void PrefetchMoveSourceExtensionsBeforeRead(
+        private bool PrefetchMoveSourceExtensionsBeforeRead(
             int sourceMode, int sourceRegister, int destinationMode, M68kOperandSize size)
         {
-            var extensionWordCount = GetMoveSourcePrefetchCount(sourceMode, sourceRegister, destinationMode, size);
+            var extensionWordCount = GetMoveSourcePrefetchCount(sourceMode, sourceRegister, size);
             if (extensionWordCount <= 0)
             {
-                return;
+                return false;
             }
 
             PrefetchFallthroughBeforeMemoryWriteback();
             var readBeforeFinalFetch = sourceMode == 7 && sourceRegister == 1 && destinationMode == 0 &&
-                size is M68kOperandSize.Byte or M68kOperandSize.Word &&
                 _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             if (readBeforeFinalFetch)
             {
+                // The next opcode is queued. Read the operand before fetching its successor.
                 if (size == M68kOperandSize.Byte)
                     SampleM68000IplAtCurrentBusPhase();
+                return size == M68kOperandSize.Long;
             }
             else if (extensionWordCount > 1)
             {
                 PrefetchFallthroughBeforeMemoryWriteback();
             }
+
+            return false;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -14575,6 +14566,14 @@ namespace Copper68k
                 M68kBusAccessKind.CpuDataRead,
                 isWrite: false);
             return value;
+        }
+
+        private uint ReadLongWithIplSampleBetweenWords(uint address)
+        {
+            var high = ReadWord(address);
+            SampleM68000IplAtCurrentBusPhase();
+            var low = ReadWord(address + 2);
+            return ((uint)high << 16) | low;
         }
 
         private uint ReadLongDescending(uint address)
@@ -15840,7 +15839,7 @@ namespace Copper68k
                 return value;
             }
 
-            public uint ReadTstLongWithIplSampleBetweenWords()
+            public uint ReadLongWithIplSampleBetweenWords()
             {
                 _cpu._dataAccessStackedProgramCounter = _addressErrorStackedProgramCounter;
                 _cpu._dataReadFaultAccessKind = _readFaultAccessKind;
@@ -15850,11 +15849,9 @@ namespace Copper68k
                 }
 
                 CompleteBeforeReadMemoryAccess();
-                var high = _cpu.ReadWord(Address);
-                _cpu.SampleM68000IplAtCurrentBusPhase();
-                var low = _cpu.ReadWord(Address + 2);
+                var value = _cpu.ReadLongWithIplSampleBetweenWords(Address);
                 CompleteReadMemoryAccess();
-                return ((uint)high << 16) | low;
+                return value;
             }
 
             private void CompleteReadMemoryAccess()
