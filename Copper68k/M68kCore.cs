@@ -12284,6 +12284,10 @@ namespace Copper68k
             var m68000AbsoluteLongWordCompare = line == 0xB && opmode == 1 &&
                 mode == 7 && eaReg == 1 && !UsesFormatWordExceptionFrames;
             var postincrementAdd = !writesEffectiveAddress && IsM68000PostincrementAdd(line, mode, operandSize);
+            var pcDisplacementWordAdd = line == 0xD && opmode == 1 &&
+                mode == 7 && eaReg == 2 && !UsesFormatWordExceptionFrames;
+            if (pcDisplacementWordAdd)
+                SampleM68000IplAtCurrentBusPhase(immediate: true);
             if (m68000AbsoluteLongWordCompare || postincrementAdd)
             {
                 SampleM68000IplAtCurrentBusPhase();
@@ -12379,7 +12383,7 @@ namespace Copper68k
                     break;
             }
 
-            if (m68000AbsoluteLongWordCompare || postincrementAdd ||
+            if (m68000AbsoluteLongWordCompare || postincrementAdd || pcDisplacementWordAdd ||
                 (indexedAddSubtract && operandSize != M68kOperandSize.Long) ||
                 (!_useM68020BriefIndexedAddressing && mode == 7 && eaReg == 4 && !writesEffectiveAddress))
             {

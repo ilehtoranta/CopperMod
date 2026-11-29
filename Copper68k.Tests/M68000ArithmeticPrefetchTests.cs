@@ -179,10 +179,44 @@ public sealed class M68000ArithmeticPrefetchTests
         Assert.Equal(0x271B, cpu.State.StatusRegister);
     }
 
-    private sealed class WaitedFetchBus(uint finalAddress) : IM68kBus, IM68000BusCycleTiming
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void PcRelativeWordAddRefillsImmediatelyAfterTheWaitedOperand(int dispatch)
+    {
+        var bus = new WaitedFetchBus(0x2000, waitedDataRead: true)
+        {
+            Words =
+            {
+                [0x1000] = 0x6002,
+                [0x1004] = 0xD27A, // ADD.W ($0FFA,PC),D1
+                [0x1006] = 0x0FFA,
+                [0x1008] = 0x4E71,
+                [0x100A] = 0x4E71,
+                [0x2000] = 7
+            }
+        };
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.D[1] = 0x12340003;
+        cpu.ExecuteInstruction();
+
+        cpu.ExecuteInstruction();
+
+        var operandCycle = Assert.IsType<long>(bus.OperandReadyCycle);
+        var finalFetch = bus.Fetches[^1];
+        Assert.Equal(0x100Au, finalFetch.Address);
+        Assert.Equal(operandCycle + bus.M68000BusCycleStartDelay, finalFetch.RequestedCycle);
+        Assert.Equal(bus.Fetches[^2].ReadyCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+        Assert.Equal(0x1234000Au, cpu.State.D[1]);
+    }
+
+    private sealed class WaitedFetchBus(uint finalAddress, bool waitedDataRead = false) : IM68kBus, IM68000BusCycleTiming
     {
         internal Dictionary<uint, ushort> Words { get; } = [];
         internal List<(uint Address, long RequestedCycle, long ReadyCycle)> Fetches { get; } = [];
+        internal long? OperandReadyCycle { get; private set; }
         public int M68000BusCycleStartDelay => 2;
         public bool RequiresExactM68000PipelineFallback => true;
 
@@ -192,6 +226,14 @@ public sealed class M68000ArithmeticPrefetchTests
 
         public ushort ReadWord(uint address, ref long cycle, M68kBusAccessKind kind)
         {
+            if (waitedDataRead && address == finalAddress)
+            {
+                Assert.Equal(M68kBusAccessKind.CpuDataRead, kind);
+                cycle += 20;
+                OperandReadyCycle = cycle;
+                return Words[address];
+            }
+
             Assert.Equal(M68kBusAccessKind.CpuInstructionFetch, kind);
             var requestedCycle = cycle;
             cycle += address == finalAddress ? 20 : 2;
