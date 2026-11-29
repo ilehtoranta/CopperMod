@@ -11580,8 +11580,9 @@ namespace Copper68k
             var timedAbsoluteWordClear = unary == 0x4200 &&
                 size == M68kOperandSize.Word && mode == 7 && reg == 1 &&
                 !clearWithoutRead && _m68000BusCycleTiming is not null;
-            var timedAbsoluteByteTest = unary == 0x4A00 && size == M68kOperandSize.Byte &&
+            var timedAbsoluteTest = unary == 0x4A00 && size is M68kOperandSize.Byte or M68kOperandSize.Word &&
                 mode == 7 && reg == 1 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
+            var timedAbsoluteByteTest = timedAbsoluteTest && size == M68kOperandSize.Byte;
             var timedDisplacementWordTest = unary == 0x4A00 && size == M68kOperandSize.Word &&
                 mode == 5 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var writesEffectiveAddress = unary != 0x4A00;
@@ -11666,7 +11667,7 @@ namespace Copper68k
                     break;
                 case 0x4A00:
                     State.SetSizedLogicFlags(value, size);
-                    if (isMemoryTstLong || timedAbsoluteByteTest || timedDisplacementWordTest)
+                    if (isMemoryTstLong || timedAbsoluteTest || timedDisplacementWordTest)
                     {
                         // The tested operand and the successor refill both
                         // complete before the following instruction starts.

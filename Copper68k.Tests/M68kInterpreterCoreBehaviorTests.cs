@@ -601,6 +601,34 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(-1)]
+	[InlineData((int)M68kOpcodePlanDispatch.KindTable)]
+	[InlineData((int)M68kOpcodePlanDispatch.PackedPlan)]
+	public void AbsoluteLongTstWordCompletesSuccessorFetchBeforeTakenBranchAfterStall(int dispatch)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = 0x1008,
+			DelayedInstructionFetchCycles = 8
+		};
+		Write(bus.Memory, 0x1000,
+			Words(0x6002, 0x4E71, 0x4A79, 0, 0x2000, 0x6704, 0x4E71, 0x4E71, 0x4E71));
+		using var cpu = CreateCycleParityCpu(bus, dispatch >= 0,
+			dispatch < 0 ? M68kOpcodePlanDispatch.KindTable : (M68kOpcodePlanDispatch)dispatch);
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		Assert.Equal(new[] { 0x1008u, 0x100Au, 0x2000u, 0x100Cu },
+			bus.CpuBusPhases.Select(phase => phase.Address));
+		Assert.True(cpu.State.GetFlag(M68kCpuState.Zero));
+
+		cpu.ExecuteInstruction();
+		Assert.Equal(0x1010u, cpu.State.ProgramCounter);
+	}
+
+	[Theory]
 	[InlineData(false, (int)M68kOpcodePlanDispatch.KindTable)]
 	[InlineData(true, (int)M68kOpcodePlanDispatch.KindTable)]
 	[InlineData(true, (int)M68kOpcodePlanDispatch.PackedPlan)]
