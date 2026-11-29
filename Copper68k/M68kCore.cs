@@ -7445,11 +7445,13 @@ namespace Copper68k
             int destinationRegister,
             M68kOperandSize size)
         {
+            var timedPostincrement = IsM68000TimedPostincrementMove(size);
+            if (timedPostincrement)
+                SampleM68000IplAtCurrentBusPhase();
             var value = ReadPostincrement(sourceRegister, size);
             WriteDataRegisterSized(destinationRegister, value, size);
             SetLogicFlags(value, size);
-            if (size == M68kOperandSize.Word && _m68000BusCycleTiming is not null &&
-                !UsesFormatWordExceptionFrames)
+            if (timedPostincrement)
             {
                 // Require the final refill before retirement. The bus tail
                 // still constrains the next operand after the word is ready.
@@ -7458,6 +7460,10 @@ namespace Copper68k
 
             AddInstructionCycles(EstimateMoveCycles(GetEaOperandCycles(3, sourceRegister, size), 0, destinationRegister, size));
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool IsM68000TimedPostincrementMove(M68kOperandSize size)
+            => size != M68kOperandSize.Long && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void ExecuteMoveDataToPostincrement(
@@ -8116,6 +8122,9 @@ namespace Copper68k
             int register,
             M68kOperandSize size)
         {
+            var postincrementAdd = IsM68000PostincrementAdd(line, sourceMode, size);
+            if (postincrementAdd)
+                SampleM68000IplAtCurrentBusPhase();
             var eaValue = ReadRegisterArithmeticSourceEa(sourceMode, sourceRegister, size);
             if (sourceMode == 7 && sourceRegister == 4)
             {
@@ -8148,9 +8157,8 @@ namespace Copper68k
                     break;
             }
 
-            if (!_useM68020BriefIndexedAddressing &&
-                sourceMode == 7 &&
-                sourceRegister == 4)
+            if (postincrementAdd ||
+                (!_useM68020BriefIndexedAddressing && sourceMode == 7 && sourceRegister == 4))
             {
                 CommitRequiredSequentialFinalPrefetch();
             }
@@ -8168,6 +8176,10 @@ namespace Copper68k
                 AddInstructionCycles(cycles);
             }
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool IsM68000PostincrementAdd(int line, int mode, M68kOperandSize size)
+            => line == 0xD && mode == 3 && size != M68kOperandSize.Long && !UsesFormatWordExceptionFrames;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private uint ReadRegisterArithmeticSourceEa(int sourceMode, int sourceRegister, M68kOperandSize size)
@@ -9803,6 +9815,8 @@ namespace Copper68k
             }
 
             var sampleIplBetweenWords = PrefetchMoveSourceExtensionsBeforeRead(srcMode, srcReg, destMode, size);
+            if (srcMode == 3 && destMode == 0 && IsM68000TimedPostincrementMove(size))
+                SampleM68000IplAtCurrentBusPhase();
             var value = sampleIplBetweenWords ? src.ReadLongWithIplSampleBetweenWords() : src.Read();
             if (!moveWritesMemory)
             {
@@ -10313,11 +10327,22 @@ namespace Copper68k
                     return true;
                 }
 
+                var timedIndexedBitChange = operation != 0 && bitMode == 6 && !UsesFormatWordExceptionFrames;
+                if (timedIndexedBitChange)
+                    AddPendingInternalCycles(2);
+
                 var bitEa = ResolveEa(bitMode, bitReg, bitSize, write: operation != 0);
-                if (operation == 0)
+                if (operation == 0 || timedIndexedBitChange)
                     SampleM68000IplAtCurrentBusPhase();
                 var value = bitEa.Read();
                 var bit = State.D[bitRegister] & (bitMode == 0 ? 31u : 7u);
+                var writeDelay = timedIndexedBitChange && operation == 2 ? 2 : 0;
+                if (timedIndexedBitChange)
+                {
+                    CommitRequiredSequentialFinalPrefetch();
+                    if (writeDelay != 0)
+                        AddPendingInternalCycles(writeDelay);
+                }
                 var mask = 1u << (int)bit;
                 State.SetFlag(M68kCpuState.Zero, (value & mask) == 0);
                 if (operation == 0 && !_useM68020BriefIndexedAddressing)
@@ -10335,7 +10360,7 @@ namespace Copper68k
 
                 AddInstructionCycles(operation == 0
                     ? GetDynamicBtstCycles(bitMode, bitReg)
-                    : GetDynamicBitChangeCycles(operation, bitMode, bitReg, bit));
+                    : GetDynamicBitChangeCycles(operation, bitMode, bitReg, bit) + writeDelay);
                 return true;
             }
 
@@ -12146,7 +12171,8 @@ namespace Copper68k
 
             var m68000AbsoluteLongWordCompare = line == 0xB && opmode == 1 &&
                 mode == 7 && eaReg == 1 && !UsesFormatWordExceptionFrames;
-            if (m68000AbsoluteLongWordCompare)
+            var postincrementAdd = !writesEffectiveAddress && IsM68000PostincrementAdd(line, mode, operandSize);
+            if (m68000AbsoluteLongWordCompare || postincrementAdd)
             {
                 SampleM68000IplAtCurrentBusPhase();
             }
@@ -12239,7 +12265,7 @@ namespace Copper68k
                     break;
             }
 
-            if (m68000AbsoluteLongWordCompare ||
+            if (m68000AbsoluteLongWordCompare || postincrementAdd ||
                 (!_useM68020BriefIndexedAddressing && mode == 7 && eaReg == 4 && !writesEffectiveAddress))
             {
                 CommitRequiredSequentialFinalPrefetch();
