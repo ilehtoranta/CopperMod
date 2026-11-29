@@ -7,6 +7,8 @@ public sealed class M68000ArithmeticPrefetchTests
         // LSR.W #1,D0, ADDA.W D0,A2, and MULU.W #2,D6.
         { 0, 0xE248, 4, false }, { 1, 0xE248, 4, false }, { 2, 0xE248, 4, false },
         { 0, 0xD4C0, 4, false }, { 1, 0xD4C0, 4, false }, { 2, 0xD4C0, 4, false },
+        { 0, 0x9084, 4, false }, { 1, 0x9084, 4, false }, { 2, 0x9084, 4, false },
+        { 0, 0xD283, 4, false }, { 1, 0xD283, 4, false }, { 2, 0xD283, 4, false },
         { 0, 0xCCFC, 36, true }, { 1, 0xCCFC, 36, true }, { 2, 0xCCFC, 36, true }
     };
 
@@ -44,7 +46,7 @@ public sealed class M68000ArithmeticPrefetchTests
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(2)]
-    public void ClearLongKeepsItsTwoClocksBeforeTheFinalRefill(int dispatch)
+    public void ClearLongKeepsItsTwoClocksAfterTheFinalRefill(int dispatch)
     {
         var bus = new WaitedFetchBus(0x1008)
         {
@@ -66,10 +68,46 @@ public sealed class M68000ArithmeticPrefetchTests
 
         var finalFetch = bus.Fetches[^1];
         Assert.Equal(0x1008u, finalFetch.Address);
-        Assert.Equal(startCycle + 2 + bus.M68000BusCycleStartDelay, finalFetch.RequestedCycle);
+        Assert.Equal(startCycle + bus.M68000BusCycleStartDelay, finalFetch.RequestedCycle);
         var recognition = (IM68000InterruptRecognition)cpu;
-        Assert.Equal(startCycle + 2, recognition.LastInterruptSampleCycle);
+        Assert.Equal(startCycle, recognition.LastInterruptSampleCycle);
+        Assert.Equal(finalFetch.ReadyCycle + 2, cpu.State.Cycles);
         Assert.Equal(0u, cpu.State.D[0]);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void UnsignedDivideWaitsForTheArithmeticBeforeTheFinalRefill(int dispatch)
+    {
+        const uint dividend = 0x1234;
+        const ushort divisor = 17;
+        var bus = new WaitedFetchBus(0x1008)
+        {
+            Words =
+            {
+                [0x1000] = 0x6002,
+                [0x1004] = 0x86C2, // DIVU.W D2,D3
+                [0x1006] = 0x4E71,
+                [0x1008] = 0x4E71
+            }
+        };
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.D[2] = divisor;
+        cpu.State.D[3] = dividend;
+        cpu.ExecuteInstruction();
+        var startCycle = cpu.State.Cycles;
+        var divideClocks = M68kIntegerSemantics.GetDivideCoreCycles(dividend, divisor, signed: false);
+
+        cpu.ExecuteInstruction();
+
+        var finalFetch = bus.Fetches[^1];
+        Assert.Equal(0x1008u, finalFetch.Address);
+        Assert.Equal(startCycle + divideClocks + bus.M68000BusCycleStartDelay, finalFetch.RequestedCycle);
+        Assert.Equal(startCycle + divideClocks, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+        Assert.Equal(((dividend % divisor) << 16) | (dividend / divisor), cpu.State.D[3]);
     }
 
     private sealed class WaitedFetchBus(uint finalAddress) : IM68kBus, IM68000BusCycleTiming

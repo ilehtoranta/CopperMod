@@ -6793,7 +6793,9 @@ namespace Copper68k
                 case M68kOpcodePlanKind.DataRegisterLongAddToRegister:
                     ExecutePlannedAddLongToDataRegister(opcode);
                     RecordPlannedFast(kind);
-                    return PlannedRetireMode.SequentialOneWordRefill;
+                    return _skipRetirePrefetchTopUp
+                        ? PlannedRetireMode.General
+                        : PlannedRetireMode.SequentialOneWordRefill;
                 case M68kOpcodePlanKind.RegisterShift:
                     ExecutePlannedRegisterShift(opcode);
                     RecordPlannedFast(kind);
@@ -6898,7 +6900,9 @@ namespace Copper68k
                 case M68kOpcodePlanKind.DataRegisterLongAddToRegister:
                     ExecutePackedAddLongToDataRegister(in plan);
                     RecordPlannedFast(kind);
-                    return PlannedRetireMode.SequentialOneWordRefill;
+                    return _skipRetirePrefetchTopUp
+                        ? PlannedRetireMode.General
+                        : PlannedRetireMode.SequentialOneWordRefill;
                 case M68kOpcodePlanKind.RegisterShift:
                     ExecutePlannedRegisterShift(opcode);
                     RecordPlannedFast(kind);
@@ -8141,11 +8145,19 @@ namespace Copper68k
                     break;
             }
 
-            AddInstructionCycles(line == 0xB && opmode < 4
+            var cycles = line == 0xB && opmode < 4
                 ? GetCompareCycles(0, sourceRegister, size)
                 : registerToEa
                     ? GetAluDataToEaCycles(0, sourceRegister, size)
-                    : GetAluEaToDataCycles(0, sourceRegister, size));
+                    : GetAluEaToDataCycles(0, sourceRegister, size);
+            if ((line is 0x9 or 0xD) && opmode == 2 && !UsesFormatWordExceptionFrames)
+            {
+                CompleteM68000PrefetchWithInternalTail(cycles, 4, sampleIplBeforeFetch: true);
+            }
+            else
+            {
+                AddInstructionCycles(cycles);
+            }
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -8269,9 +8281,15 @@ namespace Copper68k
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void ExecutePlannedAddLongToDataRegister(ushort opcode)
+            => ExecuteAddLongToDataRegister((opcode >> 9) & 7, opcode & 7);
+
+        private void ExecuteAddLongToDataRegister(int destinationRegister, int sourceRegister)
         {
-            ExecuteAddLongRegisterOperation((opcode >> 9) & 7, opcode & 7);
-            AddInstructionCycles(8);
+            ExecuteAddLongRegisterOperation(destinationRegister, sourceRegister);
+            if (!UsesFormatWordExceptionFrames)
+                CompleteM68000PrefetchWithInternalTail(8, 4, sampleIplBeforeFetch: true);
+            else
+                AddInstructionCycles(8);
         }
 
         private void ExecutePackedMoveq(in M68kPackedOpcodePlan plan)
@@ -8804,10 +8822,7 @@ namespace Copper68k
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void ExecutePackedAddLongToDataRegister(in M68kPackedOpcodePlan plan)
-        {
-            ExecuteAddLongRegisterOperation(plan.Register, plan.SourceRegister);
-            AddInstructionCycles(8);
-        }
+            => ExecuteAddLongToDataRegister(plan.Register, plan.SourceRegister);
 
         private static M68kOperandSize DecodeQuickSize(ushort opcode)
             => ((opcode >> 6) & 3) switch
@@ -11550,10 +11565,8 @@ namespace Copper68k
             if (operation == 0x4200 && size == M68kOperandSize.Long &&
                 _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
             {
-                // CLR.L Dn spends two clocks before polling and refilling IRC.
-                AddPendingInternalCycles(2);
-                SampleM68000IplBeforeSequentialRefill();
-                CommitRequiredSequentialFinalPrefetch();
+                // MC68000 refills IRC before its two internal clear clocks.
+                CompleteM68000PrefetchWithInternalTail(6, 2, sampleIplBeforeFetch: true);
             }
 
             ExecuteDataRegisterUnaryOperationWithoutCycles(operation, register, size);
@@ -12219,6 +12232,11 @@ namespace Copper68k
                 AddInstructionCyclesFromBase(_instructionCycleFloor, 4);
             }
 
+            var timedAbsoluteLongByteAdd = line == 0xD && opmode == 4 &&
+                mode == 7 && eaReg == 1 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
+            if (timedAbsoluteLongByteAdd)
+                SampleM68000IplAtCurrentBusPhase(immediate: true);
+
             var m68000AbsoluteLongWordCompare = line == 0xB && opmode == 1 &&
                 mode == 7 && eaReg == 1 && !UsesFormatWordExceptionFrames;
             var postincrementAdd = !writesEffectiveAddress && IsM68000PostincrementAdd(line, mode, operandSize);
@@ -12303,6 +12321,8 @@ namespace Copper68k
                     if (registerToEa)
                     {
                         result = Add(eaValue, regValue, operandSize, setExtend: true);
+                        if (timedAbsoluteLongByteAdd)
+                            CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
                         CompletePredecrementLongDestinationBeforeWrite();
                         eaOperand.Write(result, readModifyWrite: true);
                     }
@@ -12327,7 +12347,11 @@ namespace Copper68k
                 : registerToEa
                     ? GetAluDataToEaCycles(mode, eaReg, operandSize)
                     : GetAluEaToDataCycles(mode, eaReg, operandSize);
-            if ((line is 0x9 or 0xD) && opmode == 2 &&
+            if ((line is 0x9 or 0xD) && opmode == 2 && mode == 0 && !UsesFormatWordExceptionFrames)
+            {
+                CompleteM68000PrefetchWithInternalTail(cycles, 4, sampleIplBeforeFetch: true);
+            }
+            else if ((line is 0x9 or 0xD) && opmode == 2 &&
                 mode >= 2 && (mode != 7 || eaReg != 4))
             {
                 CompleteM68000PrefetchWithInternalTail(cycles, 2);
@@ -12771,6 +12795,15 @@ namespace Copper68k
                 AddInstructionCycles(8 + CountBits(registerMask) * predecrementTransferCycles);
                 CommitMovemRetirementPrefetchIfRequestPhaseStarted();
                 return;
+            }
+
+            if (directionMemoryToRegisters && mode == 6 &&
+                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
+            {
+                // The mask fetch refills the index extension. Its wait
+                // states must retire before the two index clocks begin.
+                State.Cycles = Math.Max(State.Cycles, _cpuBusReadyCycle);
+                AddPendingInternalCycles(2);
             }
 
             var m68000LongDisplacementStore = !directionMemoryToRegisters &&

@@ -485,6 +485,66 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		Assert.Equal(0x1008u, cpu.State.ProgramCounter);
 	}
 
+	[Theory]
+	[InlineData(0)]
+	[InlineData(1)]
+	[InlineData(2)]
+	public void AbsoluteLongByteAddCommitsTheWaitedRefillBeforeWritingMemory(int dispatch)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = 0x100C,
+			DelayedInstructionFetchCycles = 10
+		};
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0xD139, 0, 0x2000, 0x4E71, 0x4E71));
+		bus.Memory[0x2000] = 2;
+		using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+		cpu.Reset(0x1000, 0x8000);
+		cpu.State.D[0] = 3;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var phases = bus.CpuBusPhases;
+		Assert.Equal(new uint[] { 0x1008, 0x100A, 0x2000, 0x100C, 0x2000 }, phases.Select(phase => phase.Address));
+		Assert.Equal(M68kBusAccessKind.CpuDataRead, phases[2].AccessKind);
+		Assert.Equal(M68kBusAccessKind.CpuInstructionFetch, phases[3].AccessKind);
+		Assert.Equal(M68kBusAccessKind.CpuDataWrite, phases[4].AccessKind);
+		Assert.Equal(phases[1].CompletedCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+		Assert.Equal(5, bus.Memory[0x2000]);
+	}
+
+	[Theory]
+	[InlineData(0)]
+	[InlineData(1)]
+	[InlineData(2)]
+	public void IndexedMovemSpendsItsAddressClocksBeforeTheSuccessorRefill(int dispatch)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = 0x1008,
+			DelayedInstructionFetchCycles = 10
+		};
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x4CB1, 0x0003, 0x4000, 0x4E71, 0x4E71));
+		Write(bus.Memory, 0x2004, Words(0x8001, 0x0002, 0x1111));
+		using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+		cpu.Reset(0x1000, 0x8000);
+		cpu.State.A[1] = 0x2000;
+		cpu.State.D[4] = 4;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var phases = bus.CpuBusPhases;
+		Assert.Equal(new uint[] { 0x1008, 0x100A, 0x2004, 0x2006, 0x2008, 0x100C }, phases.Select(phase => phase.Address));
+		Assert.Equal(phases[0].CompletedCycle + 2, phases[1].RequestedCycle);
+		Assert.Equal(0xFFFF8001u, cpu.State.D[0]);
+		Assert.Equal(2u, cpu.State.D[1]);
+		Assert.Equal(0x2000u, cpu.State.A[1]);
+	}
+
 	[Fact]
 	public void CpuDataReadWaitsBehindPendingPrefetch()
 	{
