@@ -8,6 +8,16 @@ using System.Runtime.CompilerServices;
 
 namespace Copper68k
 {
+    /// <summary>
+    /// Allows a 68EC020 bus to handle operands that cross the 24-bit address boundary.
+    /// The bus must wrap each physical transfer while preserving its port's lane grouping.
+    /// </summary>
+    public interface IM68EC020WrappingBus : IM68kBus
+    {
+        /// <summary>Whether this bus handles wrapped word and longword operands.</summary>
+        bool WrapsM68EC020Operands { get; }
+    }
+
     internal class M68EC020AddressMaskedBus : IM68kModuleAccessBus,
         IM68kBus, IM68kFunctionCodeBus,
         IM68kFastMemoryBus,
@@ -15,6 +25,7 @@ namespace Copper68k
     {
         private const uint AddressMask = 0x00FF_FFFFu;
         private readonly IM68kBus _bus;
+        private readonly bool _wrapsOperands;
         private readonly IM68kCodeReader? _codeReader;
         private readonly IM68kFastMemoryBus? _fastMemoryBus;
         private readonly IM68kPhysicalAddressMap? _physicalAddressMap;
@@ -29,6 +40,7 @@ namespace Copper68k
         internal M68EC020AddressMaskedBus(IM68kBus bus)
         {
             _bus = bus ?? throw new ArgumentNullException(nameof(bus));
+            _wrapsOperands = bus is IM68EC020WrappingBus { WrapsM68EC020Operands: true };
             _codeReader = bus as IM68kCodeReader;
             _fastMemoryBus = bus as IM68kFastMemoryBus;
             _physicalAddressMap = bus as IM68kPhysicalAddressMap;
@@ -57,7 +69,7 @@ namespace Copper68k
         public ushort ReadWord(uint address, ref long cycle, M68kBusAccessKind accessKind)
         {
             var physical = Mask(address);
-            if (physical != AddressMask) return _bus.ReadWord(physical, ref cycle, accessKind);
+            if (physical != AddressMask || _wrapsOperands) return _bus.ReadWord(physical, ref cycle, accessKind);
             var high = _bus.ReadByte(physical, ref cycle, accessKind);
             return (ushort)((high << 8) | _bus.ReadByte(0, ref cycle, accessKind));
         }
@@ -65,7 +77,7 @@ namespace Copper68k
         public uint ReadLong(uint address, ref long cycle, M68kBusAccessKind accessKind)
         {
             var physical = Mask(address);
-            if (physical <= AddressMask - 3) return _bus.ReadLong(physical, ref cycle, accessKind);
+            if (physical <= AddressMask - 3 || _wrapsOperands) return _bus.ReadLong(physical, ref cycle, accessKind);
             var high = ReadWord(physical, ref cycle, accessKind);
             return ((uint)high << 16) | ReadWord(unchecked(physical + 2), ref cycle, accessKind);
         }
@@ -76,7 +88,7 @@ namespace Copper68k
         public void WriteWord(uint address, ushort value, ref long cycle, M68kBusAccessKind accessKind)
         {
             var physical = Mask(address);
-            if (physical != AddressMask) { _bus.WriteWord(physical, value, ref cycle, accessKind); return; }
+            if (physical != AddressMask || _wrapsOperands) { _bus.WriteWord(physical, value, ref cycle, accessKind); return; }
             _bus.WriteByte(physical, (byte)(value >> 8), ref cycle, accessKind);
             _bus.WriteByte(0, (byte)value, ref cycle, accessKind);
         }
@@ -84,7 +96,7 @@ namespace Copper68k
         public void WriteLong(uint address, uint value, ref long cycle, M68kBusAccessKind accessKind)
         {
             var physical = Mask(address);
-            if (physical <= AddressMask - 3) { _bus.WriteLong(physical, value, ref cycle, accessKind); return; }
+            if (physical <= AddressMask - 3 || _wrapsOperands) { _bus.WriteLong(physical, value, ref cycle, accessKind); return; }
             WriteWord(physical, (ushort)(value >> 16), ref cycle, accessKind);
             WriteWord(unchecked(physical + 2), (ushort)value, ref cycle, accessKind);
         }

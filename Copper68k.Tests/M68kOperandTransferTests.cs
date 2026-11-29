@@ -71,6 +71,20 @@ public sealed class M68kOperandTransferTests
         Assert.Equal(0xcafebabeu, state.D[2]);
     }
 
+    [Fact]
+    public void Ec020WrapsLongwordForBusesWithoutBoundarySupport()
+    {
+        var bus = new SparseRecordingBus();
+        var masked = M68EC020AddressMaskedBus.Create(bus);
+        long cycle = 0;
+
+        masked.WriteLong(0x00ffffff, 0x12345678, ref cycle, M68kBusAccessKind.CpuDataWrite);
+        Assert.Equal(0x12345678u, masked.ReadLong(0x00ffffff, ref cycle, M68kBusAccessKind.CpuDataRead));
+        uint[] expectedAddresses = [0x00ffffffu, 0u, 1u];
+        Assert.Equal(expectedAddresses, bus.Accesses.Where(a => a.Write).Select(a => a.Address));
+        Assert.Equal(expectedAddresses, bus.Accesses.Where(a => !a.Write).Select(a => a.Address));
+    }
+
     private sealed class FunctionCodeBus : SparseRecordingBus, IM68kBus, IM68kFunctionCodeBus
     {
         public byte? AlternateFunctionCode { get; set; }

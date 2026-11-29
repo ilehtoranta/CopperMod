@@ -67,6 +67,52 @@ public sealed class M68040ArchitecturalPagingTests
         Assert.Equal(0x7009u, bus.ReadLong(0x6408)); Assert.Equal(0x5001u, bus.ReadLong(0x4408));
     }
 
+    [Theory]
+    [InlineData(false, false, false, 0x2ffdu)]
+    [InlineData(false, true, false, 0x2ffeu)]
+    [InlineData(false, false, true, 0x2fffu)]
+    [InlineData(true, true, false, 0x5ffdu)]
+    [InlineData(true, false, false, 0x5ffeu)]
+    [InlineData(true, true, true, 0x5fffu)]
+    public void FormatSevenMarksOnlySecondPageTranslationFaults(
+        bool eightK, bool write, bool faultOnFirstPage, uint address)
+    {
+        var bus = new Copper68kTestBus(0x10000);
+        bus.WriteWords(0x1000, write ? (ushort)0x2080 : (ushort)0x2010, 0x4e71);
+        bus.WriteWord(0x3000, 0x4e71);
+        bus.WriteLong(8, 0x3000);
+        bus.WriteLong(0x4000, 0x4202);
+        bus.WriteLong(0x4200, 0x4402);
+        bus.WriteLong(0x4400, 1); // Vector page.
+        bus.WriteLong(eightK ? 0x4410u : 0x441cu, eightK ? 0x8001u : 0x7001u); // Identity-mapped stack.
+        bus.WriteLong(0x4408, faultOnFirstPage ? 0u : eightK ? 0xc001u : 0x5001u);
+        uint stack = eightK ? 0xa000u : 0x8000u;
+
+        using var cpu = M68kCoreFactory.Default.Create(M68kCpuModel.M68040, bus);
+        cpu.Reset(0x1000, stack);
+        cpu.State.A[0] = address;
+        cpu.State.D[0] = 0x12345678;
+        cpu.State.M68040Mmu.SupervisorRootPointer = 0x4000;
+        cpu.State.M68040Mmu.InstructionTransparentTranslation0 = 0xa000;
+        cpu.State.M68040Mmu.TranslationControl = eightK ? 0xc000u : 0x8000u;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x3000u, cpu.State.ProgramCounter);
+        var frame = stack - 60;
+        Assert.Equal(0x7008, bus.ReadWord(frame + 6));
+        Assert.Equal(faultOnFirstPage ? 0x400 : 0xc00, bus.ReadWord(frame + 12) & 0xc00);
+        var nextPage = eightK ? 0x6000u : 0x3000u;
+        Assert.Equal(faultOnFirstPage ? address : nextPage, bus.ReadLong(frame + 20));
+        if (write && !faultOnFirstPage)
+        {
+            uint firstPhysical = eightK ? 0xc000u + (address & 0x1fffu) : 0x5000u + (address & 0xfffu);
+            long cycle = 0;
+            Assert.Equal(0x12, bus.ReadByte(firstPhysical, ref cycle, M68kBusAccessKind.CpuDataRead));
+        }
+    }
+
     [Fact]
     public void LongOperandSpanningPagesUsesBothTranslations()
     {

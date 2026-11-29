@@ -27,7 +27,7 @@ internal sealed class M68040MmuState
     public bool Enabled => (_tc & 0x8000) != 0;
     internal bool DirectIdentityAccessEnabled => BypassTranslation ||
         (!Enabled && ((_itt0 | _itt1 | _dtt0 | _dtt1) & 0x8000) == 0);
-    private uint OffsetMask => (_tc & 0x4000) != 0 ? 0x1FFFu : 0xFFFu;
+    internal uint OffsetMask => (_tc & 0x4000) != 0 ? 0x1FFFu : 0xFFFu;
 
     private void Set(ref uint field, uint value)
     {

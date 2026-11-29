@@ -14614,7 +14614,7 @@ namespace Copper68k
                 _minimalCycleTiming &&
                 _amigaBus != null &&
                 size == M68kOperandSize.Byte &&
-                Normalize(physicalAddress) == 0x00BF_E001u;
+                physicalAddress == 0x00BF_E001u;
 
         private uint TranslateM68040DataAddress(uint address, bool write)
             => TranslateM68040DataAddress(address, write, M68kOperandSize.Byte);
@@ -14645,7 +14645,7 @@ namespace Copper68k
 
             if (TryTranslateM68040Address(address, accessKind, write, byteCount, out var physical, out var fault))
             {
-                return Normalize(physical);
+                return physical;
             }
 
             var stackedProgramCounter = accessKind == M68kBusAccessKind.CpuInstructionFetch
@@ -14889,8 +14889,7 @@ namespace Copper68k
                 memory == null || offset < 0 || offset > memory.Length - 4)
                 return false;
 
-            WriteDirectRamWord(memory, offset + 2, (ushort)value);
-            WriteDirectRamWord(memory, offset, (ushort)(value >> 16));
+            WriteDirectRamLong(memory, offset, value);
             _fastMemoryBus.CompleteJitZeroWaitWrite(address, 4);
             return true;
         }

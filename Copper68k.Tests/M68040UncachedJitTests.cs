@@ -294,6 +294,49 @@ public sealed class M68040UncachedJitTests
         Assert.True(cpu.GetJitStatistics().Invalidations > invalidations);
     }
 
+    [Fact]
+    public void TimedBsrWritesAnAlignedReturnAddressAsOneLongword()
+    {
+        const uint code = 0x00500000, stack = 0x00700000;
+        var bus = new WritableCodeBus();
+        bus.Initialize(code, 0x610e, 2); // BSR.S $500010
+        Assert.True(M68kDecoder.TryDecode(bus, code, out var decoded, out _, M68kJitCpuModel.M68040));
+        var trace = CompileV2ForTest(code, [decoded], "Tier1", pureCpu: false);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: true, enableUncachedFastRamTraces: true);
+        cpu.Reset(code, stack);
+
+        Assert.Equal(1, (int)trace.DynamicInvoke(cpu, 1, 100L, new Boundary())!);
+        Assert.Equal(stack - 4, cpu.State.A[7]);
+        Assert.Equal(new BusAccess(stack - 4, 4, true, code + 2, M68kBusAccessKind.CpuDataWrite),
+            Assert.Single(bus.Accesses.Where(a => a.Write)));
+    }
+
+    [Theory]
+    [InlineData(0x01002000u)]
+    [InlineData(0x0f002000u)]
+    [InlineData(0x11002000u)]
+    public void WarmCompiledLongwordsRetainTheFullDataAddress(uint source)
+    {
+        const uint code = 0x00500000;
+        var destination = source + 0x100;
+        var bus = new WritableCodeBus();
+        bus.Initialize(code, 0x20102280, 4); // MOVE.L (A0),D0; MOVE.L D0,(A1)
+        bus.Initialize(code + 4, 0x60fa, 2); // BRA.S code
+        bus.Initialize(source, 0x12345678, 4);
+        bus.Initialize(source & 0xffffff, 0x11223344, 4);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: true, enableUncachedFastRamTraces: true);
+        cpu.Reset(code, 0x8000);
+        cpu.State.A[0] = source;
+        cpu.State.A[1] = destination;
+
+        Assert.Equal(300, cpu.ExecuteInstructions(300, 50000, new Boundary()));
+        Assert.True(cpu.GetJitStatistics().CompiledInstructions > 0);
+        Assert.All(bus.Accesses.Where(a => a.Kind != M68kBusAccessKind.CpuInstructionFetch),
+            a => Assert.Equal(a.Write ? destination : source, a.Address));
+        Assert.Equal(0x12345678u, bus.Peek(destination, 4));
+        Assert.Equal(0u, bus.Peek(destination & 0xffffff, 4));
+    }
+
     private sealed class Boundary : IM68kBusAccessTraceBatchBoundary, IM68kPureCpuTraceBatchBoundary
     {
         public Action? AtBatchEntry { get; set; }
