@@ -2450,6 +2450,65 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(0x81C1, 0u, 50, 146, false, 0, 0, 0)] // DIVS.W D1,D0
+	[InlineData(0x81C1, 0u, -50, 148, true, 0, 6, 0)]
+	[InlineData(0x81C1, 0x0032_0000u, -50, 12, false, 0, 0, 0)]
+	[InlineData(0x80C1, 0u, 50, 132, false, 0, 6, 0)] // DIVU.W D1,D0
+	[InlineData(0x80C1, 0x0032_0000u, 50, 6, false, 0, 0, 0)]
+	[InlineData(0x81D0, 0u, 50, 146, false, 6, 4, 0)] // DIVS.W (A0),D0
+	[InlineData(0x80D0, 0u, 50, 132, false, 4, 0, 0)]
+	[InlineData(0x81E0, 0u, 50, 146, false, 6, 4, 2)] // DIVS.W -(A0),D0
+	[InlineData(0x81F0, 0u, 50, 146, false, 6, 4, 6)] // DIVS.W (0,A0,D2.W),D0
+	[InlineData(0x80FB, 0u, 50, 132, false, 6, 4, 6)] // DIVU.W (0,PC,D2.W),D0
+	public void M68000WordDividePollsAndRefillsAfterInternalExecution(
+		ushort opcode, uint dividend, short divisor, int internalCycles, bool earlyIplPoll,
+		int operandWait, int fetchWait, int operandReadOffset)
+	{
+		var indexed = opcode is 0x81F0 or 0x80FB;
+		var nextOpcodeAddress = indexed ? 0x1008u : 0x1006u;
+		var refillAddress = nextOpcodeAddress + 2;
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = refillAddress,
+			DelayedInstructionFetchCycles = fetchWait,
+			DelayedWordReadAddress = 0x2000,
+			DelayedWordReadCycles = operandWait
+		};
+		Write(bus.Memory, 0x1000, indexed
+			? Words(0x6002, 0x4E71, opcode, 0x2000, 0x4E71, 0x4E71)
+			: Words(0x6002, 0x4E71, opcode, 0x4E71, 0x4E71));
+		Write(bus.Memory, 0x2000, Words(unchecked((ushort)divisor)));
+		using var cpu = CreateCycleParityCpu(bus, enableOpcodePlan: earlyIplPoll);
+		cpu.ExecuteInstruction(); // Prime the divide and its following word.
+		cpu.State.D[0] = dividend;
+		cpu.State.D[1] = unchecked((ushort)divisor);
+		cpu.State.D[2] = opcode == 0x80FB ? 0xFFAu : 0u;
+		cpu.State.A[0] = opcode == 0x81E0 ? 0x2002u : 0x2000u;
+		bus.CpuBusPhases.Clear();
+		var start = cpu.State.Cycles;
+
+		var elapsed = cpu.ExecuteInstruction();
+
+		if ((opcode & 0x38) != 0)
+		{
+			var operand = Assert.Single(bus.CpuBusPhases, access => access.Address == 0x2000);
+			Assert.Equal(start + operandReadOffset, operand.RequestedCycle);
+		}
+		if (indexed)
+		{
+			var opcodeFetch = Assert.Single(bus.CpuBusPhases, access => access.Address == nextOpcodeAddress);
+			Assert.Equal(start + 2, opcodeFetch.RequestedCycle);
+		}
+		var phase = Assert.Single(bus.CpuBusPhases, access => access.Address == refillAddress);
+		var sourceCycles = (opcode & 0x38) == 0 ? 0 : operandReadOffset + 4 + operandWait;
+		var refill = start + sourceCycles + internalCycles;
+		Assert.Equal(refill, phase.RequestedCycle);
+		Assert.Equal(refill - (earlyIplPoll ? 2 : 0), ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+		Assert.Equal(sourceCycles + internalCycles + 4 + fetchWait, elapsed);
+		Assert.Equal(nextOpcodeAddress, cpu.State.ProgramCounter);
+	}
+
+	[Theory]
 	[InlineData(0xC141, 6, 0x1008u, false)]
 	[InlineData(0xC149, 6, 0x1008u, true)]
 	[InlineData(0xC189, 6, 0x1008u, false)]

@@ -12012,6 +12012,12 @@ namespace Copper68k
                     return true;
                 }
 
+                if (_m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames &&
+                    (mode is 4 or 6 || (mode == 7 && eaReg == 3)))
+                {
+                    AddPendingInternalCycles(2);
+                }
+
                 var sourceEa = ResolveEa(
                     mode,
                     eaReg,
@@ -12076,10 +12082,7 @@ namespace Copper68k
                     }
                 }
 
-                AddInternalNoBusInstructionCycles(
-                    4 + GetDivideCycles(sourceEa.EaCycles, dividend, (ushort)divisor, signed: opmode == 7),
-                    4 + GetDivideCoreCycles(dividend, (ushort)divisor, signed: opmode == 7),
-                    M68kInternalNoBusWindowKind.Divide);
+                CompleteWordDivide(sourceEa.EaCycles, dividend, (ushort)divisor, signed: opmode == 7);
                 return true;
             }
 
@@ -12477,6 +12480,35 @@ namespace Copper68k
                 AddInternalNoBusInstructionCycles(
                     sourceEaCycles + multiplyCycles, multiplyCycles, M68kInternalNoBusWindowKind.Multiply);
             }
+        }
+
+        private void CompleteWordDivide(int sourceEaCycles, uint dividend, ushort divisor, bool signed)
+        {
+            var internalCycles = GetDivideCoreCycles(dividend, divisor, signed);
+            var instructionCycles = sourceEaCycles + internalCycles + 4;
+            if (_m68000BusCycleTiming is not { } busTiming || UsesFormatWordExceptionFrames)
+            {
+                AddInternalNoBusInstructionCycles(
+                    instructionCycles, internalCycles + 4, M68kInternalNoBusWindowKind.Divide);
+                return;
+            }
+
+            // Resolve the divisor read before starting the internal work, so
+            // contention on either transfer adds to the instruction duration.
+            FlushDeferredCpuTimingBoundary();
+            var operandRetirement = Math.Max(_cpuRetireBusCycle, _cpuBusCycle - busTiming.M68000BusCycleStartDelay);
+            var divideStart = Math.Max(_instructionCycleStart + sourceEaCycles, operandRetirement);
+            var divideEnd = divideStart + internalCycles;
+            State.Cycles = divideEnd;
+
+            // A nonnegative dividend and negative divisor poll two clocks
+            // earlier unless the divider takes the absolute-overflow path.
+            var earlyIplPoll = signed && (int)dividend >= 0 && (short)divisor < 0 &&
+                (dividend >> 16) < (uint)-(int)(short)divisor;
+            _instructionInterruptSample = new M68000InterruptSample(divideEnd - (earlyIplPoll ? 2 : 0));
+            RegisterDeferredInterruptSamples();
+            AddInstructionCycles(instructionCycles);
+            CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
         }
 
         private void CompleteM68000PrefetchWithInternalTail(
@@ -15531,9 +15563,6 @@ namespace Copper68k
 
             return baseCycles;
         }
-
-        private static int GetDivideCycles(int sourceEaCycles, uint dividend, ushort divisor, bool signed)
-            => M68kIntegerSemantics.GetDivideCycles(sourceEaCycles, dividend, divisor, signed);
 
         private static int GetMultiplyCoreCycles(uint sourceValue, bool signed)
             => M68kIntegerSemantics.GetMultiplyCoreCycles(sourceValue, signed);
