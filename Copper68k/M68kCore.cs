@@ -12188,13 +12188,24 @@ namespace Copper68k
                 mode is 4 or 5 or 6
                     ? -2
                     : 0;
-            var eaOperand = ResolveEa(
-                mode,
-                eaReg,
-                operandSize,
-                write: writesEffectiveAddress,
-                completeWordPostIncrementBeforeRead: operandSize == M68kOperandSize.Word,
-                addressErrorStackedProgramCounterOffset: addressErrorStackedProgramCounterOffset);
+            var indexedAddSubtract = (line is 0x9 or 0xD) && !writesEffectiveAddress && mode == 6 &&
+                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
+            var eaOperand = indexedAddSubtract
+                ? ResolveEaWithoutPrefetchTopUp(mode, eaReg, operandSize)
+                : ResolveEa(
+                    mode,
+                    eaReg,
+                    operandSize,
+                    write: writesEffectiveAddress,
+                    completeWordPostIncrementBeforeRead: operandSize == M68kOperandSize.Word,
+                    addressErrorStackedProgramCounterOffset: addressErrorStackedProgramCounterOffset);
+            if (indexedAddSubtract)
+            {
+                // The index calculation precedes the extension's replacement fetch.
+                AddPendingInternalCycles(2);
+                TopUpPrefetchOne();
+            }
+
             if (writesEffectiveAddress && operandSize == M68kOperandSize.Long && mode == 4)
             {
                 SetAddressRegister(eaReg, eaOperand.Address);
@@ -12302,6 +12313,7 @@ namespace Copper68k
             }
 
             if (m68000AbsoluteLongWordCompare || postincrementAdd ||
+                (indexedAddSubtract && operandSize != M68kOperandSize.Long) ||
                 (!_useM68020BriefIndexedAddressing && mode == 7 && eaReg == 4 && !writesEffectiveAddress))
             {
                 CommitRequiredSequentialFinalPrefetch();
@@ -14258,6 +14270,12 @@ namespace Copper68k
             if (extensionWordCount <= 0)
             {
                 return false;
+            }
+
+            if (sourceMode == 6 && destinationMode == 0 &&
+                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
+            {
+                AddPendingInternalCycles(2);
             }
 
             PrefetchFallthroughBeforeMemoryWriteback();

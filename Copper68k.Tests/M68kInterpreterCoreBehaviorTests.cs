@@ -2504,6 +2504,41 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(0xD030, 0)] // ADD.B (0,A0,D2.W),D0
+	[InlineData(0xD030, 6)]
+	[InlineData(0x9030, 0)] // SUB.B (0,A0,D2.W),D0
+	[InlineData(0x9030, 6)]
+	[InlineData(0x3030, 0)] // MOVE.W (0,A0,D2.W),D0
+	[InlineData(0x3030, 6)]
+	public void M68000IndexedDataSourceKeepsTheRefillsOnEitherSideOfTheOperand(
+		ushort opcode, int readWait)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DataByteReadDelayCycles = readWait,
+			DelayedWordReadAddress = 0x2006,
+			DelayedWordReadCycles = readWait
+		};
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0x2000, 0x4E71, 0x4E71));
+		Write(bus.Memory, 0x2006, Words(0x0102));
+		using var cpu = CreateCycleParityCpu(bus, true);
+		cpu.State.A[0] = 0x2000;
+		cpu.State.D[2] = 6;
+		cpu.ExecuteInstruction();
+		var extensionRequest = bus.CpuBusPhases[^1].RequestedCycle;
+		bus.CpuBusPhases.Clear();
+
+		var elapsed = cpu.ExecuteInstruction();
+
+		Assert.Equal(new uint[] { 0x1008, 0x2006, 0x100a },
+			bus.CpuBusPhases.Select(phase => phase.Address));
+		Assert.Equal(extensionRequest + 6, bus.CpuBusPhases[0].RequestedCycle);
+		Assert.Equal(bus.CpuBusPhases[0].RequestedCycle + 4, bus.CpuBusPhases[1].RequestedCycle);
+		Assert.Equal(bus.CpuBusPhases[1].RequestedCycle + 4 + readWait, bus.CpuBusPhases[2].RequestedCycle);
+		Assert.Equal(14 + readWait, elapsed);
+	}
+
+	[Theory]
 	[InlineData(4, 10, false)]
 	[InlineData(20, 12, true)]
 	public void M68000ImmediateBsetRetainsItsInternalClocksAfterDmaWait(
