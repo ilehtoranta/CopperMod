@@ -7794,7 +7794,7 @@ namespace Copper68k
                     break;
             }
 
-            if (!_useM68020BriefIndexedAddressing && mode == 0)
+            if (!_useM68020BriefIndexedAddressing && (mode == 0 || isCompare))
             {
                 CommitRequiredSequentialFinalPrefetch();
             }
@@ -8698,7 +8698,7 @@ namespace Copper68k
                     break;
             }
 
-            if (!_useM68020BriefIndexedAddressing && plan.DestinationMode == 0)
+            if (!_useM68020BriefIndexedAddressing && (plan.DestinationMode == 0 || !writesEffectiveAddress))
             {
                 CommitRequiredSequentialFinalPrefetch();
             }
@@ -10370,6 +10370,10 @@ namespace Copper68k
                 var compareAddress = FetchLong();
                 var compareDestination = ReadByte(compareAddress);
                 SetCompareByteFlags(compareDestination, compareImmediate);
+                if (!_useM68020BriefIndexedAddressing)
+                {
+                    CommitRequiredSequentialFinalPrefetch();
+                }
                 AddInstructionCycles(GetCmpiCycles(M68kOperandSize.Byte, 7, 1));
                 return true;
             }
@@ -10465,7 +10469,7 @@ namespace Copper68k
                     break;
             }
 
-            if (!_useM68020BriefIndexedAddressing && mode == 0)
+            if (!_useM68020BriefIndexedAddressing && (mode == 0 || !writesEffectiveAddress))
             {
                 CommitRequiredSequentialFinalPrefetch();
             }

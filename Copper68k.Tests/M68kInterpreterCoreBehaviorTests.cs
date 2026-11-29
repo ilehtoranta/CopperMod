@@ -629,6 +629,38 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(-1)]
+	[InlineData((int)M68kOpcodePlanDispatch.KindTable)]
+	[InlineData((int)M68kOpcodePlanDispatch.PackedPlan)]
+	public void PostincrementCmpiWordCompletesSuccessorFetchBeforeTakenBranchAfterStall(int dispatch)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = 0x1008,
+			DelayedInstructionFetchCycles = 4,
+			DelayedWordReadAddress = 0x2000,
+			DelayedWordReadCycles = 4
+		};
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x0C5A, 0x4489, 0x66FA, 0x4E71));
+		Write(bus.Memory, 0x2000, Words(0xAAAA));
+		using var cpu = CreateCycleParityCpu(bus, dispatch >= 0,
+			dispatch < 0 ? M68kOpcodePlanDispatch.KindTable : (M68kOpcodePlanDispatch)dispatch);
+		cpu.State.A[2] = 0x2000;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		Assert.Equal(new[] { 0x1008u, 0x2000u, 0x100Au },
+			bus.CpuBusPhases.Select(phase => phase.Address));
+		Assert.Equal(0x2002u, cpu.State.A[2]);
+		Assert.False(cpu.State.GetFlag(M68kCpuState.Zero));
+
+		cpu.ExecuteInstruction();
+		Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+	}
+
+	[Theory]
 	[InlineData(false, 0, false)]
 	[InlineData(false, 2, false)]
 	[InlineData(false, 4, false)]
