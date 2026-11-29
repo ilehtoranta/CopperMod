@@ -1216,6 +1216,11 @@ namespace Copper68k
             }
 
             var pc = Normalize(State.ProgramCounter);
+            // The trace index still uses the Amiga address canonicalization.
+            // A full-width 68040 PC must never dispatch through a low-address alias.
+            if (_cpuModel == M68kJitCpuModel.M68040 && State.ProgramCounter != pc)
+                return 0;
+
             if (!CanUseJitForCacheState(pc, out var addressEligibilityChecked))
             {
                 _pendingFallbackReason = M68kJitFallbackReason.CacheState;
@@ -1537,6 +1542,11 @@ namespace Copper68k
                 }
 
                 var pc = Normalize(_v2PendingOutOfBlockBranchTarget);
+                if (_cpuModel == M68kJitCpuModel.M68040 && State.ProgramCounter != pc)
+                {
+                    ClearPendingV2OutOfBlockBranch();
+                    break;
+                }
                 if (remaining <= 0 ||
                     State.Halted ||
                     State.Stopped)
@@ -2323,6 +2333,11 @@ namespace Copper68k
                 }
 
                 var pc = Normalize(_v2PendingOutOfBlockBranchTarget);
+                if (_cpuModel == M68kJitCpuModel.M68040 && State.ProgramCounter != pc)
+                {
+                    ClearPendingV2OutOfBlockBranch();
+                    break;
+                }
                 if (State.Cycles >= batchTargetCycle)
                 {
                     _counters.V2TraceHandoffNoCycleSlack++;
@@ -13060,7 +13075,7 @@ namespace Copper68k
                     PushLong(State.ProgramCounter);
             }
 
-            State.ProgramCounter = Normalize(target);
+            State.ProgramCounter = _cpuModel == M68kJitCpuModel.M68040 ? target : Normalize(target);
             AddCycles(cycles);
             return true;
         }
@@ -13503,7 +13518,7 @@ namespace Copper68k
 
                     var register = 15 - bit;
                     address -= (uint)size;
-                    var value = register < 8 ? State.D[register] : State.A[register - 8];
+                    var value = GetMovemPredecrementRegister(register, ea.Register, size);
                     WriteMemoryValue(address, value, size);
                 }
 
@@ -13549,6 +13564,16 @@ namespace Copper68k
             }
 
             AddCycles(8 + CountBits(registerMask) * (size == M68kOperandSize.Long ? 8 : 4));
+        }
+
+        private uint GetMovemPredecrementRegister(int register, int baseRegister, M68kOperandSize size)
+        {
+            if (register < 8) return State.D[register];
+            int addressRegister = register - 8;
+            uint value = State.A[addressRegister];
+            return _cpuModel == M68kJitCpuModel.M68040 && addressRegister == baseRegister
+                ? unchecked(value - (uint)size)
+                : value;
         }
 
         private void ExecuteMovep(
@@ -13610,7 +13635,7 @@ namespace Copper68k
 
                     var register = 15 - bit;
                     address -= (uint)size;
-                    var value = register < 8 ? State.D[register] : State.A[register - 8];
+                    var value = GetMovemPredecrementRegister(register, ea.Register, size);
                     WriteMemoryValueForV2Batch(address, value, size);
                 }
 

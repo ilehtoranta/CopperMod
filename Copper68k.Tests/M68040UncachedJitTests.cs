@@ -337,6 +337,76 @@ public sealed class M68040UncachedJitTests
         Assert.Equal(0u, bus.Peek(destination & 0xffffff, 4));
     }
 
+    [Fact]
+    public void HighCodeAddressDoesNotReuseAWarmedLowAddressTrace()
+    {
+        const uint code = 0x01500000, alias = 0x00500000;
+        var bus = new WritableCodeBus();
+        bus.Initialize(code, 0x203c1234, 4); // MOVE.L #$12345678,D0
+        bus.Initialize(code + 4, 0x567860f8, 4); // BRA.S back
+        bus.Initialize(alias, 0x203cdead, 4); // MOVE.L #$DEADBEEF,D0
+        bus.Initialize(alias + 4, 0xbeef60f8, 4);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: true,
+            enableUncachedFastRamTraces: true);
+        var boundary = new Boundary();
+        cpu.Reset(alias, 0x8000);
+        Assert.Equal(300, cpu.ExecuteInstructions(300, 50000, boundary));
+        Assert.True(cpu.GetJitStatistics().CompiledInstructions > 0);
+        Assert.Equal(0xdeadbeefu, cpu.State.D[0]);
+
+        cpu.State.ProgramCounter = code;
+        var compiledCount = cpu.GetJitStatistics().CompiledInstructions;
+        Assert.Equal(40, cpu.ExecuteInstructions(40, cpu.State.Cycles + 10000, boundary));
+        Assert.Equal(0x12345678u, cpu.State.D[0]);
+        Assert.Equal(code, cpu.State.ProgramCounter);
+        Assert.Equal(compiledCount, cpu.GetJitStatistics().CompiledInstructions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AbsoluteLongJsrUsesTheFullTarget(bool jit)
+    {
+        const uint code = 0x00500000, target = 0x01500080, alias = 0x00500080;
+        var bus = new WritableCodeBus();
+        bus.Initialize(code, 0x4eb90150, 4); // JSR $01500080.L
+        bus.Initialize(code + 4, 0x008060f8, 4); // BRA.S back
+        bus.Initialize(target, 0x203c1234, 4); // MOVE.L #$12345678,D0
+        bus.Initialize(target + 4, 0x56784e75, 4); // RTS
+        bus.Initialize(alias, 0x203cdead, 4);
+        bus.Initialize(alias + 4, 0xbeef4e75, 4);
+        using var cpu = jit
+            ? M68kJitCore.CreateM68040ForTesting(bus, enableV2: true, enableUncachedFastRamTraces: true)
+            : M68kCoreFactory.Default.Create(M68kCpuModel.M68040, bus);
+        cpu.Reset(code, 0x8000);
+        Assert.Equal(400, ((IM68kBatchCore)cpu).ExecuteInstructions(400, 50000, new Boundary()));
+        if (jit) Assert.True(((M68kJitCore)cpu).GetJitStatistics().CompiledInstructions > 0);
+        Assert.Equal(0x12345678u, cpu.State.D[0]);
+        Assert.Equal(code, cpu.State.ProgramCounter);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MovemWritesTheDecrementedBaseRegister(bool jit)
+    {
+        const uint code = 0x00500000, data = 0x00600000;
+        var bus = new WritableCodeBus();
+        bus.Initialize(code, 0x207c0060, 4); // MOVEA.L #$600000,A0
+        bus.Initialize(code + 4, 0x000048e0, 4);
+        bus.Initialize(code + 8, 0x808060f4, 4); // MOVEM.L A0/D0,-(A0); BRA.S back
+        using var cpu = jit
+            ? M68kJitCore.CreateM68040ForTesting(bus, enableV2: true, enableUncachedFastRamTraces: true)
+            : M68kCoreFactory.Default.Create(M68kCpuModel.M68040, bus);
+        cpu.Reset(code, 0x8000);
+        cpu.State.D[0] = 0x12345678;
+        Assert.Equal(300, ((IM68kBatchCore)cpu).ExecuteInstructions(300, 50000, new Boundary()));
+        if (jit) Assert.True(((M68kJitCore)cpu).GetJitStatistics().CompiledInstructions > 0);
+        Assert.Equal(data - 8, cpu.State.A[0]);
+        Assert.Equal(0x12345678u, bus.Peek(data - 8, 4));
+        Assert.Equal(data - 4, bus.Peek(data - 4, 4));
+    }
+
     private sealed class Boundary : IM68kBusAccessTraceBatchBoundary, IM68kPureCpuTraceBatchBoundary
     {
         public Action? AtBatchEntry { get; set; }

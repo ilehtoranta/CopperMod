@@ -1633,7 +1633,11 @@ namespace Copper68k
         M68040Move16Line? CompletedMove16Line = null,
         uint FaultReason = 0x400,
         bool TranslationFault = false,
-        bool MisalignedPageFault = false);
+        bool MisalignedPageFault = false,
+        (uint Address, int ByteCount)? SplitOperand = null)
+    {
+        internal int OperandByteCount => SplitOperand?.ByteCount ?? ByteCount;
+    }
 
     internal sealed class UnsupportedM68040InstructionException : M68kEmulationException
     {
@@ -1749,10 +1753,15 @@ namespace Copper68k
         {
             if (CrossesPage(address, 2))
             {
-                var high = ReadByte(address, ref cycle, accessKind);
-                try { return (ushort)((high << 8) | ReadByte(unchecked(address + 1), ref cycle, accessKind)); }
-                catch (M68040MmuFaultException ex) when (ex.Fault.TranslationFault)
-                { throw MarkMisalignedPageFault(ex); }
+                try
+                {
+                    var high = ReadByte(address, ref cycle, accessKind);
+                    return (ushort)((high << 8) | ReadByte(unchecked(address + 1), ref cycle, accessKind));
+                }
+                catch (M68040MmuFaultException ex)
+                {
+                    throw WithSplitOperand(ex, address, 2);
+                }
             }
             return _physicalBus.ReadWord(TranslateTimed(address, accessKind, false, 2, ref cycle), ref cycle, accessKind);
         }
@@ -1774,10 +1783,15 @@ namespace Copper68k
         {
             if (CrossesPage(address, 2))
             {
-                WriteByte(address, (byte)(value >> 8), ref cycle, accessKind);
-                try { WriteByte(unchecked(address + 1), (byte)value, ref cycle, accessKind); }
-                catch (M68040MmuFaultException ex) when (ex.Fault.TranslationFault)
-                { throw MarkMisalignedPageFault(ex); }
+                try
+                {
+                    WriteByte(address, (byte)(value >> 8), ref cycle, accessKind);
+                    WriteByte(unchecked(address + 1), (byte)value, ref cycle, accessKind);
+                }
+                catch (M68040MmuFaultException ex)
+                {
+                    throw WithSplitOperand(ex, address, 2);
+                }
                 return;
             }
             _physicalBus.WriteWord(TranslateTimed(address, accessKind, true, 2, ref cycle, value), value, ref cycle, accessKind);
@@ -1820,9 +1834,9 @@ namespace Copper68k
                 }
                 return 0;
             }
-            catch (M68040MmuFaultException ex) when (IsSecondPageFault(address, ex))
+            catch (M68040MmuFaultException ex)
             {
-                throw MarkMisalignedPageFault(ex);
+                throw WithSplitOperand(ex, address, 4);
             }
         }
 
@@ -1854,9 +1868,9 @@ namespace Copper68k
                         value & ((1u << shift) - 1), ref cycle);
                     return (high << shift) | low;
                 }
-                catch (M68040MmuFaultException ex) when (IsSecondPageFault(address, ex))
+                catch (M68040MmuFaultException ex)
                 {
-                    throw MarkMisalignedPageFault(ex);
+                    throw WithSplitOperand(ex, address, (int)size);
                 }
             }
 
@@ -1873,17 +1887,23 @@ namespace Copper68k
                 // translated operand sees the externally selected space.
                 return M68kFunctionCodeAccess.Transfer(_physicalBus, physical, size, transferCode, write, value, ref cycle);
             }
+            catch (M68040MmuFaultException ex)
+            {
+                throw new M68040MmuFaultException(ex.Fault with { MovesFunctionCode = fc });
+            }
             finally { AlternateFunctionCode = previous; }
         }
 
         private bool CrossesPage(uint address, uint bytes)
             => !_mmu.DirectIdentityAccessEnabled && (address & _mmu.OffsetMask) + bytes > _mmu.OffsetMask + 1;
 
-        private bool IsSecondPageFault(uint address, M68040MmuFaultException ex)
-            => ex.Fault.TranslationFault && ((address ^ ex.Fault.LogicalAddress) & ~_mmu.OffsetMask) != 0;
-
-        private static M68040MmuFaultException MarkMisalignedPageFault(M68040MmuFaultException ex)
-            => new(ex.Fault with { MisalignedPageFault = true });
+        private M68040MmuFaultException WithSplitOperand(M68040MmuFaultException ex, uint address, int byteCount)
+            => new(ex.Fault with
+            {
+                SplitOperand = (address, byteCount),
+                MisalignedPageFault = ex.Fault.TranslationFault &&
+                    ((address ^ ex.Fault.LogicalAddress) & ~_mmu.OffsetMask) != 0
+            });
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private uint TranslateTimed(uint address, M68kBusAccessKind kind, bool write, int bytes, ref long cycle, uint? writeValue = null)
@@ -2092,7 +2112,7 @@ namespace Copper68k
                 {
                     throw new M68040MmuFaultException(
                         WithStackedProgramCounter(
-                            CreatePhysicalAddressFault(address, accessKind, write, supervisor),
+                            CreatePhysicalAddressFault(address, accessKind, write, supervisor) with { ByteCount = byteCount },
                             address,
                             accessKind));
                 }
@@ -4265,10 +4285,13 @@ namespace Copper68k
                     for (var i = 0; i < 9; i++) PushLong(0);
                     PushLong(fault.LogicalAddress);
                     PushWord(0); PushWord(0); PushWord(0);
-                    var fc = ((sr & M68kCpuState.Supervisor) != 0 ? 4 : 0) |
-                        (fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch ? 2 : 1);
-                    var size = fault.ByteCount == 1 ? 0x20 : fault.ByteCount == 2 ? 0x40 : 0;
-                    PushWord((ushort)(0x400 | (fault.MisalignedPageFault ? 0x800 : 0) | (!fault.Write ? 0x100 : 0) | size | fc));
+                    var fc = fault.MovesFunctionCode is byte alternate
+                        ? MovesTransferAttributes(alternate)
+                        : ((sr & M68kCpuState.Supervisor) != 0 ? 4 : 0) |
+                            (fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch ? 2 : 1);
+                    var size = fault.OperandByteCount == 1 ? 0x20 : fault.OperandByteCount == 2 ? 0x40 : 0;
+                    PushWord((ushort)((fault.TranslationFault ? 0x400 : 0) |
+                        (fault.MisalignedPageFault ? 0x800 : 0) | (!fault.Write ? 0x100 : 0) | size | fc));
                     PushLong(fault.LogicalAddress);
                     PushWord(0x7008); PushLong(pc); PushWord(sr);
                     State.ProgramCounter = ReadLong(State.VectorBaseRegister + 8);
@@ -4394,7 +4417,7 @@ namespace Copper68k
             EnterAccessErrorHandler();
         }
 
-        private static int MovesTransferAttributes(byte fc)
+        protected static int MovesTransferAttributes(byte fc)
             => (fc & 3) is 0 or 3 ? 0x10 | fc : (fc & 4) | 1;
 
         private void EnterAccessErrorHandler()
