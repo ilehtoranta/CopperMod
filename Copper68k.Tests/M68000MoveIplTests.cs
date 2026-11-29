@@ -1,7 +1,41 @@
 namespace Copper68k.Tests;
 
-public sealed class M68000MoveImmediatePostincrementIplTests
+public sealed class M68000MoveIplTests
 {
+    [Theory]
+    [InlineData(0, 0x2080)]
+    [InlineData(1, 0x2080)]
+    [InlineData(2, 0x2080)]
+    [InlineData(0, 0x20C0)]
+    [InlineData(1, 0x20C0)]
+    [InlineData(2, 0x20C0)]
+    public void SamplesBeforeTheLongwordWriteWaits(int dispatch, ushort opcode)
+    {
+        var bus = new WaitedWriteBus();
+        bus.Words[0x1000] = 0x6002;
+        bus.Words[0x1004] = opcode;
+        bus.Words[0x1006] = 0x4E71;
+        bus.Words[0x1008] = 0x60FE;
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[0] = 0x2000;
+        cpu.State.D[0] = 0x1234ABCD;
+        cpu.State.StatusRegister = 0x2000;
+        cpu.ExecuteInstruction();
+        var ready = bus.Accesses[^1].Cycle;
+        bus.Accesses.Clear();
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(new uint[] { 0x2000, 0x2002, 0x1008 }, bus.Accesses.Select(a => a.Address));
+        Assert.Equal((ushort)0x1234, bus.Words[0x2000]);
+        Assert.Equal((ushort)0xABCD, bus.Words[0x2002]);
+        Assert.Equal(opcode == 0x20C0 ? 0x2004u : 0x2000u, cpu.State.A[0]);
+        var recognition = (IM68000InterruptRecognition)cpu;
+        Assert.Equal(ready, recognition.LastInterruptSampleCycle);
+        Assert.False(recognition.HasRecognizedInterrupt(6, bus.Accesses[0].Cycle, 0));
+    }
+
     [Theory]
     [InlineData(0, 0x10FC)]
     [InlineData(1, 0x10FC)]
@@ -98,10 +132,14 @@ public sealed class M68000MoveImmediatePostincrementIplTests
             cycle += 14;
             Accesses.Add((address, cycle));
             WrittenValue = value;
+            Words[address] = value;
         }
 
         public void WriteLong(uint address, uint value, ref long cycle, M68kBusAccessKind kind)
-            => throw new InvalidOperationException("Unexpected longword write.");
+        {
+            WriteWord(address, (ushort)(value >> 16), ref cycle, kind);
+            WriteWord(address + 2, (ushort)value, ref cycle, kind);
+        }
 
         public void ResetExternalDevices(long cycle) { }
     }

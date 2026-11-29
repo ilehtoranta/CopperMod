@@ -7296,6 +7296,7 @@ namespace Copper68k
                         destinationMode == 5 && (destination.Address & 1) == 0);
             }
 
+            SampleMoveLongIplBeforeWriteback(size, sourceMode, sourceRegister, destinationMode);
             WritePlannedEaValue(in destination, value);
             if (indexedWordToAbsoluteLong)
             {
@@ -7431,6 +7432,7 @@ namespace Copper68k
             }
 
             AddMovePostincrementWriteFaultFloor(GetEaOperandCycles(3, sourceRegister, size), destinationRegister, size);
+            if (size == M68kOperandSize.Long) SampleM68000IplAtCurrentBusPhase(immediate: true);
             WritePostincrement(destinationRegister, value, size);
             PrefetchFallthroughAfterMoveSourceRead();
             State.SetNegativeZero(value, size);
@@ -7477,6 +7479,7 @@ namespace Copper68k
             }
             else if (size == M68kOperandSize.Long)
             {
+                SampleM68000IplAtCurrentBusPhase(immediate: true);
                 WritePostincrement(destinationRegister, value, size);
                 PrefetchFallthroughAfterMoveSourceRead();
                 SetLogicFlags(value, size);
@@ -8533,6 +8536,7 @@ namespace Copper68k
                         plan.DestinationMode == 5 && (destination.Address & 1) == 0);
             }
 
+            SampleMoveLongIplBeforeWriteback(plan.Size, plan.SourceMode, plan.SourceRegister, plan.DestinationMode);
             WritePlannedEaValue(in destination, value);
             if (indexedWordToAbsoluteLong)
             {
@@ -8602,6 +8606,7 @@ namespace Copper68k
                 AddInstructionCycles(8);
             }
 
+            SampleM68000IplAtCurrentBusPhase(immediate: true);
             WriteLong(destinationAddress, value);
             SetAddressRegister(destinationRegister, unchecked(destinationAddress + 4));
             State.SetNegativeZeroLong(value);
@@ -9945,6 +9950,7 @@ namespace Copper68k
                         destMode == 5 && (dest.Address & 1) == 0);
             }
 
+            SampleMoveLongIplBeforeWriteback(size, srcMode, srcReg, destMode);
             dest.Write(value);
             if (indexedWordToAbsoluteLong)
             {
@@ -14282,6 +14288,21 @@ namespace Copper68k
             // its replacement fetch. A later write wait cannot move this poll.
             if (sourceMode == 7 && sourceRegister == 4 && destinationMode == 3 &&
                 size is M68kOperandSize.Byte or M68kOperandSize.Word && !UsesFormatWordExceptionFrames)
+            {
+                SampleM68000IplAtCurrentBusPhase(immediate: true);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void SampleMoveLongIplBeforeWriteback(
+            M68kOperandSize size, int sourceMode, int sourceRegister, int destinationMode)
+        {
+            // Indirect, displaced and indexed long writes poll here with a
+            // register or immediate source. Postincrement also does so with
+            // a memory source.
+            if (size == M68kOperandSize.Long &&
+                (destinationMode == 3 || (destinationMode is 2 or 5 or 6 &&
+                    (sourceMode < 2 || (sourceMode == 7 && sourceRegister == 4)))))
             {
                 SampleM68000IplAtCurrentBusPhase(immediate: true);
             }
