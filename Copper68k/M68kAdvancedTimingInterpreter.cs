@@ -14891,8 +14891,19 @@ namespace Copper68k
             var size = opcode == 0x0CFC ? M68kOperandSize.Word : M68kOperandSize.Long;
             var address1 = ReadCas2Address(extension1);
             var address2 = ReadCas2Address(extension2);
-            var destination1 = ReadSized(address1, size);
-            var destination2 = ReadSized(address2, size);
+            uint destination1, destination2;
+            if (_profile.Model == M68kAcceleratorModel.M68040)
+            {
+                // The 040 terminates a failed locked access by writing back
+                // the second value read, which is destination 1.
+                destination2 = ReadSized(address2, size);
+                destination1 = ReadSized(address1, size);
+            }
+            else
+            {
+                destination1 = ReadSized(address1, size);
+                destination2 = ReadSized(address2, size);
+            }
             var compareRegister1 = extension1 & 7;
             var compareRegister2 = extension2 & 7;
             var updateRegister1 = (extension1 >> 6) & 7;
@@ -14903,8 +14914,8 @@ namespace Copper68k
             if (destination1 == compare1 && destination2 == compare2)
             {
                 SetCompareFlagsPreserveExtend(destination2, compare2, size);
-                WriteSized(address1, State.D[updateRegister1], size);
                 WriteSized(address2, State.D[updateRegister2], size);
+                WriteSized(address1, State.D[updateRegister1], size);
             }
             else
             {

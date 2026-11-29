@@ -290,6 +290,12 @@ namespace Copper68k
             reason = M68kJitBailoutReason.None;
             try
             {
+                if (cpuModel == M68kJitCpuModel.M68040 && programCounter != Normalize(programCounter))
+                {
+                    reason = M68kJitBailoutReason.UnsupportedOpcode;
+                    return false;
+                }
+
                 programCounter = Normalize(programCounter);
                 if ((programCounter & 1) != 0)
                 {
@@ -306,7 +312,8 @@ namespace Copper68k
 
                 if ((opcode & 0xF000) == 0xF000 && cpuModel == M68kJitCpuModel.M68040)
                 {
-                    return TryDecodeM68040LineF(programCounter, opcode, new DecodeCursor(codeReader, programCounter + 2), out instruction);
+                    return TryDecodeM68040LineF(programCounter, opcode, new DecodeCursor(codeReader, programCounter + 2), out instruction) &&
+                        PreserveM68040InstructionAddresses(ref instruction, out reason);
                 }
 
                 if ((opcode & 0xF000) is 0xA000 or 0xF000 || opcode is 0x4AFC)
@@ -330,7 +337,7 @@ namespace Copper68k
                     0x1 or 0x2 or 0x3 => TryDecodeMove(programCounter, opcode, ref cursor, out instruction, out reason),
                     0x4 => TryDecodeLine4(programCounter, opcode, ref cursor, out instruction, out reason),
                     0x5 => TryDecodeLine5(programCounter, opcode, ref cursor, out instruction, out reason),
-                    0x6 => TryDecodeBranch(programCounter, opcode, ref cursor, out instruction, out reason),
+                    0x6 => TryDecodeBranch(programCounter, opcode, cpuModel, ref cursor, out instruction, out reason),
                     0x7 => TryDecodeMoveq(programCounter, opcode, ref cursor, out instruction),
                     0x8 or 0x9 or 0xB or 0xC or 0xD => TryDecodeArithmetic(programCounter, opcode, ref cursor, out instruction, out reason),
                     0xE => TryDecodeShiftRotate(programCounter, opcode, ref cursor, out instruction, out reason),
@@ -338,7 +345,8 @@ namespace Copper68k
                 };
                 if (decoded)
                 {
-                    return true;
+                    return cpuModel != M68kJitCpuModel.M68040 ||
+                        PreserveM68040InstructionAddresses(ref instruction, out reason);
                 }
 
                 if (reason == M68kJitBailoutReason.None)
@@ -941,6 +949,7 @@ namespace Copper68k
         private static bool TryDecodeBranch(
             uint pc,
             ushort opcode,
+            M68kJitCpuModel cpuModel,
             ref DecodeCursor cursor,
             out M68kDecodedInstruction instruction,
             out M68kJitBailoutReason reason)
@@ -960,6 +969,10 @@ namespace Copper68k
             if (displacement == 0)
             {
                 offset = unchecked((short)local.FetchWord());
+            }
+            else if (displacement == 0xff && cpuModel == M68kJitCpuModel.M68040)
+            {
+                offset = unchecked((int)(((uint)local.FetchWord() << 16) | local.FetchWord()));
             }
             else
             {
@@ -2087,6 +2100,28 @@ namespace Copper68k
                 cursor.Extension3,
                 cursor.Extension4,
                 stopsTrace);
+        }
+
+        private static bool PreserveM68040InstructionAddresses(
+            ref M68kDecodedInstruction instruction, out M68kJitBailoutReason reason)
+        {
+            uint next = unchecked(instruction.ProgramCounter + (uint)instruction.Length);
+            uint target = instruction.Operation is M68kJitOperation.Bra or M68kJitOperation.Bsr or
+                M68kJitOperation.Bcc or M68kJitOperation.Dbcc or M68kJitOperation.M68040Fbcc or
+                M68kJitOperation.M68040Fdbcc
+                ? unchecked(instruction.BranchBase + (uint)instruction.Displacement)
+                : next;
+            if (next == Normalize(next) && target == Normalize(target))
+            {
+                reason = M68kJitBailoutReason.None;
+                return true;
+            }
+
+            // The trace index uses Amiga address canonicalization. Let the
+            // interpreter execute instructions whose full PC would alias it.
+            instruction = default;
+            reason = M68kJitBailoutReason.UnsupportedOpcode;
+            return false;
         }
 
         private static uint Normalize(uint address)

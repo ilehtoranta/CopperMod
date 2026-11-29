@@ -122,7 +122,7 @@ public sealed class M68040ArchitecturalPagingTests
         bus.WriteWord(0x5FFE, 0x1234); bus.WriteWord(0x7000, 0x5678);
         var state = new M68kCpuState(); state.StatusRegister = 0x2700;
         state.M68040Mmu.SupervisorRootPointer = 0x4000; state.M68040Mmu.TranslationControl = 0x8000;
-        var logical = new M68040LogicalBus(bus, state); long cycle = 0;
+        var logical = new M68040LogicalBus(bus, state, M68kAcceleratorModel.M68040); long cycle = 0;
         Assert.Equal(0x12345678u, logical.ReadLong(0x2FFE, ref cycle, M68kBusAccessKind.CpuDataRead));
         logical.WriteLong(0x2FFE, 0x87654321, ref cycle, M68kBusAccessKind.CpuDataWrite);
         Assert.Equal(0x8765, bus.ReadWord(0x5FFE)); Assert.Equal(0x4321, bus.ReadWord(0x7000));

@@ -407,6 +407,77 @@ public sealed class M68040UncachedJitTests
         Assert.Equal(data - 4, bus.Peek(data - 4, 4));
     }
 
+    [Theory]
+    [InlineData(0x60ff)]
+    [InlineData(0x61ff)]
+    [InlineData(0x66ff)]
+    public void LongBranchesDecodeBothExtensionWords(int opcode)
+    {
+        const uint code = 0x00500000;
+        var bus = new WritableCodeBus();
+        bus.Initialize(code, (uint)opcode, 2);
+        bus.Initialize(code + 2, 0xff123456, 4);
+
+        Assert.True(M68kDecoder.TryDecode(bus, code, out var decoded, out _, M68kJitCpuModel.M68040));
+        Assert.Equal(code + 2, decoded.BranchBase);
+        Assert.Equal(6, decoded.Length);
+        Assert.Equal(unchecked((int)0xff123456), decoded.Displacement);
+
+        Assert.True(M68kDecoder.TryDecode(bus, code, out var m68000, out _, M68kJitCpuModel.M68000));
+        Assert.Equal(2, m68000.Length);
+        Assert.Equal(-1, m68000.Displacement);
+    }
+
+    [Fact]
+    public void UntakenLongConditionalBranchSkipsItsDisplacement()
+    {
+        const uint code = 0x00500000;
+        var bus = new WritableCodeBus();
+        bus.Initialize(code, 0x700066ff, 4);     // MOVEQ #0,D0; BNE.L
+        bus.Initialize(code + 4, 0x722a4e71, 4); // Displacement would decode as MOVEQ #42,D1; NOP
+        bus.Initialize(code + 8, 0x60f6, 2);     // BRA.S code
+        using var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: true,
+            enableUncachedFastRamTraces: true);
+        cpu.Reset(code, 0x8000);
+        cpu.State.D[1] = 0x12345678;
+
+        Assert.Equal(600, cpu.ExecuteInstructions(600, 300000, new Boundary()));
+        Assert.True(cpu.GetJitStatistics().CompiledInstructions > 0);
+        Assert.Equal(0x12345678u, cpu.State.D[1]);
+    }
+
+    [Theory]
+    [InlineData(0x00500000u, 0x00500040u, true)]
+    [InlineData(0x00fff000u, 0x01000020u, false)]
+    public void RelativeCallPreservesTargetAndStackLongword(uint code, uint target, bool longDisplacement)
+    {
+        // Warm a trace before the call so both compiled and interpreter boundaries are exercised.
+        const uint stack = 0x8000;
+        var bus = new WritableCodeBus(code);
+        bus.Initialize(code, 0x74017601, 4);     // MOVEQ #1,D2; MOVEQ #1,D3
+        bus.Initialize(code + 4, 0x78017a01, 4); // MOVEQ #1,D4; MOVEQ #1,D5
+        uint branch = code + 8;
+        uint returnAddress = branch + (longDisplacement ? 6u : 4u);
+        bus.Initialize(branch, longDisplacement ? 0x61ffu : 0x6100u, 2);
+        bus.Initialize(branch + 2, target - (branch + 2), longDisplacement ? 4 : 2);
+        bus.Initialize(returnAddress, longDisplacement ? 0x60f0u : 0x60f2u, 2);
+        bus.Initialize(target, 0x702a4e75, 4); // MOVEQ #42,D0; RTS
+        if (!longDisplacement)
+            bus.Initialize(0x20, 0x70634e75, 4); // Low alias would set D0 to 99.
+
+        using var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: true,
+            enableUncachedFastRamTraces: true);
+        cpu.Reset(code, stack);
+        cpu.State.CacheControlRegister = 0x8000;
+
+        Assert.Equal(560, cpu.ExecuteInstructions(560, 300000, new Boundary()));
+        Assert.True(cpu.GetJitStatistics().CompiledInstructions > 0);
+        Assert.Equal(42u, cpu.State.D[0]);
+        Assert.Equal(stack, cpu.State.A[7]);
+        var returnWrites = bus.Accesses.Where(a => a.Write && a.Address == stack - 4 && a.Width == 4);
+        Assert.Equal(new[] { returnAddress }, returnWrites.Select(a => a.Value).Distinct());
+    }
+
     private sealed class Boundary : IM68kBusAccessTraceBatchBoundary, IM68kPureCpuTraceBatchBoundary
     {
         public Action? AtBatchEntry { get; set; }
@@ -470,7 +541,7 @@ public sealed class M68040UncachedJitTests
                 : System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(_stack), count);
     }
 
-    private class WritableCodeBus : SparseRecordingBus, IM68kBus, IM68kCodeReader, IM68kJitBus
+    private class WritableCodeBus(uint codeBase = 0x00500000) : SparseRecordingBus, IM68kBus, IM68kCodeReader, IM68kJitBus
     {
         private uint _generation;
         public event Action<uint, int>? JitCodeRangeWritten;
@@ -512,7 +583,7 @@ public sealed class M68040UncachedJitTests
         }
 
         public bool IsJitCodeAddress(uint address, int count, M68kBusAccessKind kind)
-            => address >= 0x00500000 && (ulong)address + (uint)count <= 0x00500100;
+            => address >= codeBase && (ulong)address + (uint)count <= (ulong)codeBase + 0x100;
 
         public bool IsJitReadOnlyCodeAddress(uint address, int count, M68kBusAccessKind kind) => false;
         public ushort ReadJitCodeWord(uint address) => ReadHostWord(address);

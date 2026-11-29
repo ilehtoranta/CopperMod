@@ -1695,6 +1695,7 @@ namespace Copper68k
         public byte? AlternateFunctionCode { get; set; }
         private readonly M68kCpuState _state;
         private readonly M68040MmuState _mmu;
+        private readonly bool _repeatFirstPageAccess;
         private PhysicalMapPageCache _instructionMapCache;
         private PhysicalMapPageCache _dataReadMapCache;
         private PhysicalMapPageCache _dataWriteMapCache;
@@ -1703,7 +1704,7 @@ namespace Copper68k
         internal void BeginDescendingLongWrite(uint address, uint value) => _descendingLongWrite = (address, value);
         internal void EndDescendingLongWrite() => _descendingLongWrite = null;
 
-        public M68040LogicalBus(IM68kBus physicalBus, M68kCpuState state)
+        public M68040LogicalBus(IM68kBus physicalBus, M68kCpuState state, M68kAcceleratorModel model)
         {
             _physicalBus = physicalBus ?? throw new ArgumentNullException(nameof(physicalBus));
             _codeReader = physicalBus as IM68kCodeReader;
@@ -1729,6 +1730,7 @@ namespace Copper68k
 
             _state = state ?? throw new ArgumentNullException(nameof(state));
             _mmu = state.M68040Mmu;
+            _repeatFirstPageAccess = model == M68kAcceleratorModel.M68040;
             _readPhysicalLong = ReadPhysicalLong;
             _writePhysicalLong = WritePhysicalLong;
         }
@@ -1752,17 +1754,7 @@ namespace Copper68k
         public ushort ReadWord(uint address, ref long cycle, M68kBusAccessKind accessKind)
         {
             if (CrossesPage(address, 2))
-            {
-                try
-                {
-                    var high = ReadByte(address, ref cycle, accessKind);
-                    return (ushort)((high << 8) | ReadByte(unchecked(address + 1), ref cycle, accessKind));
-                }
-                catch (M68040MmuFaultException ex)
-                {
-                    throw WithSplitOperand(ex, address, 2);
-                }
-            }
+                return (ushort)TransferSplitOperand(address, 2, accessKind, false, 0, ref cycle);
             return _physicalBus.ReadWord(TranslateTimed(address, accessKind, false, 2, ref cycle), ref cycle, accessKind);
         }
 
@@ -1770,7 +1762,7 @@ namespace Copper68k
         public uint ReadLong(uint address, ref long cycle, M68kBusAccessKind accessKind)
         {
             if (CrossesPage(address, 4))
-                return TransferSplitLong(address, accessKind, false, 0, ref cycle);
+                return TransferSplitOperand(address, 4, accessKind, false, 0, ref cycle);
             return _physicalBus.ReadLong(TranslateTimed(address, accessKind, false, 4, ref cycle), ref cycle, accessKind);
         }
 
@@ -1783,15 +1775,7 @@ namespace Copper68k
         {
             if (CrossesPage(address, 2))
             {
-                try
-                {
-                    WriteByte(address, (byte)(value >> 8), ref cycle, accessKind);
-                    WriteByte(unchecked(address + 1), (byte)value, ref cycle, accessKind);
-                }
-                catch (M68040MmuFaultException ex)
-                {
-                    throw WithSplitOperand(ex, address, 2);
-                }
+                TransferSplitOperand(address, 2, accessKind, true, value, ref cycle);
                 return;
             }
             _physicalBus.WriteWord(TranslateTimed(address, accessKind, true, 2, ref cycle, value), value, ref cycle, accessKind);
@@ -1802,42 +1786,62 @@ namespace Copper68k
         {
             if (CrossesPage(address, 4))
             {
-                TransferSplitLong(address, accessKind, true, value, ref cycle);
+                TransferSplitOperand(address, 4, accessKind, true, value, ref cycle);
                 return;
             }
             _physicalBus.WriteLong(TranslateTimed(address, accessKind, true, 4, ref cycle, value), value, ref cycle, accessKind);
         }
 
-        private uint TransferSplitLong(uint address, M68kBusAccessKind kind, bool write, uint value, ref long cycle)
+        private uint TransferSplitOperand(uint address, int byteCount, M68kBusAccessKind kind,
+            bool write, uint value, ref long cycle, byte? movesFunctionCode = null)
         {
-            var middle = unchecked(address + 1);
-            var last = unchecked(address + 3);
+            int firstPageBytes = (int)(_mmu.OffsetMask - (address & _mmu.OffsetMask) + 1);
+            int secondPageBytes = byteCount - firstPageBytes;
+            int shift = secondPageBytes * 8;
             try
             {
-                if ((address & 1) == 0)
-                {
-                    if (!write)
-                        return ((uint)ReadWord(address, ref cycle, kind) << 16) |
-                            ReadWord(unchecked(address + 2), ref cycle, kind);
-                    WriteWord(address, (ushort)(value >> 16), ref cycle, kind);
-                    WriteWord(unchecked(address + 2), (ushort)value, ref cycle, kind);
-                }
-                else
-                {
-                    if (!write)
-                        return ((uint)ReadByte(address, ref cycle, kind) << 24) |
-                            ((uint)ReadWord(middle, ref cycle, kind) << 8) |
-                            ReadByte(last, ref cycle, kind);
-                    WriteByte(address, (byte)(value >> 24), ref cycle, kind);
-                    WriteWord(middle, (ushort)(value >> 8), ref cycle, kind);
-                    WriteByte(last, (byte)value, ref cycle, kind);
-                }
-                return 0;
+                // MC68040UM 4.1: the first page's partial access repeats
+                // even for serialized pages.
+                if (_repeatFirstPageAccess)
+                    TransferPageFragment(address, firstPageBytes, kind, write, value >> shift, ref cycle, movesFunctionCode);
+                uint high = TransferPageFragment(address, firstPageBytes, kind, write,
+                    value >> shift, ref cycle, movesFunctionCode);
+                uint low = TransferPageFragment(unchecked(address + (uint)firstPageBytes), secondPageBytes,
+                    kind, write, value, ref cycle, movesFunctionCode);
+                return (high << shift) | low;
             }
             catch (M68040MmuFaultException ex)
             {
-                throw WithSplitOperand(ex, address, 4);
+                throw WithSplitOperand(ex, address, byteCount);
             }
+        }
+
+        private uint TransferPageFragment(uint address, int bytes, M68kBusAccessKind kind,
+            bool write, uint value, ref long cycle, byte? movesFunctionCode)
+        {
+            uint result = 0;
+            while (bytes > 0)
+            {
+                bool word = bytes >= 2 && (address & 1) == 0;
+                int transferBytes = word ? 2 : 1;
+                bytes -= transferBytes;
+                uint part = value >> (bytes * 8);
+                uint read = 0;
+                if (movesFunctionCode is byte fc)
+                    read = TransferMoves(address, word ? M68kOperandSize.Word : M68kOperandSize.Byte,
+                        fc, write, word ? (ushort)part : (byte)part, ref cycle);
+                else if (!write)
+                    read = word ? ReadWord(address, ref cycle, kind) : ReadByte(address, ref cycle, kind);
+                else if (word)
+                    WriteWord(address, (ushort)part, ref cycle, kind);
+                else
+                    WriteByte(address, (byte)part, ref cycle, kind);
+
+                result = (result << (transferBytes * 8)) | read;
+                address = unchecked(address + (uint)transferBytes);
+            }
+
+            return result;
         }
 
         internal uint TransferMoves(uint address, M68kOperandSize size, byte fc, bool write,
@@ -1846,36 +1850,11 @@ namespace Copper68k
             // 040/060 merge program and data spaces. FC 0,3,4,7 select
             // physical alternate spaces and bypass translation (MC68040UM 3.1).
             bool physicalSpace = (fc & 3) is 0 or 3;
+            var kind = write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead;
             if (!physicalSpace && CrossesPage(address, (uint)size))
-            {
-                try
-                {
-                    if (size == M68kOperandSize.Long && (address & 1) != 0)
-                    {
-                        uint first = TransferMoves(address, M68kOperandSize.Byte, fc, write, value >> 24, ref cycle);
-                        uint middle = TransferMoves(unchecked(address + 1), M68kOperandSize.Word, fc, write,
-                            (ushort)(value >> 8), ref cycle);
-                        uint last = TransferMoves(unchecked(address + 3), M68kOperandSize.Byte, fc, write,
-                            (byte)value, ref cycle);
-                        return (first << 24) | (middle << 8) | last;
-                    }
-
-                    int half = (int)size / 2;
-                    int shift = half * 8;
-                    var halfSize = (M68kOperandSize)half;
-                    uint high = TransferMoves(address, halfSize, fc, write, value >> shift, ref cycle);
-                    uint low = TransferMoves(unchecked(address + (uint)half), halfSize, fc, write,
-                        value & ((1u << shift) - 1), ref cycle);
-                    return (high << shift) | low;
-                }
-                catch (M68040MmuFaultException ex)
-                {
-                    throw WithSplitOperand(ex, address, (int)size);
-                }
-            }
+                return TransferSplitOperand(address, (int)size, kind, write, value, ref cycle, fc);
 
             byte transferCode = physicalSpace ? fc : (byte)((fc & 4) | 1);
-            var kind = write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead;
             var previous = AlternateFunctionCode;
             AlternateFunctionCode = transferCode;
             try
@@ -2452,7 +2431,7 @@ namespace Copper68k
             M68kInstructionFrequencyMatrix? instructionFrequency = null,
             bool enableAdvancedFastPath = true)
             : base(
-                new M68040LogicalBus(bus, state),
+                new M68040LogicalBus(bus, state, profile.Model),
                 profile,
                 state,
                 instructionFrequency,
