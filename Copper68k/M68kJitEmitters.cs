@@ -126,7 +126,8 @@ namespace Copper68k
             "ExecuteCompiledJumpTo",
             typeof(uint),
             typeof(bool),
-            typeof(int));
+            typeof(int),
+            typeof(bool));
         private static readonly MethodInfo ExecuteDivideByZero = RequiredMethod(
             typeof(M68kJitCore),
             "ExecuteV2DivideByZero");
@@ -162,7 +163,7 @@ namespace Copper68k
             "SetAddressRegister",
             typeof(int),
             typeof(uint));
-        private static readonly MethodInfo PushBsrReturnAddress = RequiredMethod(typeof(M68kJitCore), "PushBsrReturnAddress", typeof(uint));
+        private static readonly MethodInfo PushBranchReturnAddress = RequiredMethod(typeof(M68kJitCore), "PushBranchReturnAddress", typeof(uint));
         private static readonly MethodInfo PullLong = RequiredMethod(typeof(M68kJitCore), "PullLong");
         private static readonly MethodInfo ResolveIndex = RequiredMethod(typeof(M68kJitCore), "ResolveIndex", typeof(ushort));
         private static readonly MethodInfo CompleteCompiledInstructionCycles = RequiredMethod(
@@ -1600,7 +1601,7 @@ namespace Copper68k
         {
             il.Emit(OpCodes.Ldarg_0);
             EmitLoadProgramCounter(il, context);
-            il.Emit(OpCodes.Call, PushBsrReturnAddress);
+            il.Emit(OpCodes.Call, PushBranchReturnAddress);
             EmitSetProgramCounter(il, context, GetBranchTarget(instruction));
             EmitAddCycles(il, context, 18);
         }
@@ -1654,6 +1655,7 @@ namespace Copper68k
             il.Emit(OpCodes.Ldc_I4, link
                 ? M68kJitCore.GetJsrCyclesForTiming(instruction.Source)
                 : M68kJitCore.GetJmpCyclesForTiming(instruction.Source));
+            il.Emit(instruction.Source.Kind == M68kJitEaKind.AbsoluteLong ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
             il.Emit(OpCodes.Call, ExecuteJumpTo);
         }
 

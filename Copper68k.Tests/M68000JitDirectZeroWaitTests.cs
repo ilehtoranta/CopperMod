@@ -360,7 +360,7 @@ public sealed class M68000JitDirectZeroWaitTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void CompiledJsrWritesReturnAddressLowWordBeforeHighWord(bool enableV2)
+    public void CompiledAbsoluteLongJsrWritesReturnAddressHighWordBeforeLowWord(bool enableV2)
     {
         const uint code = 0x1000;
         const uint stack = 0x4000;
@@ -385,10 +385,10 @@ public sealed class M68000JitDirectZeroWaitTests
 
         var pushWrites = bus.WordWrites
             .Where(write => write.Address >= stack - 4 && write.Address < stack)
-            .Take(2)
             .ToArray();
-        Assert.Equal(new uint[] { stack - 2, stack - 4 }, pushWrites.Select(write => write.Address));
-        Assert.Equal(new ushort[] { 0x1006, 0x0000 }, pushWrites.Select(write => write.Value));
+        Assert.Equal(134 * 2, pushWrites.Length);
+        Assert.All(pushWrites.Chunk(2), pair =>
+            Assert.Equal(new[] { (stack - 4, (ushort)0x0000), (stack - 2, (ushort)0x1006) }, pair));
     }
 
     [Fact]

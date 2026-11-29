@@ -10955,7 +10955,7 @@ namespace Copper68k
             {
                 var target = State.A[opcode & 7];
                 AddInstructionCycles(GetJmpCycles(2, opcode & 7));
-                JumpToSubroutine(target, State.ProgramCounter, prefetchFallthroughBeforeStackWrite: true);
+                JumpToSubroutine(target, State.ProgramCounter, prefetchBeforeStackWrite: true);
                 AddInstructionCycles(16);
                 return true;
             }
@@ -10970,9 +10970,12 @@ namespace Copper68k
                     return true;
                 }
 
-                var ea = ResolveEa(mode, reg, M68kOperandSize.Long, addressOnly: true);
+                var m68000AbsoluteLong = mode == 7 && reg == 1 && !UsesFormatWordExceptionFrames;
+                var ea = m68000AbsoluteLong
+                    ? ResolveEaWithoutPrefetchTopUp(mode, reg, M68kOperandSize.Long, addressOnly: true)
+                    : ResolveEa(mode, reg, M68kOperandSize.Long, addressOnly: true);
                 AddInstructionCycles(GetJmpCycles(mode, reg));
-                JumpToSubroutine(ea.Address, State.ProgramCounter, prefetchFallthroughBeforeStackWrite: false);
+                JumpToSubroutine(ea.Address, State.ProgramCounter, prefetchBeforeStackWrite: m68000AbsoluteLong);
                 AddInstructionCycles(GetJsrCycles(mode, reg));
                 return true;
             }
@@ -13461,7 +13464,7 @@ namespace Copper68k
                 useDataAccessStackedProgramCounter: true);
         }
 
-        private void JumpToSubroutine(uint target, uint stackedProgramCounter, bool prefetchFallthroughBeforeStackWrite)
+        private void JumpToSubroutine(uint target, uint stackedProgramCounter, bool prefetchBeforeStackWrite)
         {
             if ((target & 1) != 0)
             {
@@ -13473,11 +13476,11 @@ namespace Copper68k
                     useDataAccessStackedProgramCounter: true);
             }
 
-            if (prefetchFallthroughBeforeStackWrite && !UsesFormatWordExceptionFrames &&
+            if (prefetchBeforeStackWrite && !UsesFormatWordExceptionFrames &&
                 !_useM68020BriefIndexedAddressing)
             {
-                // MC68000 JSR (An) replaces the queued fall-through before
-                // the return-address writes, then fetches the second target word.
+                // Fetch the first target word before pushing the return address,
+                // then fetch the second target word.
                 SampleM68000IplAtCurrentBusPhase();
                 SetProgramCounterAndFlushPrefetch(target);
                 _prefetchAddress = target;
@@ -13488,7 +13491,7 @@ namespace Copper68k
                 return;
             }
 
-            if (prefetchFallthroughBeforeStackWrite)
+            if (prefetchBeforeStackWrite)
             {
                 TopUpPrefetchOne();
             }

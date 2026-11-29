@@ -627,6 +627,27 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Fact]
+	public void JsrAbsoluteLongFetchesTheTargetAroundTheStackWrites()
+	{
+		var bus = new M68000CycleCountingBus();
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x4EB9, 0x0000, 0x2000, 0x4E71));
+		Write(bus.Memory, 0x2000, Words(0x4E71, 0x4E75));
+		using var cpu = new M68kInterpreter(bus);
+		cpu.Reset(0x1000, 0x3000);
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		Assert.Equal(
+			new[] { (0x1008u, false), (0x2000u, false), (0x2FFCu, true), (0x2FFEu, true), (0x2002u, false) },
+			bus.CpuBusPhases.Select(phase => (phase.Address, phase.IsWrite)));
+		Assert.Equal(0x2000u, cpu.State.ProgramCounter);
+		Assert.Equal(0x2FFCu, cpu.State.A[7]);
+		Assert.Equal(0x100Au, ReadBigEndianUInt32(bus.Memory, 0x2FFC, "JSR return address"));
+	}
+
+	[Fact]
 	public void CpuBusPhaseTraceRecordsDataReadBehindPendingPrefetch()
 	{
 		var bus = new CycleCountingBus();

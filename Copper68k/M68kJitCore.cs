@@ -391,16 +391,10 @@ namespace Copper68k
             RequiredV2MemoryHelper(nameof(TryPushM68000ZeroWaitReturn), typeof(uint), typeof(uint), typeof(uint), typeof(int));
         private static readonly MethodInfo TryPullM68000ZeroWaitReturnMethod =
             RequiredV2MemoryHelper(nameof(TryPullM68000ZeroWaitReturn), typeof(uint), typeof(uint).MakeByRefType());
-        private static readonly MethodInfo PushBsrReturnAddressMethod =
-            RequiredV2MemoryHelper(nameof(PushBsrReturnAddress), typeof(uint));
-        private static readonly MethodInfo ExecuteV2JumpToMethod =
-            typeof(M68kJitCore).GetMethod(
-                nameof(ExecuteV2JumpTo),
-                BindingFlags.Instance | BindingFlags.NonPublic,
-                binder: null,
-                new[] { typeof(uint), typeof(bool), typeof(int) },
-                modifiers: null) ??
-            throw new MissingMethodException(typeof(M68kJitCore).FullName, nameof(ExecuteV2JumpTo));
+        private static readonly MethodInfo PushBranchReturnAddressMethod =
+            RequiredV2MemoryHelper(nameof(PushBranchReturnAddress), typeof(uint));
+        private static readonly MethodInfo ExecuteCompiledJumpToMethod =
+            RequiredV2MemoryHelper(nameof(ExecuteCompiledJumpTo), typeof(uint), typeof(bool), typeof(int), typeof(bool));
         private static readonly MethodInfo ExecuteV2DivideByZeroMethod =
             typeof(M68kJitCore).GetMethod(nameof(ExecuteV2DivideByZero), BindingFlags.Instance | BindingFlags.NonPublic) ??
             throw new MissingMethodException(typeof(M68kJitCore).FullName, nameof(ExecuteV2DivideByZero));
@@ -8448,7 +8442,8 @@ namespace Copper68k
             il.Emit(OpCodes.Ldloc, target);
             il.Emit(OpCodes.Ldc_I4_1);
             il.Emit(OpCodes.Ldc_I4, GetV2JsrCycles(instruction));
-            il.Emit(OpCodes.Call, ExecuteV2JumpToMethod);
+            il.Emit(instruction.Source.Kind == M68kJitEaKind.AbsoluteLong ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Call, ExecuteCompiledJumpToMethod);
             il.Emit(OpCodes.Brtrue, jumped);
             il.Emit(OpCodes.Ldloc, context.Executed);
             il.Emit(OpCodes.Ldc_I4_1);
@@ -8510,7 +8505,7 @@ namespace Copper68k
             context.EmitStoreState(recordLazyWriteback: false);
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldloc, context.ProgramCounter);
-            il.Emit(OpCodes.Call, PushBsrReturnAddressMethod);
+            il.Emit(OpCodes.Call, PushBranchReturnAddressMethod);
             context.EmitReloadState();
             il.MarkLabel(stackResolved);
             context.EmitSetProgramCounter(target);
@@ -11570,7 +11565,7 @@ namespace Copper68k
 
                     return true;
                 case M68kJitOperation.Bsr:
-                    PushBsrReturnAddress(State.ProgramCounter);
+                    PushBranchReturnAddress(State.ProgramCounter);
                     State.ProgramCounter = Normalize(branchBase + unchecked((uint)displacement));
                     AddCycles(18);
                     return true;
@@ -13055,28 +13050,14 @@ namespace Copper68k
             return true;
         }
 
-        private bool ExecuteCompiledJumpTo(uint target, bool link, int cycles)
+        private bool ExecuteCompiledJumpTo(uint target, bool link, int cycles, bool absoluteLong)
         {
             if (link)
             {
-                PushLong(State.ProgramCounter);
-                State.ProgramCounter = Normalize(target);
-                AddCycles(cycles);
-            }
-            else
-            {
-                State.ProgramCounter = Normalize(target);
-                AddCycles(cycles);
-            }
-
-            return true;
-        }
-
-        private bool ExecuteV2JumpTo(uint target, bool link, int cycles)
-        {
-            if (link)
-            {
-                PushLong(State.ProgramCounter);
+                if (absoluteLong)
+                    PushBranchReturnAddress(State.ProgramCounter);
+                else
+                    PushLong(State.ProgramCounter);
             }
 
             State.ProgramCounter = Normalize(target);
@@ -13503,19 +13484,8 @@ namespace Copper68k
         private bool ExecuteJump(M68kDecodedEa source, bool link)
         {
             var target = ResolveEaAddress(source, M68kOperandSize.Long, applySideEffects: false);
-            if (link)
-            {
-                PushLong(State.ProgramCounter);
-                State.ProgramCounter = Normalize(target);
-                AddCycles(GetJsrCyclesForTiming(source));
-            }
-            else
-            {
-                State.ProgramCounter = Normalize(target);
-                AddCycles(GetJmpCyclesForTiming(source));
-            }
-
-            return true;
+            var cycles = link ? GetJsrCyclesForTiming(source) : GetJmpCyclesForTiming(source);
+            return ExecuteCompiledJumpTo(target, link, cycles, source.Kind == M68kJitEaKind.AbsoluteLong);
         }
 
         private void ExecuteMovem(M68kDecodedEa ea, M68kOperandSize size, ushort registerMask, bool memoryToRegisters)
@@ -14880,7 +14850,7 @@ namespace Copper68k
                 WriteLongDescending(State.A[7], value);
         }
 
-        private void PushBsrReturnAddress(uint value)
+        private void PushBranchReturnAddress(uint value)
         {
             if (_cpuModel != M68kJitCpuModel.M68000)
             {
