@@ -2455,6 +2455,10 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	[InlineData(0xC189, 6, 0x1008u, false)]
 	[InlineData(0xD0B9, 22, 0x100Cu, false)]
 	[InlineData(0x90B9, 22, 0x100Cu, true)]
+	[InlineData(0x5280, 8, 0x1008u, false)] // ADDQ.L #1,D0
+	[InlineData(0x5380, 8, 0x1008u, true)] // SUBQ.L #1,D0
+	[InlineData(0x5889, 8, 0x1008u, false)] // ADDQ.L #4,A1
+	[InlineData(0x5548, 8, 0x1008u, true)] // SUBQ.W #2,A0
 	public void M68000InternalTailFollowsTheFinalPrefetchAfterDmaWait(
 		ushort opcode, int nominalCycles, uint delayedFetchAddress, bool enableOpcodePlan)
 	{
@@ -2473,6 +2477,30 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		var elapsed = cpu.ExecuteInstruction();
 
 		Assert.Equal(nominalCycles + wait, elapsed);
+	}
+
+	[Theory]
+	[MemberData(nameof(OpcodePlanDispatchVariants))]
+	public void BatchedM68000QuickArithmeticRetainsInternalCyclesAfterDmaWait(int dispatchValue)
+	{
+		const int wait = 6;
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = 0x1008,
+			DelayedInstructionFetchCycles = wait
+		};
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x5380, 0x4E71, 0x4E71, 0x4E71));
+		using var cpu = CreateCycleParityCpu(
+			bus, true, (M68kOpcodePlanDispatch)dispatchValue, enableCpuBusPhaseTrace: false);
+		cpu.State.D[0] = 2;
+		cpu.ExecuteInstruction();
+		var start = cpu.State.Cycles;
+		var boundary = new BusAccessBatchBoundary();
+
+		Assert.Equal(2, ((IM68kBatchCore)cpu).ExecuteInstructions(2, long.MaxValue, boundary));
+		Assert.Equal(2, boundary.BusAccessBatchInstructions);
+		Assert.Equal(8 + wait + 4, cpu.State.Cycles - start);
+		Assert.Equal(1u, cpu.State.D[0]);
 	}
 
 	[Theory]

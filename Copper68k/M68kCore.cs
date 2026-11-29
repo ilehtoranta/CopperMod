@@ -5736,7 +5736,8 @@ namespace Copper68k
                     RecordPlannedFast(kind);
                     return PlannedRetireMode.PrefetchHandled;
                 case M68kOpcodePlanKind.QuickRegister:
-                    SetFixedBatchInstructionCycles(
+                    RecordPlannedFast(kind);
+                    return CompleteFixedBatchRegisterQuickArithmetic(
                         ref context,
                         ExecuteQuickRegisterOperation(
                             (uint)((opcode >> 9) & 7),
@@ -5744,15 +5745,14 @@ namespace Copper68k
                             (opcode >> 3) & 7,
                             opcode & 7,
                             (opcode & 0x0100) != 0));
-                    break;
                 case M68kOpcodePlanKind.QuickLongDataRegister:
                     var quickCount = (opcode >> 9) & 7;
                     ExecuteQuickLongDataRegisterOperation(
                         opcode & 7,
                         quickCount == 0 ? 8u : (uint)quickCount,
                         (opcode & 0x0100) != 0);
-                    SetFixedBatchInstructionCycles(ref context, 8);
-                    break;
+                    RecordPlannedFast(kind);
+                    return CompleteFixedBatchRegisterQuickArithmetic(ref context, 8);
                 case M68kOpcodePlanKind.DataRegisterLongOrToRegister:
                     ExecuteLongLogicalOperation(opcode, M68kOpcodePlanKind.DataRegisterLongOrToRegister);
                     SetFixedBatchInstructionCycles(ref context, 8);
@@ -5817,7 +5817,8 @@ namespace Copper68k
                     RecordPlannedFast(plan.Kind);
                     return PlannedRetireMode.PrefetchHandled;
                 case M68kOpcodePlanKind.QuickRegister:
-                    SetFixedBatchInstructionCycles(
+                    RecordPlannedFast(plan.Kind);
+                    return CompleteFixedBatchRegisterQuickArithmetic(
                         ref context,
                         ExecuteQuickRegisterOperation(
                             plan.QuickValue,
@@ -5825,14 +5826,13 @@ namespace Copper68k
                             plan.DestinationMode,
                             plan.DestinationRegister,
                             plan.Variant != 0));
-                    break;
                 case M68kOpcodePlanKind.QuickLongDataRegister:
                     ExecuteQuickLongDataRegisterOperation(
                         plan.DestinationRegister,
                         plan.QuickValue,
                         plan.Variant != 0);
-                    SetFixedBatchInstructionCycles(ref context, 8);
-                    break;
+                    RecordPlannedFast(plan.Kind);
+                    return CompleteFixedBatchRegisterQuickArithmetic(ref context, 8);
                 case M68kOpcodePlanKind.DataRegisterLongOrToRegister:
                     ExecutePackedLongLogicalOperation(in plan, plan.Kind);
                     SetFixedBatchInstructionCycles(ref context, 8);
@@ -5874,6 +5874,31 @@ namespace Copper68k
             _ = instructionPc;
             RecordPlannedFast(plan.Kind);
             return PlannedRetireMode.SequentialOneWordRefill;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private PlannedRetireMode CompleteFixedBatchRegisterQuickArithmetic(
+            ref M68000FixedBatchContext context,
+            int cycles)
+        {
+            SetFixedBatchInstructionCycles(ref context, cycles);
+            if (cycles != 8 || _m68000BusCycleTiming is null)
+            {
+                return PlannedRetireMode.SequentialOneWordRefill;
+            }
+
+            if (context.InstructionInterruptSampleCycle == long.MinValue)
+            {
+                context.InstructionInterruptSample = new M68000InterruptSample(
+                    context.ReadyBusCycle,
+                    context.ReadyBusTimingToken);
+                RegisterDeferredInterruptSamples(in context);
+            }
+
+            var readyCycle = TopUpFixedBatchPrefetchOne(ref context);
+            context.RetireBusCycle = Math.Max(context.RetireBusCycle, readyCycle);
+            context.InstructionFloor = Math.Max(context.InstructionFloor, context.RetireBusCycle + 4);
+            return PlannedRetireMode.PrefetchHandled;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -6720,13 +6745,11 @@ namespace Copper68k
                     RecordPlannedFast(kind);
                     return PlannedRetireMode.General;
                 case M68kOpcodePlanKind.QuickRegister:
-                    ExecutePlannedQuickRegister(opcode);
                     RecordPlannedFast(kind);
-                    return PlannedRetireMode.SequentialOneWordRefill;
+                    return ExecutePlannedQuickRegister(opcode);
                 case M68kOpcodePlanKind.QuickLongDataRegister:
-                    ExecutePlannedQuickLongDataRegister(opcode);
                     RecordPlannedFast(kind);
-                    return PlannedRetireMode.SequentialOneWordRefill;
+                    return ExecutePlannedQuickLongDataRegister(opcode);
                 case M68kOpcodePlanKind.Move:
                     ExecutePlannedMove(opcode);
                     RecordPlannedFast(kind);
@@ -6827,13 +6850,11 @@ namespace Copper68k
                     RecordPlannedFast(kind);
                     return PlannedRetireMode.General;
                 case M68kOpcodePlanKind.QuickRegister:
-                    ExecutePackedQuickRegister(opcode, in plan);
                     RecordPlannedFast(kind);
-                    return PlannedRetireMode.SequentialOneWordRefill;
+                    return ExecutePackedQuickRegister(in plan);
                 case M68kOpcodePlanKind.QuickLongDataRegister:
-                    ExecutePackedQuickLongDataRegister(in plan);
                     RecordPlannedFast(kind);
-                    return PlannedRetireMode.SequentialOneWordRefill;
+                    return ExecutePackedQuickLongDataRegister(in plan);
                 case M68kOpcodePlanKind.Move:
                     ExecutePackedMove(in plan);
                     RecordPlannedFast(kind);
@@ -7078,9 +7099,9 @@ namespace Copper68k
             CompleteExpiredDbccRefill(target, State.ProgramCounter);
         }
 
-        private void ExecutePlannedQuickRegister(ushort opcode)
+        private PlannedRetireMode ExecutePlannedQuickRegister(ushort opcode)
         {
-            AddInstructionCycles(ExecuteQuickRegisterOperation(
+            return CompleteRegisterQuickArithmetic(ExecuteQuickRegisterOperation(
                 (uint)((opcode >> 9) & 7),
                 DecodeQuickSize(opcode),
                 (opcode >> 3) & 7,
@@ -7089,24 +7110,38 @@ namespace Copper68k
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void ExecutePlannedQuickLongDataRegister(ushort opcode)
+        private PlannedRetireMode ExecutePlannedQuickLongDataRegister(ushort opcode)
         {
             var count = (opcode >> 9) & 7;
-            ExecuteQuickLongDataRegister(
+            return ExecuteQuickLongDataRegister(
                 opcode & 7,
                 count == 0 ? 8u : (uint)count,
                 (opcode & 0x0100) != 0);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void ExecutePackedQuickLongDataRegister(in M68kPackedOpcodePlan plan)
+        private PlannedRetireMode ExecutePackedQuickLongDataRegister(in M68kPackedOpcodePlan plan)
             => ExecuteQuickLongDataRegister(plan.DestinationRegister, plan.QuickValue, plan.Variant != 0);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void ExecuteQuickLongDataRegister(int register, uint count, bool subtract)
+        private PlannedRetireMode ExecuteQuickLongDataRegister(int register, uint count, bool subtract)
         {
             ExecuteQuickLongDataRegisterOperation(register, count, subtract);
-            AddInstructionCycles(8);
+            return CompleteRegisterQuickArithmetic(8);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private PlannedRetireMode CompleteRegisterQuickArithmetic(int cycles)
+        {
+            if (cycles == 8 && _m68000BusCycleTiming is not null && !_useM68020BriefIndexedAddressing)
+            {
+                // Long arithmetic refills IRC before the four internal clocks.
+                CompleteM68000PrefetchWithInternalTail(8, 4, sampleIplBeforeFetch: true);
+                return PlannedRetireMode.General;
+            }
+
+            AddInstructionCycles(cycles);
+            return PlannedRetireMode.SequentialOneWordRefill;
         }
 
         private void ExecutePlannedMove(ushort opcode)
@@ -8331,10 +8366,9 @@ namespace Copper68k
             AddInstructionCycles(12);
         }
 
-        private void ExecutePackedQuickRegister(ushort opcode, in M68kPackedOpcodePlan plan)
+        private PlannedRetireMode ExecutePackedQuickRegister(in M68kPackedOpcodePlan plan)
         {
-            _ = opcode;
-            AddInstructionCycles(ExecuteQuickRegisterOperation(
+            return CompleteRegisterQuickArithmetic(ExecuteQuickRegisterOperation(
                 plan.QuickValue,
                 plan.Size,
                 plan.DestinationMode,
@@ -11215,21 +11249,16 @@ namespace Copper68k
 
             var subtract = (opcode & 0x0100) != 0;
             var mode = (opcode >> 3) & 7;
-            if (mode == 1)
+            if (mode <= 1)
             {
-                if (size == M68kOperandSize.Byte)
+                if (mode == 1 && size == M68kOperandSize.Byte)
                 {
                     RaiseException(4, State.LastInstructionProgramCounter, 34);
                     return true;
                 }
 
-                var reg = opcode & 7;
-                SetAddressRegister(
-                    reg,
-                    subtract
-                        ? unchecked(State.A[reg] - (uint)count)
-                        : unchecked(State.A[reg] + (uint)count));
-                AddInstructionCycles(8);
+                CompleteRegisterQuickArithmetic(
+                    ExecuteQuickRegisterOperation((uint)count, size, mode, opcode & 7, subtract));
                 return true;
             }
 
