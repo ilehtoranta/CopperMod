@@ -9,8 +9,8 @@
     <Title>Copper68k</Title>
     <Authors>Ilkka Lehtoranta</Authors>
     <Description>Reusable Motorola 68000-family CPU emulation core with cycle-aware interpreter backends and an opt-in MC68040 JIT.</Description>
-    <Version>1.5.18</Version>
-    <PackageVersion>1.5.18</PackageVersion>
+    <Version>1.5.19</Version>
+    <PackageVersion>1.5.19</PackageVersion>
     <PackageReleaseNotes>Preserve absolute JSR targets and MOVEM base values in the 68040 JIT. Report original operand size, address, and alternate function codes in 68040 and 68060 access-error frames.</PackageReleaseNotes>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ilehtoranta/CopperMod</PackageProjectUrl>
