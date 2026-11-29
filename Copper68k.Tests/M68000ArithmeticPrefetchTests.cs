@@ -110,6 +110,75 @@ public sealed class M68000ArithmeticPrefetchTests
         Assert.Equal(((dividend % divisor) << 16) | (dividend / divisor), cpu.State.D[3]);
     }
 
+    [Theory]
+    [InlineData(0, 0x0684, 0x12347878)]
+    [InlineData(1, 0x0684, 0x12347878)]
+    [InlineData(2, 0x0684, 0x12347878)]
+    [InlineData(0, 0x0484, 0x123433B8)]
+    [InlineData(1, 0x0484, 0x123433B8)]
+    [InlineData(2, 0x0484, 0x123433B8)]
+    public void ImmediateLongArithmeticKeepsFourClocksAfterTheFinalRefill(
+        int dispatch, ushort opcode, uint expectedResult)
+    {
+        var bus = new WaitedFetchBus(0x100C)
+        {
+            Words =
+            {
+                [0x1000] = 0x6002,
+                [0x1004] = opcode,
+                [0x1006] = 0,
+                [0x1008] = 0x2260,
+                [0x100A] = 0x4E71,
+                [0x100C] = 0x4E71
+            }
+        };
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.D[4] = 0x12345618;
+        cpu.ExecuteInstruction();
+
+        cpu.ExecuteInstruction();
+
+        var finalFetch = bus.Fetches[^1];
+        Assert.Equal(0x100Cu, finalFetch.Address);
+        Assert.Equal(finalFetch.ReadyCycle + 4, cpu.State.Cycles);
+        Assert.Equal(bus.Fetches[^3].ReadyCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+        Assert.Equal(expectedResult, cpu.State.D[4]);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ImmediateRegisterBitTestKeepsTwoClocksAfterTheFinalRefill(int dispatch)
+    {
+        var bus = new WaitedFetchBus(0x100A)
+        {
+            Words =
+            {
+                [0x1000] = 0x6002,
+                [0x1004] = 0x0800, // BTST #1,D0
+                [0x1006] = 1,
+                [0x1008] = 0x4E71,
+                [0x100A] = 0x4E71
+            }
+        };
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.D[0] = 2;
+        cpu.State.StatusRegister = 0x271F;
+        cpu.ExecuteInstruction();
+        var readyBeforeImmediate = bus.Fetches[^1].ReadyCycle;
+
+        cpu.ExecuteInstruction();
+
+        var finalFetch = bus.Fetches[^1];
+        Assert.Equal(0x100Au, finalFetch.Address);
+        Assert.Equal(finalFetch.ReadyCycle + 2, cpu.State.Cycles);
+        Assert.Equal(readyBeforeImmediate, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+        Assert.Equal(0x271B, cpu.State.StatusRegister);
+    }
+
     private sealed class WaitedFetchBus(uint finalAddress) : IM68kBus, IM68000BusCycleTiming
     {
         internal Dictionary<uint, ushort> Words { get; } = [];

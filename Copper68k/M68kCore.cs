@@ -7763,12 +7763,12 @@ namespace Copper68k
             var isCompare = (opcode & 0xFF00) == 0x0C00;
             var writesEffectiveAddress = !isCompare;
             var operation = opcode & 0xFF00;
-            var sampleIplBetweenLongWords =
+            var longImmediateRegisterArithmetic =
                 mode == 0 &&
                 size == M68kOperandSize.Long &&
                 operation is 0x0400 or 0x0600;
-            var immediate = FetchImmediate(size, sampleIplBetweenLongWords);
-            if (mode == 0 && !sampleIplBetweenLongWords)
+            var immediate = FetchImmediate(size, longImmediateRegisterArithmetic);
+            if (mode == 0 && !longImmediateRegisterArithmetic)
             {
                 SampleM68000IplAtQueuedOpcode();
             }
@@ -7833,6 +7833,12 @@ namespace Copper68k
                     break;
             }
 
+            if (longImmediateRegisterArithmetic && _m68000BusCycleTiming is not null)
+            {
+                CompleteM68000PrefetchWithInternalTail(GetImmediateAluCycles(mode, register, size), 4);
+                return;
+            }
+
             if (!_useM68020BriefIndexedAddressing && (mode == 0 || isCompare))
             {
                 CommitRequiredSequentialFinalPrefetch();
@@ -7869,15 +7875,19 @@ namespace Copper68k
 
             var mode = (opcode >> 3) & 7;
             var register = opcode & 7;
-            var size = mode == 0 ? M68kOperandSize.Long : M68kOperandSize.Byte;
+            if (mode == 0)
+            {
+                ExecuteM68000ImmediateRegisterBtst(register);
+                return;
+            }
+
             var bit = FetchWord() & 31;
-            var bitEa = ResolvePlannedEa(mode, register, size);
-            if (mode != 0)
-                SampleM68000IplAtCurrentBusPhase();
+            var bitEa = ResolvePlannedEa(mode, register, M68kOperandSize.Byte);
+            SampleM68000IplAtCurrentBusPhase();
             var value = ReadPlannedEaValue(in bitEa);
-            var maskedBit = mode == 0 ? bit : bit & 7;
+            var maskedBit = bit & 7;
             State.SetFlag(M68kCpuState.Zero, (value & (1u << (int)maskedBit)) == 0);
-            if (mode != 0 && !_useM68020BriefIndexedAddressing)
+            if (!_useM68020BriefIndexedAddressing)
                 CommitRequiredSequentialFinalPrefetch();
             AddInstructionCycles(GetImmediateBtstCycles(mode, register));
         }
@@ -8694,12 +8704,12 @@ namespace Copper68k
             }
 
             var writesEffectiveAddress = plan.Variant != 5;
-            var sampleIplBetweenLongWords =
+            var longImmediateRegisterArithmetic =
                 plan.DestinationMode == 0 &&
                 plan.Size == M68kOperandSize.Long &&
                 plan.Variant is 2 or 3;
-            var immediate = FetchImmediate(plan.Size, sampleIplBetweenLongWords);
-            if (plan.DestinationMode == 0 && !sampleIplBetweenLongWords)
+            var immediate = FetchImmediate(plan.Size, longImmediateRegisterArithmetic);
+            if (plan.DestinationMode == 0 && !longImmediateRegisterArithmetic)
             {
                 SampleM68000IplAtQueuedOpcode();
             }
@@ -8750,6 +8760,12 @@ namespace Copper68k
                     break;
             }
 
+            if (longImmediateRegisterArithmetic && _m68000BusCycleTiming is not null)
+            {
+                CompleteM68000PrefetchWithInternalTail(GetImmediateAluCycles(plan.DestinationMode, plan.DestinationRegister, plan.Size), 4);
+                return;
+            }
+
             if (!_useM68020BriefIndexedAddressing && (plan.DestinationMode == 0 || !writesEffectiveAddress))
             {
                 CommitRequiredSequentialFinalPrefetch();
@@ -8768,14 +8784,19 @@ namespace Copper68k
                 return;
             }
 
+            if (plan.DestinationMode == 0)
+            {
+                ExecuteM68000ImmediateRegisterBtst(plan.DestinationRegister);
+                return;
+            }
+
             var bit = FetchWord() & 31;
             var bitEa = ResolvePlannedEa(plan.DestinationMode, plan.DestinationRegister, plan.Size);
-            if (plan.DestinationMode != 0)
-                SampleM68000IplAtCurrentBusPhase();
+            SampleM68000IplAtCurrentBusPhase();
             var value = ReadPlannedEaValue(in bitEa);
-            var maskedBit = plan.DestinationMode == 0 ? bit : bit & 7;
+            var maskedBit = bit & 7;
             State.SetFlag(M68kCpuState.Zero, (value & (1u << (int)maskedBit)) == 0);
-            if (plan.DestinationMode != 0 && !_useM68020BriefIndexedAddressing)
+            if (!_useM68020BriefIndexedAddressing)
                 CommitRequiredSequentialFinalPrefetch();
             AddInstructionCycles(GetImmediateBtstCycles(plan.DestinationMode, plan.DestinationRegister));
         }
@@ -10452,12 +10473,12 @@ namespace Copper68k
             }
 
             var writesEffectiveAddress = high != 0x0C00;
-            var sampleIplBetweenLongWords =
+            var longImmediateRegisterArithmetic =
                 mode == 0 &&
                 size == M68kOperandSize.Long &&
                 high is 0x0400 or 0x0600;
-            var immediate = FetchImmediate(size, sampleIplBetweenLongWords);
-            if (mode == 0 && !sampleIplBetweenLongWords)
+            var immediate = FetchImmediate(size, longImmediateRegisterArithmetic);
+            if (mode == 0 && !longImmediateRegisterArithmetic)
             {
                 SampleM68000IplAtQueuedOpcode();
             }
@@ -10519,6 +10540,12 @@ namespace Copper68k
                 case 0x0C00:
                     _ = Subtract(destination, immediate, size, setExtend: false, storeResult: false);
                     break;
+            }
+
+            if (longImmediateRegisterArithmetic && _m68000BusCycleTiming is not null)
+            {
+                CompleteM68000PrefetchWithInternalTail(GetImmediateAluCycles(mode, reg, size), 4);
+                return true;
             }
 
             if (!_useM68020BriefIndexedAddressing && (mode == 0 || !writesEffectiveAddress))
@@ -11344,6 +11371,12 @@ namespace Copper68k
                 return false;
             }
 
+            if (mode == 0)
+            {
+                ExecuteM68000ImmediateRegisterBtst(reg);
+                return true;
+            }
+
             var bit = FetchWord() & 31;
             if (mode == 7 && reg == 1)
             {
@@ -11358,14 +11391,12 @@ namespace Copper68k
                 return true;
             }
 
-            var bitSize = mode == 0 ? M68kOperandSize.Long : M68kOperandSize.Byte;
-            var bitEa = ResolveEa(mode, reg, bitSize);
-            if (mode != 0)
-                SampleM68000IplAtCurrentBusPhase();
+            var bitEa = ResolveEa(mode, reg, M68kOperandSize.Byte);
+            SampleM68000IplAtCurrentBusPhase();
             var value = bitEa.Read();
-            var maskedBit = mode == 0 ? bit : bit & 7;
+            var maskedBit = bit & 7;
             State.SetFlag(M68kCpuState.Zero, (value & (1u << maskedBit)) == 0);
-            if (mode != 0 && !_useM68020BriefIndexedAddressing)
+            if (!_useM68020BriefIndexedAddressing)
                 CommitRequiredSequentialFinalPrefetch();
             AddInstructionCycles(GetImmediateBtstCycles(mode, reg));
             return true;
@@ -11756,6 +11787,16 @@ namespace Copper68k
 
             AddInstructionCycles(GetUnaryCycles(unary, mode, reg, size));
             return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ExecuteM68000ImmediateRegisterBtst(int register)
+        {
+            // Select the immediate word, then keep the bit-test clocks following the IRC refill.
+            SampleM68000IplAtCurrentBusPhase(immediate: true);
+            var bit = FetchWord() & 31;
+            CompleteM68000PrefetchWithInternalTail(10, 2);
+            State.SetFlag(M68kCpuState.Zero, (State.D[register] & (1u << bit)) == 0);
         }
 
         /// <summary>
