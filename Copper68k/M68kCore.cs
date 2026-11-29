@@ -10386,7 +10386,10 @@ namespace Copper68k
                 var value = bitEa.Read();
                 var bit = State.D[bitRegister] & (bitMode == 0 ? 31u : 7u);
                 var writeDelay = timedIndexedBitChange && operation == 2 ? 2 : 0;
-                if (timedIndexedBitChange)
+                // The 68000 refills the queue between the read and write of
+                // dynamic BSET with indirect or displacement addressing.
+                if (timedIndexedBitChange ||
+                    (operation == 3 && bitMode is 2 or 5 && !UsesFormatWordExceptionFrames))
                 {
                     CommitRequiredSequentialFinalPrefetch();
                     if (writeDelay != 0)

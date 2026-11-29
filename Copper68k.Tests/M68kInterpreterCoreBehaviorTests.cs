@@ -766,6 +766,43 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(false, false, 0)]
+	[InlineData(false, true, 4)]
+	[InlineData(true, false, 4)]
+	[InlineData(true, true, 0)]
+	public void DynamicMemoryBsetRefillsBeforeTheByteWrite(bool displaced, bool planned, int readDelay)
+	{
+		var bus = new M68000CycleCountingBus { DataByteReadDelayCycles = readDelay };
+		if (displaced)
+			Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x03EA, 0x002C, 0x4E71, 0x4E71));
+		else
+			Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x03D2, 0x4E71, 0x4E71));
+
+		using var cpu = CreateCycleParityCpu(bus, planned, M68kOpcodePlanDispatch.PackedPlan);
+		cpu.State.A[2] = 0x2000;
+		cpu.State.D[1] = 3;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		var elapsed = cpu.ExecuteInstruction();
+
+		var destination = displaced ? 0x202Cu : 0x2000u;
+		var phases = bus.CpuBusPhases.Select(phase => (phase.Address, phase.AccessKind)).ToArray();
+		var finalPhases = new[]
+		{
+			(destination, M68kBusAccessKind.CpuDataRead),
+			(displaced ? 0x100Au : 0x1008u, M68kBusAccessKind.CpuInstructionFetch),
+			(destination, M68kBusAccessKind.CpuDataWrite)
+		};
+		if (displaced)
+			Assert.Equal((0x1008u, M68kBusAccessKind.CpuInstructionFetch), phases[0]);
+		Assert.Equal(finalPhases, displaced ? phases[1..] : phases);
+		Assert.Equal((displaced ? 16 : 12) + readDelay, elapsed);
+		Assert.Equal(8, bus.Memory[destination]);
+		Assert.True(cpu.State.GetFlag(M68kCpuState.Zero));
+	}
+
+	[Theory]
 	[InlineData(0x0570, 0x00, 0x80, 18)]
 	[InlineData(0x05B0, 0x80, 0x00, 20)]
 	[InlineData(0x05F0, 0x00, 0x80, 18)]
