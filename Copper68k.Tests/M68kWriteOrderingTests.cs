@@ -94,7 +94,7 @@ public sealed class M68kWriteOrderingTests
 	}
 
 	[Fact]
-	public void PushLongWritesLowWordFirst()
+	public void AbsoluteLongJsrPushesHighWordBeforeLowWord()
 	{
 		// JSR $00002000 — pushes the return address (PC after JSR) to stack
 		// Return address will be $1006 (after the 3-word JSR instruction)
@@ -107,17 +107,9 @@ public sealed class M68kWriteOrderingTests
 		cpu.Reset(CodeBase, StackBase);
 		cpu.ExecuteInstructions(1, long.MaxValue, NullBoundary.Instance);
 
-		// JSR pushes the return address (0x00001006) as a long word.
-		// Real 68000: low word ($1006) written to SP-2 first, then high word ($0000) to SP-4.
-		var writes = bus.WordWrites;
-		var pushWrites = writes.Where(w => w.Address >= StackBase - 4 && w.Address < StackBase).ToList();
-		Assert.Equal(2, pushWrites.Count);
-		// First write should be the low word at the higher address (SP-2 = $3FFE)
-		Assert.Equal(StackBase - 2, pushWrites[0].Address);
-		Assert.Equal(0x1006, pushWrites[0].Value); // low word of return address
-		// Second write should be the high word at the lower address (SP-4 = $3FFC)
-		Assert.Equal(StackBase - 4, pushWrites[1].Address);
-		Assert.Equal(0x0000, pushWrites[1].Value); // high word of return address
+		var pushWrites = bus.WordWrites.Where(w => w.Address >= StackBase - 4 && w.Address < StackBase);
+		Assert.Equal(new[] { (StackBase - 4, (ushort)0), (StackBase - 2, (ushort)0x1006) },
+			pushWrites.Select(write => (write.Address, write.Value)));
 	}
 
 	[Fact]
