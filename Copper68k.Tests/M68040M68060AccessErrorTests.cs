@@ -1,5 +1,6 @@
 /* Copyright (C) 2026 Ilkka Lehtoranta. SPDX-License-Identifier: MIT */
 using Copper68k.Tests.Synthetic;
+using CopperFloat;
 using FaultBus = Copper68k.Tests.Synthetic.SyntheticM68040AccessDoubleFaultTests.FaultBus;
 
 namespace Copper68k.Tests;
@@ -293,6 +294,72 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal(operandAddress + 4, cpu.State.A[7]);
         Assert.Equal(unlink ? 0x12345678u : operandAddress, cpu.State.A[6]);
         Assert.Equal(unlink ? originalCcr : restoredCcr, cpu.State.StatusRegister);
+    }
+
+    [Theory]
+    [InlineData(M68kCpuModel.M68040, false, true)]
+    [InlineData(M68kCpuModel.M68040, true, true)]
+    [InlineData(M68kCpuModel.M68060, false, true)]
+    [InlineData(M68kCpuModel.M68060, true, true)]
+    [InlineData(M68kCpuModel.M68060, true, false)]
+    public void FmoveSingleFaultRestartsWithOriginalAddressAndFpuState(M68kCpuModel model, bool write, bool translationFault)
+    {
+        const uint oldFpiar = 0x1920;
+        const uint oldFpsr = 0x08000408;
+        const uint bits = 0x3fc00000; // 1.5
+        uint data = translationFault ? 0x2ffeu : 0x4200u;
+        uint initialAddress = write ? data + 4 : data;
+        var fp = ExtF80Math.FromBinary32Bits(bits).Value;
+        var bus = NewBus(write ? (ushort)0xf220 : (ushort)0xf218, write ? (ushort)0x6400 : (ushort)0x4400);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        if (translationFault)
+        {
+            bus.Initialize(0x9ffe, write ? 0u : bits >> 16, 2);
+            bus.Initialize(0xb000, 0, 2);
+            bus.Initialize(0x440c, 0, 4);
+        }
+        else
+        {
+            bus.Initialize(data, 0, 4);
+            bus.Arm(data, M68kBusAccessKind.CpuDataWrite);
+        }
+
+        using var cpu = Create(bus, model, translationFault);
+        cpu.State.A[0] = initialAddress;
+        var fpu = cpu.State.M68040Fpu;
+        fpu.Fpiar = oldFpiar;
+        fpu.Fpsr = oldFpsr;
+        fpu.FP[0] = write ? fp : ExtF80.PositiveZero;
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Equal(translationFault ? 0 : 1, bus.Rejected.Count);
+        uint frame = cpu.State.A[7];
+        bool is040 = model == M68kCpuModel.M68040;
+        Assert.Equal(is040 ? 0x7008u : 0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(data, bus.Peek(frame + (is040 ? 20u : 8u), 4));
+        Assert.Equal(initialAddress, cpu.State.A[0]);
+        Assert.Equal(oldFpiar, fpu.Fpiar);
+        Assert.Equal(oldFpsr, fpu.Fpsr);
+        Assert.False(fpu.HasExecutedNonConditionalInstruction);
+        Assert.Equal(write ? fp : ExtF80.PositiveZero, fpu.FP[0]);
+
+        if (translationFault)
+        {
+            bus.Initialize(0x440c, 0xb001, 4);
+            cpu.State.M68040Mmu.Flush();
+        }
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        Assert.Equal(write ? data : data + 4, cpu.State.A[0]);
+        Assert.Equal(0x1000u, fpu.Fpiar);
+        Assert.Equal(fp, fpu.FP[0]);
+        uint stored = translationFault ? (bus.Peek(0x9ffe, 2) << 16) | bus.Peek(0xb000, 2) : bus.Peek(data, 4);
+        Assert.Equal(bits, stored);
     }
 
     [Theory]

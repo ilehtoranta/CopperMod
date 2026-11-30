@@ -8123,6 +8123,12 @@ namespace Copper68k
 
             context.EmitStoreState(recordLazyWriteback: false);
             context.EmitBeginCoreInstructionCycleFloor();
+            LocalBuilder? success = null;
+            if (context.ReportM68040MemoryFaults && M68040FpuHelpers.UsesBus(instruction))
+            {
+                success = il.DeclareLocal(typeof(bool));
+                il.BeginExceptionBlock();
+            }
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldc_I4, instruction.Variant);
             EmitV2EaArguments(il, instruction.Source);
@@ -8133,6 +8139,12 @@ namespace Copper68k
             il.Emit(OpCodes.Ldc_I4, instruction.Displacement);
             il.Emit(OpCodes.Ldc_I4, instruction.RegisterMask);
             il.Emit(OpCodes.Call, ExecuteM68040FpuForV2BatchMethod);
+            if (success != null)
+            {
+                il.Emit(OpCodes.Stloc, success);
+                EmitV2MemoryFaultWriteback(il, context, flushState: false);
+                il.Emit(OpCodes.Ldloc, success);
+            }
             il.Emit(OpCodes.Brfalse, exit);
             context.EmitReloadState();
         }
@@ -12249,14 +12261,25 @@ namespace Copper68k
                     return true;
                 case M68040FpuJitKind.MoveToEa:
                 {
-                    State.M68040Fpu.MarkInstructionExecuted();
-                    State.M68040Fpu.Fpiar = State.LastInstructionProgramCounter;
-                    var sourceValue = State.M68040Fpu.FP[register];
-                    var moveException = WriteM68040FpuEa(
-                        destination,
-                        quickValue,
-                        sourceValue,
-                        out var effectiveAddress);
+                    var fpu = State.M68040Fpu;
+                    var sourceValue = fpu.FP[register];
+                    var previousFpsr = fpu.Fpsr;
+                    var originalAddressRegister = State.A[destination.Register];
+                    uint effectiveAddress;
+                    int moveException;
+                    try
+                    {
+                        moveException = WriteM68040FpuEa(destination, quickValue, sourceValue, out effectiveAddress);
+                    }
+                    catch (M68040MmuFaultException ex) when (!ex.Fault.CompletedNormalWrite)
+                    {
+                        fpu.Fpsr = previousFpsr;
+                        if (destination.Kind is M68kJitEaKind.AddressPredecrement or M68kJitEaKind.AddressPostincrement)
+                            SetAddressRegister(destination.Register, originalAddressRegister);
+                        throw;
+                    }
+
+                    fpu.RecordMoveOut(State.LastInstructionProgramCounter);
                     if (moveException != 0)
                     {
                         if (moveException == 55)
@@ -12290,7 +12313,6 @@ namespace Copper68k
                 }
                 case M68040FpuJitKind.Operation:
                 {
-                    State.M68040Fpu.Fpiar = State.LastInstructionProgramCounter;
                     var sourceValue = displacement != 0
                         ? ReadM68040FpuEa(source, quickValue)
                         : new M68040FpuOperand(
@@ -12310,6 +12332,7 @@ namespace Copper68k
                         return true;
                     }
 
+                    State.M68040Fpu.Fpiar = State.LastInstructionProgramCounter;
                     if (execution.ExceptionVector != 0)
                     {
                         if (execution.ExceptionStage == M68040FpuExceptionStage.PreInstruction)
@@ -12346,12 +12369,12 @@ namespace Copper68k
                 }
                 case M68040FpuJitKind.UnimplementedOperation:
                 {
-                    State.M68040Fpu.Fpiar = State.LastInstructionProgramCounter;
                     var sourceValue = displacement != 0
                         ? ReadM68040FpuEa(source, quickValue)
                         : new M68040FpuOperand(
                             State.M68040Fpu.FP[quickValue],
                             FloatingPointExceptionFlags.None);
+                    State.M68040Fpu.Fpiar = State.LastInstructionProgramCounter;
                     State.M68040Fpu.PrepareUnimplementedInstruction(
                         registerMask,
                         sourceValue.EffectiveAddress,
@@ -12491,7 +12514,21 @@ namespace Copper68k
                 return new M68040FpuOperand(converted.Value, converted.Flags, Unsupported: unsupported);
             }
 
+            var originalAddressRegister = State.A[ea.Register];
             var address = ResolveM68040FpuMemoryAddress(ea, format, applySideEffects: true);
+            try
+            {
+                return ReadM68040FpuMemoryOperand(format, address);
+            }
+            catch (M68040MmuFaultException) when (ea.Kind is M68kJitEaKind.AddressPredecrement or M68kJitEaKind.AddressPostincrement)
+            {
+                SetAddressRegister(ea.Register, originalAddressRegister);
+                throw;
+            }
+        }
+
+        private M68040FpuOperand ReadM68040FpuMemoryOperand(int format, uint address)
+        {
             switch (format)
             {
                 case 0:
@@ -12604,14 +12641,14 @@ namespace Copper68k
                     var vector = ApplyM68040FpuDestinationExceptions(value, converted.Flags, format);
                     if (M68040FpuHelpers.ShouldCommitDestination(format, vector))
                     {
-                        WriteMemoryValue(
+                        WriteM68040FpuLongword(
                             address,
                             M68040FpuHelpers.ResolveIntegerDestination(
                                 value,
                                 format,
                                 converted.Value,
                                 converted.Flags),
-                            M68kOperandSize.Long);
+                            vector);
                     }
                     return vector;
                 }
@@ -12621,7 +12658,7 @@ namespace Copper68k
                     var vector = ApplyM68040FpuDestinationExceptions(value, converted.Flags, format);
                     if (M68040FpuHelpers.ShouldCommitDestination(format, vector))
                     {
-                        WriteMemoryValue(address, converted.Value, M68kOperandSize.Long);
+                        WriteM68040FpuLongword(address, converted.Value, vector);
                     }
                     return vector;
                 }
@@ -12692,6 +12729,20 @@ namespace Copper68k
                 }
                 default:
                     throw new M68kEmulationException($"Unsupported MC68040 FPU write format {format}.");
+            }
+        }
+
+        private void WriteM68040FpuLongword(uint address, uint value, int pendingVector)
+        {
+            try
+            {
+                WriteLong(address, value);
+            }
+            catch (M68040MmuFaultException ex) when (pendingVector == 0)
+            {
+                if (ex.TryCompleteNormalLongWrite(State.ProgramCounter))
+                    State.M68040Fpu.RecordMoveOut(State.LastInstructionProgramCounter);
+                throw;
             }
         }
 

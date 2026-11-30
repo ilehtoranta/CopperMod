@@ -1,4 +1,5 @@
 using Copper68k;
+using CopperFloat;
 using Xunit.Abstractions;
 
 namespace Copper68k.Tests.Synthetic;
@@ -647,6 +648,100 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Equal(readFault ? 0u : 0x85u, memory.Peek(frame + 18, 2));
         Assert.Equal(readFault ? 0u : effectiveAddress, memory.Peek(frame + 44, 4));
         Assert.Equal(readFault ? 0 : 1, memory.Accesses.Count(access => !access.Write && access.Address == stack));
+    }
+
+    [Theory]
+    [InlineData("interpreter", false)]
+    [InlineData("interpreter", true)]
+    [InlineData("classic", false)]
+    [InlineData("classic", true)]
+    [InlineData("v2", false)]
+    [InlineData("v2", true)]
+    public void FmoveLongBusFaultPreservesReadRetryOrWriteback(string engine, bool write)
+    {
+        const uint data = 0x4200;
+        const uint instructionPc = 0x2002;
+        const uint nextPc = 0x2006;
+        const uint oldFpiar = 0x1920;
+        var fp = ExtF80Math.FromInt32(0x12345678);
+        var memory = new FaultBus();
+        memory.Initialize(0x2000, 0x72ff, 2); // MOVEQ #-1,D1
+        memory.Initialize(instructionPc, write ? 0xf2206000u : 0xf2184000u, 4); // FMOVE.L
+        memory.Initialize(nextPc, 0x60f8, 2); // BRA.S $2000
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(Handler, 0x4e73, 2);
+        var bus = new ImmutableCodeBus(memory, 0x2008);
+        using var cpu = engine == "interpreter"
+            ? M68kCoreFactory.Default.Create(M68kCpuModel.M68040, bus)
+            : M68kJitCore.CreateM68040ForTesting(bus, enableV2: engine == "v2");
+        uint initialAddress = write ? data + 4 : data;
+        cpu.Reset(engine == "interpreter" ? instructionPc : 0x2000, 0x4700);
+        if (cpu is M68kJitCore warm)
+        {
+            warm.State.CacheControlRegister = 0x8000;
+            warm.State.M68040Fpu.FP[0] = fp;
+            for (int n = 0; n < 150; n++)
+            {
+                warm.State.A[0] = initialAddress;
+                warm.ExecuteInstructions(3, warm.State.Cycles + 1000, new Boundary());
+            }
+            warm.ResetForBenchmark(0x2000, 0x4700);
+        }
+
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.A[0] = initialAddress;
+        cpu.State.M68040Fpu.Fpiar = oldFpiar;
+        cpu.State.M68040Fpu.FP[0] = write ? fp : ExtF80.PositiveZero;
+        memory.Initialize(data, write ? 0u : 0x12345678u, 4);
+        memory.Accesses.Clear();
+        memory.Arm(data, write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead);
+        var sequence = cpu.State.ExceptionSequence;
+        var boundary = new Boundary(() => cpu.State.ExceptionSequence == sequence);
+        if (cpu is M68kJitCore jit)
+        {
+            var v2Hits = jit.Counters.V2TraceHits;
+            var fallbacks = jit.Counters.FallbackInstructions;
+            var executed = jit.ExecuteInstructions(2, cpu.State.Cycles + 1000, boundary);
+            Assert.Equal(fallbacks, jit.Counters.FallbackInstructions);
+            Assert.Equal(engine == "v2", jit.Counters.V2TraceHits > v2Hits);
+            Assert.Equal(2, executed);
+            Assert.Equal(2, boundary.Instructions);
+            Assert.Equal(uint.MaxValue, cpu.State.D[1]);
+        }
+        else
+        {
+            cpu.ExecuteInstruction();
+        }
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        var rejected = Assert.Single(memory.Rejected);
+        Assert.Equal((data, 4), (rejected.Address, rejected.Width));
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
+        Assert.Equal(write ? nextPc : instructionPc, memory.Peek(frame + 2, 4));
+        Assert.Equal(write ? 0x0005u : 0x0105u, memory.Peek(frame + 12, 2));
+        Assert.Equal(write ? 0x85u : 0u, memory.Peek(frame + 18, 2));
+        Assert.Equal(data, memory.Peek(frame + 20, 4));
+        Assert.Equal(data, cpu.State.A[0]);
+        Assert.Equal(write ? instructionPc : oldFpiar, cpu.State.M68040Fpu.Fpiar);
+        Assert.Equal(write ? fp : ExtF80.PositiveZero, cpu.State.M68040Fpu.FP[0]);
+        if (write)
+        {
+            Assert.Equal(data, memory.Peek(frame + 40, 4));
+            Assert.Equal(0x12345678u, memory.Peek(frame + 44, 4));
+            Assert.Equal(0u, memory.Peek(data, 4));
+            memory.Initialize(data, 0x12345678, 4); // Guest completes WB1.
+        }
+
+        Execute(cpu);
+        Assert.Equal(write ? nextPc : instructionPc, cpu.State.ProgramCounter);
+        if (!write)
+            Execute(cpu);
+        Assert.Equal(nextPc, cpu.State.ProgramCounter);
+        Assert.Equal(write ? data : data + 4, cpu.State.A[0]);
+        Assert.Equal(fp, cpu.State.M68040Fpu.FP[0]);
+        Assert.Equal(0x12345678u, memory.Peek(data, 4));
     }
 
     [Theory]

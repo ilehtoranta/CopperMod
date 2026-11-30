@@ -148,6 +148,12 @@ namespace Copper68k
             }
         }
 
+        internal void RecordMoveOut(uint instructionPc)
+        {
+            MarkInstructionExecuted();
+            Fpiar = instructionPc;
+        }
+
         public void PrepareUnimplementedInstruction(
             ushort command,
             uint effectiveAddress,
@@ -1625,7 +1631,7 @@ namespace Copper68k
         int ByteCount = 0,
         bool RteFrameValidation = false,
         uint? WriteValue = null,
-        bool CompletedIntegerWrite = false,
+        bool CompletedNormalWrite = false,
         bool UnbufferedOperandRead = false,
         uint? MovemEffectiveAddress = null,
         byte? MovesFunctionCode = null,
@@ -1683,13 +1689,22 @@ namespace Copper68k
         internal void CaptureIntegerWriteSource(uint source)
             => Fault = Fault with { IntegerWriteSource = source };
 
-        internal void CompleteIntegerWrite(uint nextPc, bool changesFlow = false)
+        internal void CompleteNormalWrite(uint nextPc, bool changesFlow = false)
             => Fault = Fault with
             {
-                CompletedIntegerWrite = true,
+                CompletedNormalWrite = true,
                 CompletedFlowChange = changesFlow,
                 StackedProgramCounter = nextPc
             };
+
+        internal bool TryCompleteNormalLongWrite(uint nextPc)
+        {
+            if (Fault.TranslationFault || !Fault.Write || Fault.OperandByteCount != 4 ||
+                Fault.AccessKind != M68kBusAccessKind.CpuDataWrite || !Fault.WriteValue.HasValue)
+                return false;
+            CompleteNormalWrite(nextPc);
+            return true;
+        }
 
         internal bool TryCompleteStackWrite(M68kCpuState state, uint nextPc, bool changesFlow = false)
         {
@@ -1706,7 +1721,7 @@ namespace Copper68k
 
             if (!Fault.WriteValue.HasValue)
                 return false;
-            CompleteIntegerWrite(nextPc, changesFlow);
+            CompleteNormalWrite(nextPc, changesFlow);
             return true;
         }
     }
@@ -2560,7 +2575,7 @@ namespace Copper68k
                 fault = fault with { StackedProgramCounter = State.ProgramCounter };
             else if (executingInstruction && (_profile.Model == M68kAcceleratorModel.M68040 || !State.M68040Mmu.Enabled) &&
                 TryCompleteFaultedIntegerWrite(fault))
-                fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedIntegerWrite = true };
+                fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedNormalWrite = true };
             else if (fault.CompletedMovesWrite &&
                 fault.Write && fault.WriteValue.HasValue && fault.AccessKind == M68kBusAccessKind.CpuDataWrite &&
                 State.ExceptionSequence == ExecutionBoundaryExceptionSequence &&
@@ -2582,7 +2597,7 @@ namespace Copper68k
 
         internal bool TryRaiseCompiledTransferAccessFault(M68040MmuFault fault, uint instructionPc)
         {
-            if (fault.CompletedIntegerWrite)
+            if (fault.CompletedNormalWrite)
             {
                 RaiseMmuFault(fault);
                 return true;
@@ -2606,7 +2621,7 @@ namespace Copper68k
             if (fault.AccessKind == M68kBusAccessKind.CpuDataRead && !fault.Write)
                 fault = fault with { StackedProgramCounter = instructionPc, UnbufferedOperandRead = true };
             else if (TryCompleteFaultedIntegerWrite(fault))
-                fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedIntegerWrite = true };
+                fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedNormalWrite = true };
             else
                 return false;
 
@@ -2862,7 +2877,7 @@ namespace Copper68k
                 // the store. ADDX/SUBX also committed both predecrements.
                 if ((opcode & 0xfdc0) == 0x0480)
                     CompleteIntegerWriteAddress(ex.Fault.OperandAddress, 4, (opcode >> 3) & 7, opcode & 7);
-                ex.CompleteIntegerWrite(State.ProgramCounter);
+                ex.CompleteNormalWrite(State.ProgramCounter);
                 throw;
             }
             catch (UnsupportedM68kOpcodeException ex)
@@ -3841,12 +3856,28 @@ namespace Copper68k
 
         private bool ExecuteFmoveToEa(ushort opcode, ushort extension)
         {
-            State.M68040Fpu.MarkInstructionExecuted();
-            State.M68040Fpu.Fpiar = State.LastInstructionProgramCounter;
             var source = (extension >> 7) & 7;
             var format = (extension >> 10) & 7;
-            var sourceValue = State.M68040Fpu.FP[source];
-            var exceptionVector = WriteFpuEa(opcode, format, sourceValue, out var effectiveAddress);
+            var fpu = State.M68040Fpu;
+            var sourceValue = fpu.FP[source];
+            var previousFpsr = fpu.Fpsr;
+            var register = opcode & 7;
+            var originalAddressRegister = State.A[register];
+            uint effectiveAddress;
+            int exceptionVector;
+            try
+            {
+                exceptionVector = WriteFpuEa(opcode, format, sourceValue, out effectiveAddress);
+            }
+            catch (M68040MmuFaultException ex) when (!ex.Fault.CompletedNormalWrite)
+            {
+                fpu.Fpsr = previousFpsr;
+                if (((opcode >> 3) & 7) is 3 or 4)
+                    WriteGeneralRegister(true, register, originalAddressRegister);
+                throw;
+            }
+
+            fpu.RecordMoveOut(State.LastInstructionProgramCounter);
             if (exceptionVector != 0)
             {
                 if (exceptionVector == 55)
@@ -3889,7 +3920,21 @@ namespace Copper68k
                 return ReadFpuImmediate(format);
             }
 
+            var originalAddressRegister = State.A[register];
             var address = GetFpuMemoryAddress(mode, register, FpuFormatByteSize(format));
+            try
+            {
+                return ReadFpuMemoryOperand(opcode, format, address);
+            }
+            catch (M68040MmuFaultException) when (mode is 3 or 4)
+            {
+                WriteGeneralRegister(true, register, originalAddressRegister);
+                throw;
+            }
+        }
+
+        private M68040FpuOperand ReadFpuMemoryOperand(ushort opcode, int format, uint address)
+        {
             switch (format)
             {
                 case 0:
@@ -3973,13 +4018,14 @@ namespace Copper68k
                     var vector = ApplyFpuDestinationExceptions(value, converted.Flags, format);
                     if (M68040FpuHelpers.ShouldCommitDestination(format, vector))
                     {
-                        WriteLong(
+                        WriteFpuLongword(
                             address,
                             M68040FpuHelpers.ResolveIntegerDestination(
                                 value,
                                 format,
                                 converted.Value,
-                                converted.Flags));
+                                converted.Flags),
+                            vector);
                     }
                     return vector;
                 }
@@ -3989,7 +4035,7 @@ namespace Copper68k
                     var vector = ApplyFpuDestinationExceptions(value, converted.Flags, format);
                     if (M68040FpuHelpers.ShouldCommitDestination(format, vector))
                     {
-                        WriteLong(address, converted.Value);
+                        WriteFpuLongword(address, converted.Value, vector);
                     }
                     return vector;
                 }
@@ -4057,6 +4103,20 @@ namespace Copper68k
                 }
                 default:
                     throw new UnsupportedM68kTimingException(opcode, State.LastInstructionProgramCounter, _profile);
+            }
+        }
+
+        private void WriteFpuLongword(uint address, uint value, int pendingVector)
+        {
+            try
+            {
+                WriteLong(address, value);
+            }
+            catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040 && pendingVector == 0)
+            {
+                if (ex.TryCompleteNormalLongWrite(State.ProgramCounter))
+                    State.M68040Fpu.RecordMoveOut(State.LastInstructionProgramCounter);
+                throw;
             }
         }
 
@@ -4441,7 +4501,7 @@ namespace Copper68k
                     return;
                 }
                 bool movem = fault.MovemEffectiveAddress.HasValue;
-                if (fault.CompletedIntegerWrite || fault.CompletedMovesWrite ||
+                if (fault.CompletedNormalWrite || fault.CompletedMovesWrite ||
                     (movem && fault.Write && !fault.TranslationFault && fault.WriteValue.HasValue))
                 {
                     RaiseNormalWriteAccessFault(fault, pc);
@@ -4537,7 +4597,7 @@ namespace Copper68k
             if (fault.MovesFunctionCode is byte fc) modifier = MovesTransferAttributes(fc);
             // T0 is also pending for completed calls and MOVES (8.2.6).
             var traceMask = fault.CompletedFlowChange ? 0xc000 : 0x8000;
-            var trace = fault.CompletedIntegerWrite && (savedSr & traceMask) != 0 ||
+            var trace = fault.CompletedNormalWrite && (savedSr & traceMask) != 0 ||
                 fault.CompletedMovesWrite && (savedSr & 0xc000) != 0;
             uint data = fault.WriteValue!.Value;
             if (bytes == 1) data = (data & 0xff) << 24;
