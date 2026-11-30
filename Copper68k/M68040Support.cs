@@ -3795,17 +3795,21 @@ namespace Copper68k
             State.M68040Fpu.MarkInstructionExecuted();
             var mask = (byte)((maskMode & 1) == 0
                 ? extension
-                : State.D[(extension >> 4) & 3]);
-            var byteSize = (uint)(CountFpuRegisterMaskBits(mask) * 12);
-            var address = GetFpuMemoryAddress(
-                mode,
-                register,
-                byteSize,
-                allowPcRelative: !registersToMemory);
+                : State.D[(extension >> 4) & 7]);
+            const int slotSize = 12;
+            var slotAddress = mode is 3 or 4
+                ? State.A[register]
+                : GetFpuMemoryAddress(mode, register, slotSize, allowPcRelative: !registersToMemory);
             var predecrementEa = mode == 4;
-            var reverseRegisterOrder = predecrementEa && maskMode < 2;
-            var selectedCount = CountFpuRegisterMaskBits(mask);
-            var selectedIndex = 0;
+            var step = predecrementEa ? -slotSize : slotSize;
+            if (predecrementEa)
+                slotAddress = unchecked(slotAddress - slotSize);
+
+            // The 060 takes the register order from the EA alone. On the 040
+            // a store with mismatched EA/list direction reverses each slot.
+            var is040 = _profile.Model == M68kAcceleratorModel.M68040;
+            var reverseRegisterOrder = is040 ? registersToMemory && maskMode < 2 : predecrementEa;
+            var reverseLongwords = is040 && registersToMemory && predecrementEa != reverseRegisterOrder;
             for (var slot = 0; slot < 8; slot++)
             {
                 if ((mask & (0x80 >> slot)) == 0)
@@ -3814,29 +3818,33 @@ namespace Copper68k
                 }
 
                 var fpRegister = reverseRegisterOrder ? 7 - slot : slot;
-                var slotAddress = predecrementEa
-                    ? address + (uint)((selectedCount - 1 - selectedIndex) * 12)
-                    : address + (uint)(selectedIndex * 12);
                 if (registersToMemory)
                 {
-                    WriteFpuExtendedSlot(slotAddress, State.M68040Fpu.FP[fpRegister]);
+                    WriteFpuExtendedSlot(slotAddress, State.M68040Fpu.FP[fpRegister], reverseLongwords);
                 }
                 else
                 {
                     State.M68040Fpu.FP[fpRegister] = ReadFpuExtendedSlot(slotAddress);
                 }
 
-                selectedIndex++;
+                slotAddress = unchecked((uint)(slotAddress + step));
             }
+
+            // A fault can commit earlier transfers, but the instruction must
+            // retry with the original An. Update it only after the last slot.
+            if (mode is 3 or 4)
+                WriteGeneralRegister(true, register, predecrementEa ? unchecked(slotAddress + slotSize) : slotAddress);
 
             return false;
         }
 
-        private void WriteFpuExtendedSlot(uint address, ExtF80 value)
+        private void WriteFpuExtendedSlot(uint address, ExtF80 value, bool reverseLongwords = false)
         {
             var word0 = (uint)value.SignExponent << 16;
             var word1 = (uint)(value.Significand >> 32);
             var word2 = (uint)value.Significand;
+            if (reverseLongwords)
+                (word0, word2) = (word2, word0);
             WriteLong(address, word0);
             WriteLong(address + 4, word1);
             WriteLong(address + 8, word2);
@@ -3847,18 +3855,6 @@ namespace Copper68k
             var signExponent = (ushort)(ReadLong(address) >> 16);
             var significand = ((ulong)ReadLong(address + 4) << 32) | ReadLong(address + 8);
             return ExtF80.FromBits(signExponent, significand);
-        }
-
-        private static int CountFpuRegisterMaskBits(byte mask)
-        {
-            var count = 0;
-            while (mask != 0)
-            {
-                mask &= (byte)(mask - 1);
-                count++;
-            }
-
-            return count;
         }
 
         private bool ExecuteFmoveToEa(ushort opcode, ushort extension)

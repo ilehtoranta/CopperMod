@@ -401,6 +401,83 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(M68kCpuModel.M68040, false, false)]
+    [InlineData(M68kCpuModel.M68040, false, true)]
+    [InlineData(M68kCpuModel.M68040, true, true)]
+    [InlineData(M68kCpuModel.M68060, false, false)]
+    [InlineData(M68kCpuModel.M68060, false, true)]
+    [InlineData(M68kCpuModel.M68060, true, false)]
+    [InlineData(M68kCpuModel.M68060, true, true)]
+    public void FmovemLongwordFaultLeavesAddressRegisterReadyForRetry(
+        M68kCpuModel model, bool write, bool translationFault)
+    {
+        uint data = translationFault ? 0x2ff0u : 0x4200u;
+        uint originalAddress = write ? data + 24 : data;
+        uint faultAddress = data + 16;
+        var lowerSlot = ExtF80.FromBits(0x3fff, 0x8123456789abcdef);
+        var upperSlot = ExtF80.FromBits(0x4000, 0x823456789abcdef0);
+        uint[] words = [0x3fff0000, 0x81234567, 0x89abcdef, 0x40000000, 0x82345678, 0x9abcdef0];
+        var bus = NewBus(write ? (ushort)0xf220 : (ushort)0xf218, write ? (ushort)0xe0c0 : (ushort)0xd0c0);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        for (int n = 0; n < words.Length; n++)
+            bus.Initialize(Physical(data + (uint)n * 4), write ? 0u : words[n], 4);
+        if (translationFault)
+            bus.Initialize(0x440c, 0, 4);
+        else
+            bus.Arm(faultAddress, write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead);
+        using var cpu = Create(bus, model, translationFault);
+        cpu.State.A[0] = originalAddress;
+        var fpu = cpu.State.M68040Fpu;
+        fpu.FP[0] = fpu.FP[1] = ExtF80.PositiveZero;
+        fpu.FP[6] = lowerSlot;
+        fpu.FP[7] = upperSlot;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Equal(translationFault ? 0 : 1, bus.Rejected.Count);
+        uint frame = cpu.State.A[7];
+        bool is040 = model == M68kCpuModel.M68040;
+        Assert.Equal(is040 ? 0x7008u : 0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(faultAddress, bus.Peek(frame + (is040 ? 20u : 8u), 4));
+        Assert.Equal(originalAddress, cpu.State.A[0]);
+        if (write)
+        {
+            Assert.Equal(words[3], bus.Peek(Physical(data + 12), 4));
+            Assert.Equal(0u, bus.Peek(Physical(data), 4));
+            Assert.Equal(0u, bus.Peek(Physical(faultAddress), 4));
+        }
+        else
+        {
+            Assert.Equal(lowerSlot, fpu.FP[0]);
+            Assert.Equal(ExtF80.PositiveZero, fpu.FP[1]);
+        }
+
+        if (translationFault)
+        {
+            bus.Initialize(0x440c, 0xb001, 4);
+            cpu.State.M68040Mmu.Flush();
+        }
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        Assert.Equal(originalAddress, cpu.State.A[0]);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        Assert.Equal(write ? data : data + 24, cpu.State.A[0]);
+        if (write)
+            Assert.Equal(words, Enumerable.Range(0, words.Length).Select(n => bus.Peek(Physical(data + (uint)n * 4), 4)));
+        else
+        {
+            Assert.Equal(lowerSlot, fpu.FP[0]);
+            Assert.Equal(upperSlot, fpu.FP[1]);
+        }
+
+        uint Physical(uint address) => translationFault ? address + (address < 0x3000 ? 0x7000u : 0x8000u) : address;
+    }
+
+    [Theory]
     [InlineData(M68kCpuModel.M68040, 0x0e98, false, false)]
     [InlineData(M68kCpuModel.M68040, 0x0ea0, false, false)]
     [InlineData(M68kCpuModel.M68040, 0x0e98, true, false)]

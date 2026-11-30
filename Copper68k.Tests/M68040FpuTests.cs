@@ -1,4 +1,5 @@
 using CopperFloat;
+using Copper68k.Tests.Synthetic;
 
 namespace Copper68k.Tests;
 
@@ -184,33 +185,87 @@ public sealed class M68040FpuTests
 		}
 	}
 
-	[Fact]
-	public void FmovemPostincrementListWithPredecrementEaKeepsExtendedSlotWordOrder()
+	[Theory]
+	[InlineData(M68kCpuModel.M68040, 0xf210, 0xe0a0, 7, 5, true)]
+	[InlineData(M68kCpuModel.M68040, 0xf220, 0xf0a0, 0, 2, true)]
+	[InlineData(M68kCpuModel.M68040, 0xf210, 0xe840, 7, 5, true)]
+	[InlineData(M68kCpuModel.M68040, 0xf220, 0xf850, 0, 2, true)]
+	[InlineData(M68kCpuModel.M68040, 0xf220, 0xe860, 7, 5, false)]
+	[InlineData(M68kCpuModel.M68040, 0xf210, 0xf870, 0, 2, false)]
+	[InlineData(M68kCpuModel.M68040, 0xf220, 0xe0a0, 7, 5, false)]
+	[InlineData(M68kCpuModel.M68040, 0xf210, 0xf0a0, 0, 2, false)]
+	[InlineData(M68kCpuModel.M68060, 0xf210, 0xe0a0, 0, 2, false)]
+	[InlineData(M68kCpuModel.M68060, 0xf220, 0xf0a0, 7, 5, false)]
+	[InlineData(M68kCpuModel.M68060, 0xf220, 0xe0a0, 7, 5, false)]
+	[InlineData(M68kCpuModel.M68060, 0xf210, 0xf0a0, 0, 2, false)]
+	public void FmovemStoresRegistersAndLongwordsInModelOrder(
+		M68kCpuModel model, ushort opcode, ushort extension, int firstRegister, int secondRegister, bool reverseLongwords)
 	{
-		var bus = new Copper68kTestBus();
-		WriteWords(bus, CodeBase, 0xF226, 0xF780); // FMOVEM.X FP0,-(A6), postincrement list mode
-		var cpu = new M68040Interpreter(bus, M68020CpuProfile.Ocs68040Accelerator25Mhz);
+		const uint baseAddress = 0x4200;
+		bool predecrement = opcode == 0xf220;
+		var bus = new SparseRecordingBus();
+		bus.Initialize(CodeBase, (uint)opcode << 16 | extension, 4);
+		using var cpu = M68kCoreFactory.Default.Create(model, bus);
 		cpu.Reset(CodeBase, StackBase);
-		cpu.State.A[6] = 0x220C;
-		cpu.State.M68040Fpu.FP[0] = ExtF80.FromBits(0x3FFF, 0x8123_4567_89AB_CDEF);
+		cpu.State.A[0] = predecrement ? baseAddress + 24 : baseAddress;
+		for (int i = 0; i < 8; i++)
+		{
+			cpu.State.D[i] = i >= 4 ? 0x123456a0u : 0;
+			cpu.State.M68040Fpu.FP[i] = ExtF80.FromBits((ushort)(0x3ff0 + i),
+				0x8123_4567_89ab_cde0UL + (uint)i);
+		}
 
 		cpu.ExecuteInstruction();
 
-		Assert.Equal(0x2200u, cpu.State.A[6]);
-		Assert.Equal(0x3FFF_0000u, bus.ReadLong(0x2200));
-		Assert.Equal(0x8123_4567u, bus.ReadLong(0x2204));
-		Assert.Equal(0x89AB_CDEFu, bus.ReadLong(0x2208));
+		Assert.Equal(CodeBase + 4, cpu.State.ProgramCounter);
+		Assert.Equal(baseAddress, cpu.State.A[0]);
+		uint firstAddress = predecrement ? baseAddress + 12 : baseAddress;
+		uint secondAddress = predecrement ? baseAddress : baseAddress + 12;
+		var transfers = bus.Accesses.Where(access => access.Write && access.Kind == M68kBusAccessKind.CpuDataWrite)
+			.Select(access => (access.Address, access.Width, access.Value));
+		Assert.Equal(ExpectedSlot(firstRegister, firstAddress).Concat(ExpectedSlot(secondRegister, secondAddress)), transfers);
+
+		IEnumerable<(uint Address, int Width, uint Value)> ExpectedSlot(int register, uint address)
+		{
+			uint exponent = (uint)(0x3ff0 + register) << 16;
+			uint low = 0x89abcde0u + (uint)register;
+			yield return (address, 4, reverseLongwords ? low : exponent);
+			yield return (address + 4, 4, 0x81234567u);
+			yield return (address + 8, 4, reverseLongwords ? exponent : low);
+		}
+	}
+
+	[Fact]
+	public void FmovemLoadUsesTheFullDynamicMaskRegisterNumber()
+	{
+		var bus = new SparseRecordingBus();
+		bus.Initialize(CodeBase, 0xf218d870, 4); // FMOVEM.X (A0)+,D7
+		bus.Initialize(0x4200, 0x3fff0000, 4);
+		bus.Initialize(0x4204, 0x80000000, 4);
+		bus.Initialize(0x4208, 0, 4);
+		using var cpu = M68kCoreFactory.Default.Create(M68kCpuModel.M68040, bus);
+		cpu.Reset(CodeBase, StackBase);
+		cpu.State.A[0] = 0x4200;
+		cpu.State.D[3] = 0x40;
+		cpu.State.D[7] = 0x12345680;
+		cpu.State.M68040Fpu.FP[1] = ExtF80.PositiveZero;
+
+		cpu.ExecuteInstruction();
+
+		Assert.Equal(0x420cu, cpu.State.A[0]);
+		Assert.Equal(ExtF80Math.FromInt32(1), cpu.State.M68040Fpu.FP[0]);
+		Assert.Equal(ExtF80.PositiveZero, cpu.State.M68040Fpu.FP[1]);
 	}
 
 	[Fact]
 	public void FmovemPredecrementListModeWithControlEaUsesNormalRegisterOrder()
 	{
 		var bus = new Copper68kTestBus();
-		WriteWords(bus, CodeBase, 0xF210, 0xC850); // FMOVEM.X (A0),D1 with predecrement list mode
+		WriteWords(bus, CodeBase, 0xF210, 0xC850); // FMOVEM.X (A0),D5 with predecrement list mode
 		var cpu = new M68040Interpreter(bus, M68020CpuProfile.Ocs68040Accelerator25Mhz);
 		cpu.Reset(CodeBase, StackBase);
 		cpu.State.A[0] = 0x2200;
-		cpu.State.D[1] = 0x80;
+		cpu.State.D[5] = 0x80;
 		var one = ExtF80Math.FromInt32(1);
 		bus.WriteLong(0x2200, (uint)one.SignExponent << 16);
 		bus.WriteLong(0x2204, (uint)(one.Significand >> 32));
@@ -242,10 +297,10 @@ public sealed class M68040FpuTests
 	}
 
 	[Fact]
-	public void FmovemDynamicMaskSelectsOnlyD0ThroughD3()
+	public void FmovemDynamicMaskSelectsD5WithDisplacement()
 	{
 		var bus = new Copper68kTestBus();
-		WriteWords(bus, CodeBase, 0xF22A, 0xD9DF, 0x0010); // FMOVEM.X d16(A2),D1
+		WriteWords(bus, CodeBase, 0xF22A, 0xD9DF, 0x0010); // FMOVEM.X d16(A2),D5
 		var cpu = new M68040Interpreter(bus, M68020CpuProfile.Ocs68040Accelerator25Mhz);
 		cpu.Reset(CodeBase, StackBase);
 		cpu.State.A[2] = 0x3000;
@@ -259,7 +314,7 @@ public sealed class M68040FpuTests
 
 		cpu.ExecuteInstruction();
 
-		Assert.Equal(one, cpu.State.M68040Fpu.FP[0]);
+		Assert.Equal(ExtF80.FromBits(0, 0x1234_5678_9ABC_DEF0), cpu.State.M68040Fpu.FP[0]);
 		Assert.Equal(CodeBase + 6, cpu.State.ProgramCounter);
 	}
 
