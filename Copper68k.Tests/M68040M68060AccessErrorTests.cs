@@ -3391,6 +3391,85 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal(0x89abcdefu, bus.Peek(0x9000, 4));
     }
 
+    [Theory]
+    [InlineData(M68kCpuModel.M68040, false, false)]
+    [InlineData(M68kCpuModel.M68040, true, false)]
+    [InlineData(M68kCpuModel.M68040, true, true)]
+    [InlineData(M68kCpuModel.M68060, false, false)]
+    [InlineData(M68kCpuModel.M68060, true, false)]
+    [InlineData(M68kCpuModel.M68060, true, true)]
+    public void DescriptorUsedBitUpdatesFollowModelAccessOrder(M68kCpuModel model, bool write, bool writeProtected)
+    {
+        const uint address = 0x4408;
+        var bus = NewBus(write ? (ushort)0x2080 : (ushort)0x2010, 0x4e71);
+        uint descriptor = writeProtected ? 0x9005u : 0x9001u;
+        bus.Initialize(address, descriptor, 4);
+        bus.Initialize(0x9000, 0x12345678, 4);
+        using var cpu = Create(bus, model, true);
+        PlaceExceptionDataInTransparentRegion(cpu, bus);
+        cpu.State.A[0] = 0x2000;
+        cpu.State.D[0] = 0x89abcdef;
+
+        cpu.ExecuteInstruction();
+
+        bool updatesUsed = !writeProtected || model == M68kCpuModel.M68040;
+        uint expected = descriptor | (updatesUsed ? 8u : 0) | (write && !writeProtected ? 0x10u : 0);
+        var read = new BusAccess(address, 4, false, descriptor, M68kBusAccessKind.CpuDataRead);
+        var store = new BusAccess(address, 4, true, expected, M68kBusAccessKind.CpuDataWrite);
+        BusAccess[] expectedAccesses = !updatesUsed ? [read] : !write || writeProtected ? [read, read, store] : [read, store];
+        Assert.Equal(expectedAccesses, bus.Accesses.Where(a => a.Address == address));
+        Assert.Equal(expected, bus.Peek(address, 4));
+        Assert.Equal(writeProtected ? 2 : -1, cpu.State.LastExceptionVector);
+        if (writeProtected)
+            Assert.DoesNotContain(bus.Accesses, a => a.Address == 0x9000);
+        else if (write)
+            Assert.Equal(0x89abcdefu, bus.Peek(0x9000, 4));
+        else
+            Assert.Equal(0x12345678u, cpu.State.D[0]);
+    }
+
+    [Theory]
+    [InlineData(M68kCpuModel.M68040, false)]
+    [InlineData(M68kCpuModel.M68040, true)]
+    [InlineData(M68kCpuModel.M68060, false)]
+    [InlineData(M68kCpuModel.M68060, true)]
+    public void RejectedDescriptorRereadPreventsOperandRead(M68kCpuModel model, bool indirect)
+    {
+        const uint original = 0x9001;
+        uint descriptor = indirect ? 0x4600u : 0x4408u;
+        var bus = NewBus(0x2010, 0x4e71); // MOVE.L (A0),D0
+        if (indirect)
+            bus.Initialize(0x4408, descriptor | 2, 4);
+        bus.Initialize(descriptor, original, 4);
+        bus.Initialize(0x9000, 0x12345678, 4);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        using var cpu = Create(bus, model, true);
+        PlaceExceptionDataInTransparentRegion(cpu, bus);
+        cpu.State.A[0] = 0x2000;
+        cpu.State.D[0] = 0x89abcdef;
+        bus.Arm(descriptor, M68kBusAccessKind.CpuDataRead, occurrence: 2);
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Equal(0x89abcdefu, cpu.State.D[0]);
+        Assert.Equal(original, bus.Peek(descriptor, 4));
+        Assert.Equal(new BusAccess(descriptor, 4, false, original, M68kBusAccessKind.CpuDataRead),
+            Assert.Single(bus.Accesses.Where(a => a.Address == descriptor)));
+        Assert.DoesNotContain(bus.Accesses, a => a.Address == 0x9000);
+        var rejected = Assert.Single(bus.Rejected);
+        Assert.Equal((descriptor, 4, M68kBusAccessKind.CpuDataRead), (rejected.Address, rejected.Width, rejected.Kind));
+        AssertTableSearchFaultFrame(model, bus, cpu.State.A[7], write: false);
+
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+        Assert.Equal(original | 8, bus.Peek(descriptor, 4));
+        Assert.Equal(0x12345678u, cpu.State.D[0]);
+    }
+
     private static void PlaceExceptionDataInTransparentRegion(IM68kCore cpu, FaultBus bus)
     {
         const uint vectors = 0x01000000;

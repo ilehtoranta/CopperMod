@@ -1946,7 +1946,7 @@ namespace Copper68k
             const M68kBusAccessKind kind = M68kBusAccessKind.CpuDataRead;
             bool supervisor = (_state.StatusRegister & M68kCpuState.Supervisor) != 0;
             if (!_mmu.TryTranslate(address, kind, write: true, supervisor,
-                _readPhysicalLong, out _, out var fault, _writePhysicalLong))
+                _readPhysicalLong, out _, out var fault, _writePhysicalLong, isM68060: !IsM68040))
                 throw new M68040MmuFaultException(fault with { ByteCount = bytes, TranslationFault = true, Locked = true });
         }
 
@@ -2106,7 +2106,7 @@ namespace Copper68k
         {
             const M68kBusAccessKind kind = M68kBusAccessKind.CpuDataWrite;
             if (!_mmu.TryTranslate(address, kind, write: true, supervisor: true,
-                _readPhysicalLong, out _, out var fault, _writePhysicalLong))
+                _readPhysicalLong, out _, out var fault, _writePhysicalLong, isM68060: !IsM68040))
                 throw new M68040MmuFaultException(
                     WithStackedProgramCounter(fault with { ByteCount = byteCount, TranslationFault = true }, address, kind));
         }
@@ -2326,7 +2326,9 @@ namespace Copper68k
                 supervisor,
                 _readPhysicalLong,
                 out var physical,
-                out var fault, _timedTranslation ? _writePhysicalLong : null))
+                out var fault,
+                _timedTranslation ? _writePhysicalLong : null,
+                isM68060: !IsM68040))
             {
                 if (!IsPhysicalAddressMapped(physical, byteCount, accessKind))
                 {
@@ -3194,7 +3196,7 @@ namespace Copper68k
                     if (load)
                     {
                         if (!State.M68040Mmu.TryTranslate(address, kind, write, supervisor,
-                            _mmuRead, out var physical, out var fault, _mmuWrite))
+                            _mmuRead, out var physical, out var fault, _mmuWrite, isM68060: true))
                             throw new M68040MmuFaultException(fault with { StackedProgramCounter = pc });
                         WriteGeneralRegister(true, opcode & 7, physical);
                     }

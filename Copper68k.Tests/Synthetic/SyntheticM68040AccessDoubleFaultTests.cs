@@ -1808,14 +1808,20 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
 
     internal class FaultBus : SparseRecordingBus, IM68kPhysicalAddressMap
     {
-        private readonly List<(uint At, M68kBusAccessKind Kind)> holes = [];
+        private readonly List<(uint At, M68kBusAccessKind Kind, int Remaining)> holes = [];
         public List<(uint Address, int Width, M68kBusAccessKind Kind, int AccessCount)> Rejected { get; } = [];
         public void Disarm() { holes.Clear(); Rejected.Clear(); }
-        public void Arm(uint at, M68kBusAccessKind kind) => holes.Add((at, kind));
+        public void Arm(uint at, M68kBusAccessKind kind, int occurrence = 1) => holes.Add((at, kind, occurrence));
         public bool IsCpuPhysicalAddressMapped(uint address, int byteCount, M68kBusAccessKind kind)
         {
             var i = holes.FindIndex(h => h.Kind == kind && unchecked(h.At - address) < byteCount);
             if (i < 0) return true;
+            var hole = holes[i];
+            if (hole.Remaining > 1)
+            {
+                holes[i] = (hole.At, hole.Kind, hole.Remaining - 1);
+                return true;
+            }
             holes.RemoveAt(i); Rejected.Add((address, byteCount, kind, Accesses.Count)); return false;
         }
     }

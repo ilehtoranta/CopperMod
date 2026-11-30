@@ -88,7 +88,8 @@ internal sealed class M68040MmuState
         => ref _atc[((page >> (mask == 0xFFF ? 12 : 13)) & 63) + (instruction ? 64 : 0)];
 
     public bool TryTranslate(uint address, M68kBusAccessKind kind, bool write, bool supervisor,
-        Func<uint, uint> read, out uint physical, out M68040MmuFault fault, Action<uint, uint>? store = null)
+        Func<uint, uint> read, out uint physical, out M68040MmuFault fault, Action<uint, uint>? store = null,
+        bool isM68060 = false)
     {
         physical = address; fault = default;
         if (BypassTranslation) return true;
@@ -141,12 +142,23 @@ internal sealed class M68040MmuState
             }
             if ((descriptor & 1) == 0) return Fail(address, kind, write, 0, out fault, 0x400);
             if (!supervisor && (descriptor & 0x80) != 0) return Fail(address, kind, write, 0x80, out fault, 0x200);
-            if (write && (upperWriteProtected || (descriptor & 4) != 0)) return Fail(address, kind, write, 4, out fault, 0x100);
-            var required = 8u | (write ? 0x10u : 0);
-            if ((descriptor & required) != required && store is not null)
+            bool writeProtected = write && (upperWriteProtected || (descriptor & 4) != 0);
+            if (store is not null && (!writeProtected || !isM68060))
             {
-                descriptor |= required; store(descriptorAddress, descriptor);
+                const uint used = 8;
+                const uint modified = 0x10;
+                uint required = write && !writeProtected ? used | modified : used;
+                if ((descriptor & required) != required)
+                {
+                    // MC68040UM Table 3-1 / MC68060UM Table 4-1. The locked
+                    // update re-reads the longword before setting U in memory.
+                    bool reread = !write || (!isM68060 && (writeProtected || (descriptor & modified) != 0));
+                    uint current = reread ? read(descriptorAddress) : descriptor;
+                    store(descriptorAddress, current | required);
+                    descriptor |= required;
+                }
             }
+            if (writeProtected) return Fail(address, kind, write, 4, out fault, 0x100);
             // A debugger/compiler peek must not install an ATC entry: the real
             // access still has to perform timed table reads and U/M writes.
             if (store is not null)
