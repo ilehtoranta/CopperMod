@@ -10349,6 +10349,12 @@ namespace Copper68k
                 State.SetFlag(M68kCpuState.Zero, (value & mask) == 0);
                 if (operation != 0)
                 {
+                    if (operation == 3 && bitMode == 3 &&
+                        _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
+                    {
+                        // Immediate postincrement BSET refills before writing the byte back.
+                        CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
+                    }
                     value = operation switch
                     {
                         1 => value ^ mask,

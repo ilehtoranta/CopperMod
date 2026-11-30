@@ -2674,6 +2674,38 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	[InlineData(false, (int)M68kOpcodePlanDispatch.KindTable)]
 	[InlineData(true, (int)M68kOpcodePlanDispatch.KindTable)]
 	[InlineData(true, (int)M68kOpcodePlanDispatch.PackedPlan)]
+	public void ImmediateBsetPostincrementRefillsBetweenOperandReadAndWrite(bool enableOpcodePlan, int dispatch)
+	{
+		const int refillWait = 6;
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = 0x100A,
+			DelayedInstructionFetchCycles = refillWait
+		};
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x08DE, 0, 0x4E71, 0x4E71));
+		Write(bus.Memory, 0x3000, Words(0x1062));
+		using var cpu = CreateCycleParityCpu(bus, enableOpcodePlan, (M68kOpcodePlanDispatch)dispatch);
+		cpu.State.A[6] = 0x3000;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		var elapsed = cpu.ExecuteInstruction();
+
+		Assert.Equal(new[] { 0x1008u, 0x3000u, 0x100Au, 0x3000u },
+			bus.CpuBusPhases.Select(phase => phase.Address));
+		Assert.False(bus.CpuBusPhases[1].IsWrite);
+		Assert.True(bus.CpuBusPhases[3].IsWrite);
+		Assert.Equal(bus.CpuBusPhases[2].CompletedCycle, bus.CpuBusPhases[3].RequestedCycle);
+		Assert.Equal(16 + refillWait, elapsed);
+		Assert.Equal(0x1162, ReadWord(bus.Memory, 0x3000));
+		Assert.Equal(0x3001u, cpu.State.A[6]);
+		Assert.True(cpu.State.GetFlag(M68kCpuState.Zero));
+	}
+
+	[Theory]
+	[InlineData(false, (int)M68kOpcodePlanDispatch.KindTable)]
+	[InlineData(true, (int)M68kOpcodePlanDispatch.KindTable)]
+	[InlineData(true, (int)M68kOpcodePlanDispatch.PackedPlan)]
 	public void PcIndexedWordMoveWaitsBeforeTheSourceRefill(bool enableOpcodePlan, int dispatch)
 	{
 		var bus = new M68000CycleCountingBus();
