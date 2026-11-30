@@ -86,6 +86,81 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Equal(memorySource ? 1 : 0, memory.Accesses.Count(a => !a.Write && a.Address == 0x6200));
     }
 
+    [Theory]
+    [InlineData(false, false)] [InlineData(true, false)]
+    [InlineData(false, true)] [InlineData(true, true)]
+    public void CompiledMovemLongFaultKeepsContinuationAndAcceptedTransfers(bool v2, bool write)
+    {
+        var memory = new FaultBus();
+        memory.Initialize(0x2000, 0x72ff, 2); // MOVEQ #-1,D1
+        memory.Initialize(0x2002, write ? 0x48e0u : 0x4cd0u, 2);
+        memory.Initialize(0x2004, write ? 0xa000u : 0x0300u, 2); // D0/D2,-(A0) or (A0),A0-A1
+        memory.Initialize(0x2006, 0x60f8, 2);
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(Handler, 0x4e73, 2);
+        memory.Initialize(0x4200, 0x4200, 4);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(new ImmutableCodeBus(memory, 0x2008), v2);
+        cpu.Reset(0x2000, 0x4700);
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.A[0] = write ? 0x4208u : 0x4200u;
+        for (var n = 0; n < 150; n++)
+            cpu.ExecuteInstructions(3, cpu.State.Cycles + 1000, new Boundary());
+
+        cpu.ResetForBenchmark(0x2000, 0x4700);
+        cpu.State.CacheControlRegister = 0x8000;
+        var effectiveAddress = write ? 0x4208u : 0x4200u;
+        var faultAddress = write ? 0x4200u : 0x4204u;
+        cpu.State.A[0] = effectiveAddress;
+        cpu.State.A[1] = 0x6100;
+        cpu.State.D[0] = 0x12345678;
+        cpu.State.D[1] = 0;
+        cpu.State.D[2] = 0x87654321;
+        memory.Initialize(0x4200, 0x6200, 4);
+        memory.Initialize(0x4204, 0xcafebabe, 4);
+        memory.Accesses.Clear();
+        var sequence = cpu.State.ExceptionSequence;
+        var fallbacks = cpu.Counters.FallbackInstructions;
+        var v2Hits = cpu.Counters.V2TraceHits;
+        var boundary = new Boundary(() => cpu.State.ExceptionSequence == sequence);
+        memory.Arm(faultAddress, write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead);
+
+        var executed = cpu.ExecuteInstructions(2, cpu.State.Cycles + 1000, boundary);
+
+        Assert.Equal(fallbacks, cpu.Counters.FallbackInstructions);
+        Assert.Equal(v2, cpu.Counters.V2TraceHits > v2Hits);
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        Assert.Single(memory.Rejected);
+        Assert.Equal(write ? effectiveAddress : 0x6200u, cpu.State.A[0]);
+        Assert.Equal(0x6100u, cpu.State.A[1]);
+        Assert.Equal(write ? 0x87654321u : 0xcafebabeu, memory.Peek(0x4204, 4));
+        Assert.Equal(0x6200u, memory.Peek(0x4200, 4));
+        uint acceptedAddress = write ? 0x4204u : 0x4200u;
+        Assert.Single(memory.Accesses.Where(access => access.Address == acceptedAddress && access.Write == write));
+        var frame = cpu.State.A[7];
+        Assert.True(memory.Peek(frame + 6, 2) == 0x7008 && executed == 2 &&
+                    boundary.Instructions == 2 && cpu.State.D[1] == uint.MaxValue,
+            $"frame={memory.Peek(frame + 6, 2):X4} executed={executed} callbacks={boundary.Instructions} D1={cpu.State.D[1]:X8}");
+        Assert.Equal(0x2002u, memory.Peek(frame + 2, 4));
+        Assert.Equal(effectiveAddress, memory.Peek(frame + 8, 4));
+        Assert.Equal(write ? 0x1005u : 0x1105u, memory.Peek(frame + 12, 2));
+        Assert.Equal(faultAddress, memory.Peek(frame + 20, 4));
+        Assert.Equal(write ? 0x85u : 0u, memory.Peek(frame + 18, 2));
+        if (write)
+        {
+            Assert.Equal(faultAddress, memory.Peek(frame + 40, 4));
+            Assert.Equal(0x12345678u, memory.Peek(frame + 44, 4));
+            memory.Initialize(faultAddress, memory.Peek(frame + 44, 4), 4); // Software completes WB1.
+        }
+        Execute(cpu); // RTE
+        Assert.Equal(0x2002u, cpu.State.ProgramCounter);
+        Execute(cpu); // Continue from the EA in the frame, even after a load to A0.
+        Assert.Equal(0x2006u, cpu.State.ProgramCounter);
+        Assert.Equal(0x4700u, cpu.State.A[7]);
+        Assert.Equal(write ? 0x4200u : 0x6200u, cpu.State.A[0]);
+        Assert.Equal(write ? 0x6100u : 0xcafebabeu, cpu.State.A[1]);
+        Assert.Equal(write ? 0x12345678u : 0x6200u, memory.Peek(0x4200, 4));
+    }
+
     [Theory, Trait("Suite", "Synthetic")]
     [InlineData("accurate")]
     [InlineData("v1")]

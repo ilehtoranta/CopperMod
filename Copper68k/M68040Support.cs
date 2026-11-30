@@ -2548,8 +2548,18 @@ namespace Copper68k
             return true;
         }
 
-        internal bool TryRaiseCompiledMoveAccessFault(M68040MmuFault fault, uint instructionPc)
+        internal bool TryRaiseCompiledTransferAccessFault(M68040MmuFault fault, uint instructionPc)
         {
+            if (fault.MovemEffectiveAddress.HasValue)
+            {
+                RaiseMmuFault(fault with
+                {
+                    StackedProgramCounter = instructionPc,
+                    UnbufferedOperandRead = !fault.Write
+                });
+                return true;
+            }
+
             // The JIT has already executed the operand strobes. Construct the
             // same frame as the interpreter without executing the MOVE again.
             if (fault.TranslationFault || fault.ByteCount is not (1 or 2 or 4) ||

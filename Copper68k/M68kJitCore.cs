@@ -2715,7 +2715,7 @@ namespace Copper68k
             State.M68040Mmu.BypassTranslation = true;
             try
             {
-                if (!((M68040Interpreter)_fallback).TryRaiseCompiledMoveAccessFault(fault, instructionPc))
+                if (!((M68040Interpreter)_fallback).TryRaiseCompiledTransferAccessFault(fault, instructionPc))
                 {
                     State.Cycles = instructionStart;
                     var stackedPc = fault.StackedProgramCounter ??
@@ -3517,7 +3517,7 @@ namespace Copper68k
                     emitBoundaryCalls: true,
                     guardM68000Alignment: plan.M68000MemoryHelpers,
                     pinM68000Registers: false,
-                    reportM68040MoveFaults: !plan.M68000MemoryHelpers);
+                    reportM68040TransferFaults: !plan.M68000MemoryHelpers);
             var pureCompiled = !compileV2Only && plan.PureCpuBatchEligible
                 ? Compile(
                     plan.Root,
@@ -3525,7 +3525,7 @@ namespace Copper68k
                     emitBoundaryCalls: false,
                     guardM68000Alignment: plan.M68000MemoryHelpers,
                     pinM68000Registers: plan.M68000MemoryHelpers,
-                    reportM68040MoveFaults: false)
+                    reportM68040TransferFaults: false)
                 : null;
             var v2Compiled = plan.V2Trace.IsEmpty
                 ? null
@@ -4354,7 +4354,7 @@ namespace Copper68k
             bool emitBoundaryCalls,
             bool guardM68000Alignment,
             bool pinM68000Registers,
-            bool reportM68040MoveFaults)
+            bool reportM68040TransferFaults)
         {
             var method = new DynamicMethod(
                 (emitBoundaryCalls ? "M68kTrace_" : "M68kPureTrace_") + root.ToString("X6"),
@@ -4423,8 +4423,10 @@ namespace Copper68k
                 il.Emit(OpCodes.Call, begin);
                 il.Emit(OpCodes.Brfalse, returnLabels[i]);
 
-                if (reportM68040MoveFaults && instruction.Operation is M68kJitOperation.Move or M68kJitOperation.Movea &&
-                    (IsV2MemoryReadEa(instruction.Source) || IsV2MemoryWriteEa(instruction.Destination)))
+                if (reportM68040TransferFaults &&
+                    (instruction.Operation == M68kJitOperation.Movem ||
+                     (instruction.Operation is M68kJitOperation.Move or M68kJitOperation.Movea &&
+                      (IsV2MemoryReadEa(instruction.Source) || IsV2MemoryWriteEa(instruction.Destination)))))
                 {
                     var success = il.DeclareLocal(typeof(bool));
                     il.BeginExceptionBlock();
@@ -8307,6 +8309,12 @@ namespace Copper68k
         {
             context.EmitStoreState(recordLazyWriteback: false);
             context.EmitBeginCoreInstructionCycleFloor();
+            LocalBuilder? completed = null;
+            if (context.ReportM68040MemoryFaults)
+            {
+                completed = il.DeclareLocal(typeof(bool));
+                il.BeginExceptionBlock();
+            }
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldc_I4, (int)instruction.Source.Kind);
             il.Emit(OpCodes.Ldc_I4, instruction.Source.Register);
@@ -8317,6 +8325,14 @@ namespace Copper68k
             il.Emit(OpCodes.Ldc_I4, instruction.RegisterMask);
             il.Emit(OpCodes.Ldc_I4, instruction.Variant);
             il.Emit(OpCodes.Call, ExecuteCompiledMovemForV2BatchMethod);
+            if (completed != null)
+            {
+                il.Emit(OpCodes.Stloc, completed);
+                // The MOVEM helper already owns the materialized state and
+                // may have loaded some registers before faulting.
+                EmitV2MemoryFaultWriteback(il, context, flushState: false);
+                il.Emit(OpCodes.Ldloc, completed);
+            }
             il.Emit(OpCodes.Brfalse, exit);
             context.EmitReloadState();
         }
@@ -9208,7 +9224,7 @@ namespace Copper68k
             il.MarkLabel(done);
         }
 
-        private static void EmitV2MemoryFaultWriteback(ILGenerator il, V2EmitContext context)
+        private static void EmitV2MemoryFaultWriteback(ILGenerator il, V2EmitContext context, bool flushState = true)
         {
             il.BeginCatchBlock(typeof(M68040MmuFaultException));
             // The v2 emitter counts the current instruction when it enters it.
@@ -9216,7 +9232,8 @@ namespace Copper68k
             il.Emit(OpCodes.Ldc_I4_1);
             il.Emit(OpCodes.Sub);
             il.Emit(OpCodes.Call, SetCompiledInstructionsBeforeFaultMethod);
-            context.EmitStoreState(recordLazyWriteback: false);
+            if (flushState)
+                context.EmitStoreState(recordLazyWriteback: false);
             il.Emit(OpCodes.Rethrow);
             il.EndExceptionBlock();
         }
@@ -13144,7 +13161,7 @@ namespace Copper68k
                 eaExtension0,
                 eaExtension1,
                 0);
-            ExecuteMovemForV2Batch(ea, (M68kOperandSize)sizeValue, registerMask, memoryToRegisters: variant != 0);
+            ExecuteMovem(ea, (M68kOperandSize)sizeValue, registerMask, memoryToRegisters: variant != 0, useV2Memory: true);
             return true;
         }
 
@@ -13586,12 +13603,34 @@ namespace Copper68k
             return ExecuteCompiledJumpTo(target, link, cycles, source.Kind == M68kJitEaKind.AbsoluteLong);
         }
 
-        private void ExecuteMovem(M68kDecodedEa ea, M68kOperandSize size, ushort registerMask, bool memoryToRegisters)
+        private void ExecuteMovem(M68kDecodedEa ea, M68kOperandSize size, ushort registerMask,
+            bool memoryToRegisters, bool useV2Memory = false)
+        {
+            if (useV2Memory && _uncachedFastRamTraces && memoryToRegisters && size == M68kOperandSize.Long &&
+                TryLoadZeroWaitMovemLong(ea, registerMask))
+                return;
+
+            var address = ResolveEaAddress(ea, size, applySideEffects: false);
+            try
+            {
+                if (useV2Memory)
+                    ExecuteMovemTransfersForV2Batch(ea, size, registerMask, memoryToRegisters, address);
+                else
+                    ExecuteMovemTransfers(ea, size, registerMask, memoryToRegisters, address);
+            }
+            catch (M68040MmuFaultException ex) when (_cpuModel == M68kJitCpuModel.M68040 &&
+                ex.Fault.AccessKind == (memoryToRegisters ? M68kBusAccessKind.CpuDataRead : M68kBusAccessKind.CpuDataWrite))
+            {
+                throw new M68040MmuFaultException(ex.Fault with { MovemEffectiveAddress = address });
+            }
+        }
+
+        private void ExecuteMovemTransfers(M68kDecodedEa ea, M68kOperandSize size, ushort registerMask,
+            bool memoryToRegisters, uint address)
         {
             var mode = ea.Kind;
             if (!memoryToRegisters && mode == M68kJitEaKind.AddressPredecrement)
             {
-                var address = State.A[ea.Register];
                 for (var bit = 0; bit < 16; bit++)
                 {
                     if ((registerMask & (1 << bit)) == 0)
@@ -13610,7 +13649,7 @@ namespace Copper68k
                 return;
             }
 
-            var current = ResolveEaAddress(ea, size, applySideEffects: false);
+            var current = address;
             for (var register = 0; register < 16; register++)
             {
                 if ((registerMask & (1 << register)) == 0)
@@ -13699,16 +13738,12 @@ namespace Copper68k
             AddCycles(size == M68kOperandSize.Long ? 24 : 16);
         }
 
-        private void ExecuteMovemForV2Batch(M68kDecodedEa ea, M68kOperandSize size, ushort registerMask, bool memoryToRegisters)
+        private void ExecuteMovemTransfersForV2Batch(M68kDecodedEa ea, M68kOperandSize size, ushort registerMask,
+            bool memoryToRegisters, uint address)
         {
-            if (_uncachedFastRamTraces && memoryToRegisters && size == M68kOperandSize.Long &&
-                TryLoadZeroWaitMovemLong(ea, registerMask))
-                return;
-
             var mode = ea.Kind;
             if (!memoryToRegisters && mode == M68kJitEaKind.AddressPredecrement)
             {
-                var address = State.A[ea.Register];
                 for (var bit = 0; bit < 16; bit++)
                 {
                     if ((registerMask & (1 << bit)) == 0)
@@ -13727,7 +13762,7 @@ namespace Copper68k
                 return;
             }
 
-            var current = ResolveEaAddress(ea, size, applySideEffects: false);
+            var current = address;
             for (var register = 0; register < 16; register++)
             {
                 if ((registerMask & (1 << register)) == 0)
