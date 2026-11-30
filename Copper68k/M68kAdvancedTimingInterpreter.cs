@@ -18585,10 +18585,22 @@ namespace Copper68k
             _ = FetchWord();
             var sourceRegister = opcode & 7;
             var destinationRegister = (opcode >> 9) & 7;
-            var source = ReadSized(State.A[sourceRegister], size);
-            WriteGeneralRegister(true, sourceRegister, unchecked(State.A[sourceRegister] +
+            var sourceAddress = State.A[sourceRegister];
+            var source = ReadSized(sourceAddress, size);
+            WriteGeneralRegister(true, sourceRegister, unchecked(sourceAddress +
                 (size == M68kOperandSize.Byte && sourceRegister == 7 ? 2u : (uint)size)));
-            var destination = ReadSized(State.A[destinationRegister], size);
+            uint destination;
+            try
+            {
+                destination = ReadSized(State.A[destinationRegister], size);
+            }
+            catch (M68040MmuFaultException) when (size == M68kOperandSize.Long)
+            {
+                // RTE repeats both operand reads of CMPM.L. The source
+                // increment was used to resolve the destination when An aliases.
+                WriteGeneralRegister(true, sourceRegister, sourceAddress);
+                throw;
+            }
             WriteGeneralRegister(true, destinationRegister, unchecked(State.A[destinationRegister] +
                 (size == M68kOperandSize.Byte && destinationRegister == 7 ? 2u : (uint)size)));
             SetCompareFlags(destination, source, size);

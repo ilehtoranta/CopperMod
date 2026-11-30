@@ -168,7 +168,8 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     [InlineData(false, 0x2018, false)] [InlineData(true, 0x2018, false)] // MOVE.L (A0)+,D0
     [InlineData(false, 0xb388, false)] // CMPM.L (A0)+,(A1)+, first read
     [InlineData(false, 0xb388, true)] // CMPM.L (A0)+,(A1)+, second read
-    public void CompiledLongReadFaultKeepsFormat7AndAcceptedIncrements(bool v2, ushort opcode, bool secondOperand)
+    [InlineData(false, 0xb188, true)] // CMPM.L (A0)+,(A0)+, second read
+    public void CompiledLongReadFaultKeepsFormat7AndRestartsTheOperand(bool v2, ushort opcode, bool secondOperand)
     {
         var memory = new FaultBus();
         memory.Initialize(0x2000, 0x72ff, 2); // MOVEQ #-1,D1
@@ -197,7 +198,10 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         var fallbacks = cpu.Counters.FallbackInstructions;
         var v2Hits = cpu.Counters.V2TraceHits;
         var boundary = new Boundary(() => cpu.State.ExceptionSequence == sequence);
-        uint faultAddress = secondOperand ? 0x6200u : 0x4200u;
+        bool sameRegister = opcode == 0xb188;
+        uint destination = sameRegister ? 0x4204u : 0x6200u;
+        memory.Initialize(destination, 0x01020304, 4);
+        uint faultAddress = secondOperand ? destination : 0x4200u;
         memory.Arm(faultAddress, M68kBusAccessKind.CpuDataRead);
 
         var executed = cpu.ExecuteInstructions(2, cpu.State.Cycles + 1000, boundary);
@@ -209,7 +213,7 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Single(memory.Rejected);
         uint frame = cpu.State.A[7];
         Assert.True(memory.Peek(frame + 6, 2) == 0x7008 && executed == 2 && boundary.Instructions == 2 &&
-                    cpu.State.A[0] == (secondOperand ? 0x4204u : 0x4200u) && cpu.State.A[1] == 0x6200u,
+                    cpu.State.A[0] == 0x4200u && cpu.State.A[1] == 0x6200u,
             $"frame={memory.Peek(frame + 6, 2):X4} executed={executed} callbacks={boundary.Instructions} A0={cpu.State.A[0]:X8} A1={cpu.State.A[1]:X8}");
         Assert.Equal(uint.MaxValue, cpu.State.D[1]);
         Assert.Equal(0x12345678u, cpu.State.D[0]);
@@ -219,6 +223,17 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Equal(faultAddress, memory.Peek(frame + 20, 4));
         Assert.Equal(secondOperand ? 1 : 0, memory.Accesses.Count(access => !access.Write && access.Address == 0x4200));
         Assert.DoesNotContain(memory.Accesses, access => access.Write && access.Address is 0x4200 or 0x6200);
+
+        if (opcode is 0xb388 or 0xb188)
+        {
+            cpu.ExecuteInstruction(); // RTE
+            Assert.Equal(0x2002u, cpu.State.ProgramCounter);
+            cpu.ExecuteInstruction();
+            Assert.Equal(0x2004u, cpu.State.ProgramCounter);
+            Assert.Equal(sameRegister ? 0x4208u : 0x4204u, cpu.State.A[0]);
+            Assert.Equal(sameRegister ? 0x6200u : 0x6204u, cpu.State.A[1]);
+            Assert.Equal(0x14, cpu.State.StatusRegister & 0x1f);
+        }
     }
 
     [Fact]

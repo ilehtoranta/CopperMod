@@ -1038,12 +1038,52 @@ namespace Copper68k
             var source = il.DeclareLocal(typeof(uint));
             var destination = il.DeclareLocal(typeof(uint));
             var result = il.DeclareLocal(typeof(uint));
-            EmitLoadEaValue(il, context, instruction.Source, instruction.Size, applySideEffects: true);
-            il.Emit(OpCodes.Stloc, source);
-            EmitLoadEaValue(il, context, instruction.Destination, instruction.Size, applySideEffects: true);
-            il.Emit(OpCodes.Stloc, destination);
+            if (context.DeferOperandReadPostincrement && instruction.Size == M68kOperandSize.Long)
+            {
+                EmitRestartableCmpmLongReads(il, context, instruction, source, destination);
+            }
+            else
+            {
+                EmitLoadEaValue(il, context, instruction.Source, instruction.Size, applySideEffects: true);
+                il.Emit(OpCodes.Stloc, source);
+                EmitLoadEaValue(il, context, instruction.Destination, instruction.Size, applySideEffects: true);
+                il.Emit(OpCodes.Stloc, destination);
+            }
             EmitArithmeticFlagsAndResult(il, context, destination, source, result, instruction.Size, add: false, setExtend: false);
             EmitAddCycles(il, context, instruction.Size == M68kOperandSize.Long ? 20 : 12);
+        }
+
+        private static void EmitRestartableCmpmLongReads(ILGenerator il, TraceEmitContext context,
+            M68kDecodedInstruction instruction, LocalBuilder source, LocalBuilder destination)
+        {
+            var sourceRegister = instruction.Source.Register;
+            var destinationRegister = instruction.Destination.Register;
+            var alias = sourceRegister == destinationRegister;
+            var sourceAddress = EmitReadMemoryOperand(il, context, instruction.Source, M68kOperandSize.Long,
+                applySideEffects: false, retainAddress: true)!;
+            il.Emit(OpCodes.Stloc, source);
+
+            var destinationAddress = il.DeclareLocal(typeof(uint));
+            il.Emit(OpCodes.Ldarg_0);
+            if (alias)
+            {
+                il.Emit(OpCodes.Ldloc, sourceAddress);
+                EmitLoadUIntConstant(il, 4);
+                il.Emit(OpCodes.Add);
+            }
+            else
+            {
+                EmitLoadAddressRegister(il, context, destinationRegister);
+            }
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, destinationAddress);
+            il.Emit(OpCodes.Call, ReadMemoryLong);
+            il.Emit(OpCodes.Stloc, destination);
+
+            // Keep both address registers restartable until both reads finish.
+            if (!alias)
+                EmitPostincrementAddressRegister(il, context, sourceRegister, sourceAddress, M68kOperandSize.Long);
+            EmitPostincrementAddressRegister(il, context, destinationRegister, destinationAddress, M68kOperandSize.Long);
         }
 
         private static void EmitBinaryArithmetic(ILGenerator il, M68kDecodedInstruction instruction, TraceEmitContext context, bool add)
@@ -1814,15 +1854,19 @@ namespace Copper68k
             }
             il.Emit(OpCodes.Call, GetReadMemoryMethod(size));
             if (deferPostincrement)
-            {
-                var updated = il.DeclareLocal(typeof(uint));
-                il.Emit(OpCodes.Ldloc, address!);
-                EmitLoadUIntConstant(il, AddressIncrement(ea.Register, size));
-                il.Emit(OpCodes.Add);
-                il.Emit(OpCodes.Stloc, updated);
-                EmitStoreAddressRegister(il, context, ea.Register, updated);
-            }
+                EmitPostincrementAddressRegister(il, context, ea.Register, address!, size);
             return address;
+        }
+
+        private static void EmitPostincrementAddressRegister(ILGenerator il, TraceEmitContext context,
+            int register, LocalBuilder address, M68kOperandSize size)
+        {
+            var updated = il.DeclareLocal(typeof(uint));
+            il.Emit(OpCodes.Ldloc, address);
+            EmitLoadUIntConstant(il, AddressIncrement(register, size));
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, updated);
+            EmitStoreAddressRegister(il, context, register, updated);
         }
 
         private static void EmitStoreEaValue(

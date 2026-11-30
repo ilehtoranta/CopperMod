@@ -13427,8 +13427,18 @@ namespace Copper68k
 
         private void ExecuteCmpm(M68kDecodedEa source, M68kDecodedEa destination, M68kOperandSize size)
         {
+            var sourceAddress = State.A[source.Register];
             var sourceValue = ReadEaValue(source, size);
-            var destinationValue = ReadEaValue(destination, size);
+            uint destinationValue;
+            try
+            {
+                destinationValue = ReadEaValue(destination, size);
+            }
+            catch (M68040MmuFaultException) when (size == M68kOperandSize.Long)
+            {
+                SetAddressRegister(source.Register, sourceAddress);
+                throw;
+            }
             _ = Subtract(destinationValue, sourceValue, size, setExtend: false);
             AddCycles(size == M68kOperandSize.Long ? 20 : 12);
         }

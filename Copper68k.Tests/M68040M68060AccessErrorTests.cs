@@ -1806,6 +1806,86 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(M68kCpuModel.M68040, false, false, false)]
+    [InlineData(M68kCpuModel.M68040, true,  false, true)]
+    [InlineData(M68kCpuModel.M68040, false, true,  false)]
+    [InlineData(M68kCpuModel.M68040, true,  true,  true)]
+    [InlineData(M68kCpuModel.M68060, false, false, false)]
+    [InlineData(M68kCpuModel.M68060, true,  false, true)]
+    [InlineData(M68kCpuModel.M68060, false, true,  false)]
+    [InlineData(M68kCpuModel.M68060, true,  true,  true)]
+    public void CmpmLongSecondReadFaultRestartsWithOriginalSource(
+        M68kCpuModel model, bool sameRegister, bool split, bool missingPage)
+    {
+        const ushort initialStatus = M68kCpuState.Supervisor | M68kCpuState.Extend | M68kCpuState.Negative;
+        const uint value = 0x76543210;
+        uint destination = split ? 0x2ffeu : 0x3000u;
+        uint source = sameRegister ? destination - 4 : 0x2000u;
+        uint faultAddress = split ? 0x3000u : destination;
+        var bus = NewBus(sameRegister ? (ushort)0xb188 : (ushort)0xb388, 0x4e71); // CMPM.L
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bus.Initialize(Physical(source), value, 4);
+        if (split)
+        {
+            bus.Initialize(Physical(destination), value >> 16, 2);
+            bus.Initialize(Physical(faultAddress), value & 0xffff, 2);
+        }
+        else
+        {
+            bus.Initialize(Physical(destination), value, 4);
+        }
+        if (missingPage)
+            bus.Initialize(0x440c, 0, 4);
+        else
+            bus.Arm(Physical(faultAddress), M68kBusAccessKind.CpuDataRead);
+
+        using var cpu = Create(bus, model, true);
+        cpu.State.StatusRegister = initialStatus;
+        cpu.State.A[0] = source;
+        cpu.State.A[1] = destination;
+        cpu.ExecuteInstruction();
+
+        if (missingPage)
+            Assert.Empty(bus.Rejected);
+        else
+        {
+            var rejected = Assert.Single(bus.Rejected);
+            Assert.Equal((Physical(faultAddress), split ? 2 : 4, M68kBusAccessKind.CpuDataRead),
+                (rejected.Address, rejected.Width, rejected.Kind));
+        }
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        uint frame = cpu.State.A[7];
+        bool is040 = model == M68kCpuModel.M68040;
+        Assert.Equal((uint)initialStatus, bus.Peek(frame, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(is040 ? 0x7008u : 0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(destination, bus.Peek(frame + (is040 ? 20u : 8u), 4));
+        Assert.Equal(source, cpu.State.A[0]);
+        Assert.Equal(destination, cpu.State.A[1]);
+        Assert.Equal(1, SourceReads());
+
+        if (missingPage)
+        {
+            bus.Initialize(0x440c, 0xb001, 4);
+            cpu.State.M68040Mmu.Flush();
+        }
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+        Assert.Equal(sameRegister ? destination + 4 : source + 4, cpu.State.A[0]);
+        Assert.Equal(sameRegister ? destination : destination + 4, cpu.State.A[1]);
+        Assert.Equal(M68kCpuState.Supervisor | M68kCpuState.Extend | M68kCpuState.Zero, cpu.State.StatusRegister);
+        Assert.Equal(2, SourceReads());
+
+        int SourceReads() => bus.Accesses.Count(a =>
+            a.Address == Physical(source) && a.Width == 4 && a.Kind == M68kBusAccessKind.CpuDataRead);
+
+        static uint Physical(uint logical) => logical + (logical < 0x3000 ? 0x7000u : 0x8000u);
+    }
+
+    [Theory]
     [InlineData(false, false, 0x09c50020u)]
     [InlineData(true,  false, 0x09c50010u)]
     [InlineData(false, true,  0x09c50400u)]
