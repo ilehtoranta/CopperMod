@@ -1331,6 +1331,46 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal(fpiar, cpu.State.M68040Fpu.Fpiar);
     }
 
+    [Fact]
+    public void FsaveSplitPhysicalWriteFaultRetainsOriginalLongwordInWb1()
+    {
+        const uint address = 0x2ffe;
+        const uint frameSize = 0x64;
+        var bus = NewBus(0xf320, 0x4e71); // FSAVE -(A0)
+        bus.Initialize(0x9ffe, 0, 2);
+        bus.Initialize(0xb000, 0xabcd, 2);
+        bus.Arm(0xb000, M68kBusAccessKind.CpuDataWrite);
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.A[0] = address + frameSize;
+        var fpu = cpu.State.M68040Fpu;
+        fpu.RestoreStateFrame(M68040FpuFrameKind.Busy);
+        fpu.LastStateFrameAddress = 0x1230;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Equal(address + frameSize, cpu.State.A[0]);
+        Assert.Equal(M68040FpuFrameKind.Busy, fpu.StateFrameKind);
+        Assert.Equal(0x1230u, fpu.LastStateFrameAddress);
+        var rejected = Assert.Single(bus.Rejected);
+        Assert.Equal((0xb000u, 2), (rejected.Address, rejected.Width));
+        Assert.Equal(0x4160u, bus.Peek(0x9ffe, 2));
+        Assert.Equal(0xabcdu, bus.Peek(0xb000, 2));
+        Assert.Equal(new[] { (0x9ffeu, 2), (0x9ffeu, 2) },
+            bus.Accesses.Where(a => a.Write && (a.Address == 0x9ffe || unchecked(a.Address - 0xb000) < frameSize))
+                .Select(a => (a.Address, a.Width)));
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x0005u, bus.Peek(frame + 12, 2));
+        Assert.Equal(0u, bus.Peek(frame + 14, 4));
+        Assert.Equal(0x85u, bus.Peek(frame + 18, 2));
+        Assert.Equal(address, bus.Peek(frame + 20, 4));
+        Assert.Equal(address, bus.Peek(frame + 40, 4));
+        Assert.Equal(0x00004160u, bus.Peek(frame + 44, 4)); // Rotated to the bus lanes.
+    }
+
     [Theory]
     [InlineData(0x2fc0u, 0x3000u, 0x0405u, 0u)]
     [InlineData(0x2fc2u, 0x2ffeu, 0x0c05u, 0u)]
@@ -1366,6 +1406,7 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
         Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
         Assert.Equal(status, bus.Peek(frame + 12, 2));
+        Assert.Equal(0u, bus.Peek(frame + 14, 4)); // No WB2/WB3 before a store is issued.
         Assert.Equal(0u, bus.Peek(frame + 18, 2));
         Assert.Equal(faultAddress, bus.Peek(frame + 20, 4));
 

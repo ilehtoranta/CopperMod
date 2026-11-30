@@ -12857,12 +12857,20 @@ namespace Copper68k
             var header = (ushort)(stateFrame >> 16);
             var size = M68040FpuHelpers.StateFrameSize(header);
             var address = ResolveM68040FpuStateFrameAddress(ea, size);
-            for (var offset = 0u; offset < size; offset += 4)
+            try
             {
-                WriteMemoryValue(
-                    unchecked(address + offset),
-                    M68040FpuHelpers.GetStateFrameLong(State.M68040Fpu, offset),
-                    M68kOperandSize.Long);
+                for (var offset = 0u; offset < size; offset += 4)
+                {
+                    WriteMemoryValue(
+                        unchecked(address + offset),
+                        M68040FpuHelpers.GetStateFrameLong(State.M68040Fpu, offset),
+                        M68kOperandSize.Long);
+                }
+            }
+            catch (M68040MmuFaultException ex)
+            {
+                ex.RetainLongwordWriteback();
+                throw;
             }
 
             if (ea.Kind == M68kJitEaKind.AddressPredecrement)

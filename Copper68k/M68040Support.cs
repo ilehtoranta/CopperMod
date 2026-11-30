@@ -2026,7 +2026,7 @@ namespace Copper68k
             if (_mmu.BypassTranslation || !CrossesPage(address, size))
                 return;
 
-            // MC68040UM 7.6.2: validate both pages before the first frame write.
+            // MC68040UM 7.6.1: validate both pages before the first frame write.
             // Only translation is checked here. The real transfers see bus errors.
             _translationCycle = cycle;
             _timedTranslation = true;
@@ -3657,9 +3657,17 @@ namespace Copper68k
             var size = M68040FpuHelpers.StateFrameSize(header);
             var address = GetFpuStateFrameAddress(mode, register, size, restore: false);
             _timedBus.ValidateFsavePages(address, size);
-            for (var offset = 0u; offset < size; offset += 4)
+            try
             {
-                WriteLong(unchecked(address + offset), M68040FpuHelpers.GetStateFrameLong(State.M68040Fpu, offset));
+                for (var offset = 0u; offset < size; offset += 4)
+                    WriteLong(unchecked(address + offset), M68040FpuHelpers.GetStateFrameLong(State.M68040Fpu, offset));
+            }
+            catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040)
+            {
+                // MC68040UM 7.6.1: a physical write fault can leave a partial
+                // save frame. Report the failed store without retiring FSAVE.
+                ex.RetainLongwordWriteback();
+                throw;
             }
 
             if (mode == 4)

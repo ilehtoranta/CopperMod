@@ -1359,6 +1359,12 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     [InlineData("interpreter", "save")]
     [InlineData("classic", "save")]
     [InlineData("v2", "save")]
+    [InlineData("interpreter", "save-header")]
+    [InlineData("classic", "save-header")]
+    [InlineData("v2", "save-header")]
+    [InlineData("interpreter", "save-fpiar")]
+    [InlineData("classic", "save-fpiar")]
+    [InlineData("v2", "save-fpiar")]
     public void FpuFrameFaultPreservesStateAndLongwordWidth(string engine, string stage)
     {
         const uint data = 0x4200;
@@ -1366,11 +1372,12 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         const uint nextPc = 0x2004;
         const uint oldFpiar = 0x12345678;
         const uint restoredFpiar = 0xabcdef00;
-        bool save = stage == "save";
-        bool header = stage == "header";
+        bool save = stage.StartsWith("save", StringComparison.Ordinal);
+        bool header = stage is "header" or "save-header";
         var oldKind = save ? M68040FpuFrameKind.Busy : M68040FpuFrameKind.Idle;
         uint initialAddress = save ? data + 0x64 : data;
-        uint faultAddress = header ? data : data + 0x60;
+        uint faultOffset = header ? 0u : stage == "save-fpiar" ? 0x28u : 0x60u;
+        uint faultAddress = data + faultOffset;
         var memory = new FaultBus();
         memory.Initialize(0x2000, 0x72ff, 2); // MOVEQ #-1,D1
         memory.Initialize(instructionPc, save ? 0xf320u : 0xf358u, 2); // FSAVE -(A0) / FRESTORE (A0)+
@@ -1400,6 +1407,11 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         fpu.LastStateFrameAddress = 0x1900;
         memory.Initialize(data, header || save ? 0u : 0x41600000u, 4);
         memory.Initialize(data + 0x28, restoredFpiar, 4);
+        if (save)
+        {
+            fpu.StateFrameSource = ExtF80.FromBits(0x3ffc, 0x8123456789abcdefUL);
+            memory.Initialize(faultAddress, uint.MaxValue, 4);
+        }
         memory.Accesses.Clear();
         memory.Arm(header ? data + 2 : faultAddress, save ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead);
         var sequence = cpu.State.ExceptionSequence;
@@ -1426,17 +1438,27 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Equal(oldKind, fpu.StateFrameKind);
         Assert.Equal(oldFpiar, fpu.Fpiar);
         Assert.Equal(0x1900u, fpu.LastStateFrameAddress);
-        if (save)
-        {
-            Assert.Equal(0x41600000u, memory.Peek(data, 4));
-            return; // Physical FSAVE errors may leave a partial frame in memory.
-        }
-
         uint frame = cpu.State.A[7];
         Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
         Assert.Equal(instructionPc, memory.Peek(frame + 2, 4));
-        Assert.Equal(0x0105u, memory.Peek(frame + 12, 2));
         Assert.Equal(faultAddress, memory.Peek(frame + 20, 4));
+        if (save)
+        {
+            Assert.Equal(0x0005u, memory.Peek(frame + 12, 2));
+            Assert.Equal(0u, memory.Peek(frame + 14, 4));
+            Assert.Equal(0x85u, memory.Peek(frame + 18, 2));
+            Assert.Equal(faultAddress, memory.Peek(frame + 40, 4));
+            uint expected = header ? 0x41600000u : faultOffset == 0x28 ? oldFpiar : 0x89abcdefu;
+            Assert.Equal(expected, memory.Peek(frame + 44, 4));
+            Assert.Equal(uint.MaxValue, memory.Peek(faultAddress, 4));
+            Assert.Equal(Enumerable.Range(0, (int)faultOffset / 4).Select(i => (data + (uint)i * 4, 4)),
+                memory.Accesses.Where(a => a.Write && unchecked(a.Address - data) < 0x64)
+                    .Select(a => (a.Address, a.Width)));
+            Assert.Equal(header ? uint.MaxValue : 0x41600000u, memory.Peek(data, 4));
+            return; // The partial save frame is not suitable for FRESTORE.
+        }
+
+        Assert.Equal(0x0105u, memory.Peek(frame + 12, 2));
         Execute(cpu); // RTE
         Assert.Equal(instructionPc, cpu.State.ProgramCounter);
         Execute(cpu);
