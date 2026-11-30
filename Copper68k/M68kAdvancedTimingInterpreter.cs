@@ -14985,8 +14985,9 @@ namespace Copper68k
             if (destination1 == compare1 && destination2 == compare2)
             {
                 SetCompareFlagsPreserveExtend(destination2, compare2, size);
-                WriteAtomicOperand(address2, State.D[updateRegister2], size);
-                WriteAtomicOperand(address1, State.D[updateRegister1], size);
+                var update1 = State.D[updateRegister1];
+                WriteAtomicOperand(address2, State.D[updateRegister2], size, (address1, update1));
+                WriteAtomicOperand(address1, update1, size);
             }
             else
             {
@@ -15016,12 +15017,26 @@ namespace Copper68k
             }
         }
 
-        private void WriteAtomicOperand(uint address, uint value, M68kOperandSize size)
+        private void WriteAtomicOperand(uint address, uint value, M68kOperandSize size,
+            (uint Address, uint Value)? followingLongword = null)
         {
             try { WriteSized(address, value, size); }
             catch (M68040MmuFaultException ex)
             {
-                throw new M68040MmuFaultException(ex.Fault with { Locked = true });
+                var fault = ex.Fault with { Locked = true };
+                if (_profile.Model == M68kAcceleratorModel.M68040 && !fault.TranslationFault && fault.HasLongwordWriteValue)
+                {
+                    // The comparison has finished and both CAS2 operands
+                    // were read. Leave the guest the rejected store and any
+                    // remaining store from the same locked sequence.
+                    fault = fault with
+                    {
+                        CompletedNormalWrite = true,
+                        StackedProgramCounter = State.ProgramCounter,
+                        FollowingLockedLongword = followingLongword
+                    };
+                }
+                throw new M68040MmuFaultException(fault);
             }
         }
 

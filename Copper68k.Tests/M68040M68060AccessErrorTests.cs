@@ -2911,6 +2911,125 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void Mc68040CasLongPhysicalWriteFaultCompletesThroughWb1(bool equal, bool split)
+    {
+        const uint oldValue = 0x12345678;
+        const uint updateValue = 0x89abcdef;
+        uint address = split ? 0x2ffeu : 0x2000u;
+        uint physical = split ? 0x9ffeu : 0x9000u;
+        uint writeback = equal ? updateValue : oldValue;
+        var bus = NewBus(0x0ee0, 0x0080); // CAS.L D0,D2,-(A0)
+        if (split)
+        {
+            bus.Initialize(physical, oldValue >> 16, 2);
+            bus.Initialize(0xb000, oldValue & 0xffff, 2);
+            bus.Arm(0xb000, M68kBusAccessKind.CpuDataWrite);
+            // Undo WB1's rotation to reconstruct the split operand.
+            bus.Initialize(0x6000, 0x246f0028, 4); // MOVEA.L 40(A7),A2
+            bus.Initialize(0x6004, 0x202f002c, 4); // MOVE.L 44(A7),D0
+            bus.Initialize(0x6008, 0x48402480, 4); // SWAP D0, MOVE.L D0,(A2)
+            bus.Initialize(0x600c, 0x4e73, 2); // RTE
+        }
+        else
+        {
+            bus.Initialize(physical, oldValue, 4);
+            bus.Arm(physical, M68kBusAccessKind.CpuDataWrite);
+            InstallLongWritebackHandler(bus, 40);
+        }
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.A[0] = address + 4;
+        cpu.State.D[0] = equal ? oldValue : oldValue - 1;
+        cpu.State.D[2] = updateValue;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Single(bus.Rejected);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x0205u, bus.Peek(frame + 12, 2));
+        Assert.Equal(address, bus.Peek(frame + 20, 4));
+        Assert.Equal(0x85u, bus.Peek(frame + 18, 2));
+        Assert.Equal(address, bus.Peek(frame + 40, 4));
+        Assert.Equal(split ? (writeback >> 16) | (writeback << 16) : writeback, bus.Peek(frame + 44, 4));
+        Assert.Equal(0x1004u, bus.Peek(frame + 2, 4));
+        Assert.Equal(oldValue, cpu.State.D[0]);
+
+        int readsBeforeHandler = bus.Accesses.Count(a => !a.Write && (a.Address == physical || a.Address == 0xb000));
+        for (int instruction = 0; instruction < (split ? 5 : 3); instruction++)
+            cpu.ExecuteInstruction();
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        Assert.Equal(address, cpu.State.A[0]);
+        Assert.Equal(equal, cpu.State.GetFlag(M68kCpuState.Zero));
+        Assert.Equal(readsBeforeHandler, bus.Accesses.Count(a => !a.Write && (a.Address == physical || a.Address == 0xb000)));
+        Assert.Equal(writeback, split ? bus.Peek(physical, 2) << 16 | bus.Peek(0xb000, 2) : bus.Peek(physical, 4));
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public void Mc68040Cas2LongPhysicalWriteFaultRetainsPendingOperands(bool equal, bool firstStore)
+    {
+        const uint old1 = 0x12345678;
+        const uint old2 = 0x78654321;
+        const uint update1 = 0x89abcdef;
+        const uint update2 = 0xfedcba98;
+        var bus = NewBus(0x0efc, 0x8080); // CAS2.L D0:D1,D2:D3,(A0):(A1)
+        bus.Initialize(0x1004, 0x90c1, 2);
+        bus.Initialize(0x9000, old1, 4);
+        bus.Initialize(0xb000, old2, 4);
+        bus.Arm(firstStore ? 0xb000u : 0x9000u, M68kBusAccessKind.CpuDataWrite);
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.A[0] = 0x2000;
+        cpu.State.A[1] = 0x3000;
+        cpu.State.D[0] = equal ? old1 : old1 - 1;
+        cpu.State.D[1] = old2;
+        cpu.State.D[2] = update1;
+        cpu.State.D[3] = update2;
+        InstallLongWritebackHandler(bus, 40);
+        if (firstStore)
+        {
+            bus.Initialize(0x6008, 0x246f0020, 4); // MOVEA.L 32(A7),A2
+            bus.Initialize(0x600c, 0x24af0024, 4); // MOVE.L 36(A7),(A2)
+            bus.Initialize(0x6010, 0x4e73, 2); // RTE
+        }
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Single(bus.Rejected);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x0205u, bus.Peek(frame + 12, 2));
+        Assert.Equal(firstStore ? 0x3000u : 0x2000u, bus.Peek(frame + 20, 4));
+        Assert.Equal(0x85u, bus.Peek(frame + 18, 2));
+        Assert.Equal(firstStore ? 0x3000u : 0x2000u, bus.Peek(frame + 40, 4));
+        Assert.Equal(firstStore ? update2 : equal ? update1 : old1, bus.Peek(frame + 44, 4));
+        Assert.Equal(firstStore ? 0x85u : 0u, bus.Peek(frame + 16, 2));
+        Assert.Equal(firstStore ? 0x2000u : 0u, bus.Peek(frame + 32, 4));
+        Assert.Equal(firstStore ? update1 : 0u, bus.Peek(frame + 36, 4));
+        Assert.Equal(0x1006u, bus.Peek(frame + 2, 4));
+        Assert.Equal(old1, bus.Peek(0x9000, 4));
+        Assert.Equal(equal && !firstStore ? update2 : old2, bus.Peek(0xb000, 4));
+
+        for (int instruction = 0; instruction < (firstStore ? 5 : 3); instruction++)
+            cpu.ExecuteInstruction();
+        Assert.Equal(0x1006u, cpu.State.ProgramCounter);
+        Assert.Equal(equal, cpu.State.GetFlag(M68kCpuState.Zero));
+        Assert.Equal(old1, cpu.State.D[0]);
+        Assert.Equal(old2, cpu.State.D[1]);
+        var operandAccesses = bus.Accesses.Where(a => a.Address is 0x9000 or 0xb000);
+        Assert.Equal(equal
+                ? new[] { (0xb000u, false, old2), (0x9000u, false, old1), (0xb000u, true, update2), (0x9000u, true, update1) }
+                : new[] { (0xb000u, false, old2), (0x9000u, false, old1), (0x9000u, true, old1) },
+            operandAccesses.Select(a => (a.Address, a.Write, a.Value)));
+    }
+
+    [Theory]
     [InlineData(M68kCpuModel.M68040, false)]
     [InlineData(M68kCpuModel.M68040, true)]
     [InlineData(M68kCpuModel.M68060, false)]

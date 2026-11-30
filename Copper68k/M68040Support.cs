@@ -1665,7 +1665,8 @@ namespace Copper68k
         bool CompletedFlowChange = false,
         (int Vector, uint EffectiveAddress)? FpuPostInstructionException = null,
         bool ReadOnlyOperand = false,
-        bool PendingLongwordWriteback = false)
+        bool PendingLongwordWriteback = false,
+        (uint Address, uint Value)? FollowingLockedLongword = null)
     {
         internal const uint TransparentTranslationHit = 0x04; // MC68060 FSLW TTR.
         internal uint OperandAddress => SplitOperand?.Address ?? LogicalAddress;
@@ -4823,15 +4824,17 @@ namespace Copper68k
             State.StatusRegister = (ushort)((savedSr | M68kCpuState.Supervisor) & ~0xc000);
             for (var n = 0; n < 3; n++) PushLong(0); // Undefined push data.
             PushLong(pageFault ? 0 : data); PushLong(pageFault ? 0 : address); // WB1
-            PushLong(pageFault ? data : 0); PushLong(pageFault ? address : 0); // WB2
+            var following = fault.FollowingLockedLongword;
+            PushLong(pageFault ? data : following?.Value ?? 0);
+            PushLong(pageFault ? address : following?.Address ?? 0); // WB2
             PushLong(0); PushLong(0); // WB3
             PushLong(address);
             var writebackStatus = (ushort)(0x80 | size | modifier);
             PushWord(pageFault ? (ushort)0 : writebackStatus);
-            PushWord(pageFault ? writebackStatus : (ushort)0);
+            PushWord(pageFault ? writebackStatus : (ushort)(following.HasValue ? 0x80 | modifier : 0));
             PushWord(0);
             PushWord((ushort)(continuation | size | modifier | (pageFault ? 0x400 : 0) |
-                (fault.MisalignedPageFault ? 0x800 : 0)));
+                (fault.Locked ? 0x200 : 0) | (fault.MisalignedPageFault ? 0x800 : 0)));
             PushLong(effectiveAddress);
             PushWord(0x7008); PushLong(stackedPc); PushWord(savedSr);
             EnterAccessErrorHandler();
