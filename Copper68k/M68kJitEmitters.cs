@@ -163,7 +163,8 @@ namespace Copper68k
             "SetAddressRegister",
             typeof(int),
             typeof(uint));
-        private static readonly MethodInfo PushBranchReturnAddress = RequiredMethod(typeof(M68kJitCore), "PushBranchReturnAddress", typeof(uint));
+        private static readonly MethodInfo PushBranchReturnAddress =
+            RequiredMethod(typeof(M68kJitCore), "PushBranchReturnAddress", typeof(uint), typeof(uint));
         private static readonly MethodInfo PullLong = RequiredMethod(typeof(M68kJitCore), "PullLong");
         private static readonly MethodInfo ResolveIndex = RequiredMethod(typeof(M68kJitCore), "ResolveIndex", typeof(ushort));
         private static readonly MethodInfo CompleteCompiledInstructionCycles = RequiredMethod(
@@ -1601,10 +1602,12 @@ namespace Copper68k
 
         private static void EmitBsr(ILGenerator il, M68kDecodedInstruction instruction, TraceEmitContext context)
         {
+            var target = GetBranchTarget(instruction);
             il.Emit(OpCodes.Ldarg_0);
             EmitLoadProgramCounter(il, context);
+            EmitLoadUIntConstant(il, target);
             il.Emit(OpCodes.Call, PushBranchReturnAddress);
-            EmitSetProgramCounter(il, context, GetBranchTarget(instruction));
+            EmitSetProgramCounter(il, context, target);
             EmitAddCycles(il, context, 18);
         }
 

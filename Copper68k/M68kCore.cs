@@ -13766,7 +13766,21 @@ namespace Copper68k
                 TopUpPrefetchOne();
             }
 
-            PushSubroutineReturnAddress(State.ProgramCounter);
+            if (_useM68020BriefIndexedAddressing && _bus is M68040LogicalBus { IsM68040: true })
+            {
+                State.SetActiveStackPointer(State.A[7] - 4);
+                try
+                {
+                    WriteLong(State.A[7], State.ProgramCounter);
+                }
+                catch (M68040MmuFaultException ex)
+                {
+                    ex.CompleteCallWrite(State, target);
+                    throw;
+                }
+            }
+            else
+                PushSubroutineReturnAddress(State.ProgramCounter);
             SetProgramCounterAndFlushPrefetch(target);
             _prefetchAddress = target;
             TopUpPrefetchOne();

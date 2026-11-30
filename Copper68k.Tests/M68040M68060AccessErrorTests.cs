@@ -116,6 +116,66 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SplitCallReturnAddressDistinguishesBusWritebackFromTranslationRetry(bool pageFault)
+    {
+        var bus = NewBus(0x4e90, 0x4e71); // JSR (A0)
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bus.Initialize(0x6100, 0x4e75, 2); // RTS
+        bus.Initialize(0x9ffe, 0xabcd, 2);
+        bus.Initialize(0xb000, 0x1234, 2);
+        if (pageFault)
+            bus.Initialize(0x440c, 0xb005, 4);
+        else
+            bus.Arm(0xb000, M68kBusAccessKind.CpuDataWrite);
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.M68040Mmu.UserRootPointer = cpu.State.M68040Mmu.SupervisorRootPointer;
+        cpu.State.M68040Mmu.InstructionTransparentTranslation0 = 0xc000;
+        cpu.State.SetUserStackPointer(0x3002);
+        cpu.State.StatusRegister &= unchecked((ushort)~M68kCpuState.Supervisor);
+        cpu.State.A[0] = 0x6100;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Equal(pageFault ? 0 : 1, bus.Rejected.Count);
+        Assert.Equal(0u, bus.Peek(0x9ffe, 2));
+        Assert.Equal(0x1234u, bus.Peek(0xb000, 2));
+        Assert.Equal(pageFault ? 0x3002u : 0x2ffeu, cpu.State.UserStackPointer);
+        const uint frame = 0x7fc4;
+        Assert.Equal(frame, cpu.State.A[7]);
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x2ffeu, bus.Peek(frame + 20, 4));
+        Assert.Equal(pageFault ? 0x1000u : 0x6100u, bus.Peek(frame + 2, 4));
+        Assert.Equal(pageFault ? 0x0c01u : 0x0001u, bus.Peek(frame + 12, 2));
+        Assert.Equal(pageFault ? 0u : 0x81u, bus.Peek(frame + 18, 2));
+        if (pageFault)
+        {
+            bus.Initialize(0x440c, 0xb001, 4);
+            cpu.State.M68040Mmu.Flush();
+        }
+        else
+        {
+            Assert.Equal(0x2ffeu, bus.Peek(frame + 40, 4));
+            Assert.Equal(0x10020000u, bus.Peek(frame + 44, 4));
+            bus.Initialize(0xb000, 0x1002, 2); // Guest completes the recorded writeback.
+        }
+
+        cpu.ExecuteInstruction();
+        Assert.Equal(pageFault ? 0x1000u : 0x6100u, cpu.State.ProgramCounter);
+        if (pageFault)
+            cpu.ExecuteInstruction(); // Retry JSR with the original user stack pointer.
+        Assert.Equal(0x6100u, cpu.State.ProgramCounter);
+        Assert.Equal(0x2ffeu, cpu.State.A[7]);
+        Assert.Equal(0x1002u, bus.Peek(0xb000, 2));
+        cpu.ExecuteInstruction(); // RTS consumes the return address.
+        Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+        Assert.Equal(0x3002u, cpu.State.A[7]);
+    }
+
+    [Theory]
     [InlineData(1, 0x9000u, 0x01u)]
     [InlineData(5, 0x9000u, 0x05u)]
     [InlineData(3, 0x2000u, 0x13u)]

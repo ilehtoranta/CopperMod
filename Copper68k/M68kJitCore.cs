@@ -393,7 +393,7 @@ namespace Copper68k
         private static readonly MethodInfo TryPullM68000ZeroWaitReturnMethod =
             RequiredV2MemoryHelper(nameof(TryPullM68000ZeroWaitReturn), typeof(uint), typeof(uint).MakeByRefType());
         private static readonly MethodInfo PushBranchReturnAddressMethod =
-            RequiredV2MemoryHelper(nameof(PushBranchReturnAddress), typeof(uint));
+            RequiredV2MemoryHelper(nameof(PushBranchReturnAddress), typeof(uint), typeof(uint));
         private static readonly MethodInfo ExecuteCompiledJumpToMethod =
             RequiredV2MemoryHelper(nameof(ExecuteCompiledJumpTo), typeof(uint), typeof(bool), typeof(int), typeof(bool));
         private static readonly MethodInfo ExecuteV2DivideByZeroMethod =
@@ -4432,7 +4432,8 @@ namespace Copper68k
                 il.Emit(OpCodes.Call, begin);
                 il.Emit(OpCodes.Brfalse, returnLabels[i]);
 
-                if (reportM68040TransferFaults && (instruction.Source.IsMemory || instruction.Destination.IsMemory))
+                if (reportM68040TransferFaults &&
+                    (instruction.Source.IsMemory || instruction.Destination.IsMemory || instruction.Operation == M68kJitOperation.Bsr))
                 {
                     var success = il.DeclareLocal(typeof(bool));
                     il.BeginExceptionBlock();
@@ -8533,12 +8534,24 @@ namespace Copper68k
             il.Emit(OpCodes.Stloc, target);
             context.EmitStoreState(recordLazyWriteback: false);
             context.EmitBeginCoreInstructionCycleFloor();
+            LocalBuilder? completed = null;
+            if (context.ReportM68040MemoryFaults)
+            {
+                completed = il.DeclareLocal(typeof(bool));
+                il.BeginExceptionBlock();
+            }
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldloc, target);
             il.Emit(OpCodes.Ldc_I4_1);
             il.Emit(OpCodes.Ldc_I4, GetV2JsrCycles(instruction));
             il.Emit(instruction.Source.Kind == M68kJitEaKind.AbsoluteLong ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
             il.Emit(OpCodes.Call, ExecuteCompiledJumpToMethod);
+            if (completed != null)
+            {
+                il.Emit(OpCodes.Stloc, completed);
+                EmitV2MemoryFaultWriteback(il, context, flushState: false);
+                il.Emit(OpCodes.Ldloc, completed);
+            }
             il.Emit(OpCodes.Brtrue, jumped);
             il.Emit(OpCodes.Ldloc, context.Executed);
             il.Emit(OpCodes.Ldc_I4_1);
@@ -8598,9 +8611,14 @@ namespace Copper68k
             }
 
             context.EmitStoreState(recordLazyWriteback: false);
+            if (context.ReportM68040MemoryFaults)
+                il.BeginExceptionBlock();
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldloc, context.ProgramCounter);
+            EmitLoadUIntConstant(il, target);
             il.Emit(OpCodes.Call, PushBranchReturnAddressMethod);
+            if (context.ReportM68040MemoryFaults)
+                EmitV2MemoryFaultWriteback(il, context, flushState: false);
             context.EmitReloadState();
             il.MarkLabel(stackResolved);
             context.EmitSetProgramCounter(target);
@@ -11718,8 +11736,9 @@ namespace Copper68k
 
                     return true;
                 case M68kJitOperation.Bsr:
-                    PushBranchReturnAddress(State.ProgramCounter);
-                    State.ProgramCounter = Normalize(branchBase + unchecked((uint)displacement));
+                    var callTarget = Normalize(branchBase + unchecked((uint)displacement));
+                    PushBranchReturnAddress(State.ProgramCounter, callTarget);
+                    State.ProgramCounter = callTarget;
                     AddCycles(18);
                     return true;
                 case M68kJitOperation.Dbcc:
@@ -13198,8 +13217,8 @@ namespace Copper68k
         {
             if (link)
             {
-                if (absoluteLong)
-                    PushBranchReturnAddress(State.ProgramCounter);
+                if (absoluteLong || _cpuModel == M68kJitCpuModel.M68040)
+                    PushBranchReturnAddress(State.ProgramCounter, target);
                 else
                     PushLong(State.ProgramCounter);
             }
@@ -15034,11 +15053,14 @@ namespace Copper68k
                 WriteLongDescending(State.A[7], value);
         }
 
-        private void PushBranchReturnAddress(uint value)
+        private void PushBranchReturnAddress(uint value, uint target)
         {
             if (_cpuModel != M68kJitCpuModel.M68000)
             {
-                PushLong(value);
+                if (_fallback is M68040Interpreter accelerator)
+                    accelerator.PushCallReturnAddress(value, target);
+                else
+                    PushLong(value);
                 return;
             }
 

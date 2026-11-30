@@ -5564,8 +5564,9 @@ namespace Copper68k
             if (condition == 0x1)
             {
                 var writeStart = Math.Max(State.NativeCycles, _timing.BusControllerAvailableNativeCycle);
-                PushLong(branchBase);
-                State.ProgramCounter = unchecked((uint)(branchBase + displacement));
+                var target = unchecked((uint)(branchBase + displacement));
+                PushCallReturnAddress(branchBase, target);
+                State.ProgramCounter = target;
                 CompleteTiming(M68kInstructionTimingKey.BsrByte, postedWriteStart: writeStart);
                 return;
             }
@@ -8834,7 +8835,7 @@ namespace Copper68k
             _ = FetchWord();
             var target = unchecked((uint)(int)(short)FetchWord());
             var subroutine = opcode == 0x4EB8;
-            if (subroutine) PushLong(State.ProgramCounter);
+            if (subroutine) PushCallReturnAddress(State.ProgramCounter, target);
             State.ProgramCounter = target;
             CompleteTiming(subroutine ? M68kInstructionTimingKey.JsrAbsoluteWord : M68kInstructionTimingKey.JmpAbsoluteWord);
         }
@@ -8844,7 +8845,7 @@ namespace Copper68k
             BeginInstruction(0x4EB9);
             _ = FetchWord();
             var target = FetchLong();
-            PushLong(State.ProgramCounter);
+            PushCallReturnAddress(State.ProgramCounter, target);
             State.ProgramCounter = target;
             CompleteTiming(M68kInstructionTimingKey.JsrAbsoluteLong);
         }
@@ -8865,7 +8866,7 @@ namespace Copper68k
             BeginInstruction(opcode);
             _ = FetchWord();
             var target = State.A[opcode & 7];
-            PushLong(State.ProgramCounter);
+            PushCallReturnAddress(State.ProgramCounter, target);
             State.ProgramCounter = target;
             CompleteTiming(M68kInstructionTimingKey.JsrAddressIndirect);
         }
@@ -8877,7 +8878,7 @@ namespace Copper68k
             var register = opcode & 7;
             var displacement = unchecked((int)(short)FetchWord());
             var target = unchecked((uint)(State.A[register] + displacement));
-            PushLong(State.ProgramCounter);
+            PushCallReturnAddress(State.ProgramCounter, target);
             State.ProgramCounter = target;
             CompleteTiming(M68kInstructionTimingKey.JsrAddressDisplacement);
         }
@@ -8889,7 +8890,7 @@ namespace Copper68k
             var extension = FetchWord();
             // A7 can be either the base or index: resolve before changing the stack.
             var target = CalculateIndexedOperandAddress(State.A[opcode & 7], extension, opcode);
-            PushLong(State.ProgramCounter);
+            PushCallReturnAddress(State.ProgramCounter, target);
             State.ProgramCounter = target;
             CompleteIndexedCalculationTiming(M68kInstructionTimingKey.JsrBriefIndexed, extension,
                 M68kInstructionTimingKey.FullIndexedSubroutine, "JSR <full-indexed>", operationCycles: 3,
@@ -8902,7 +8903,7 @@ namespace Copper68k
             _ = FetchWord();
             var extensionAddress = State.ProgramCounter;
             var target = unchecked((uint)(extensionAddress + unchecked((int)(short)FetchWord())));
-            PushLong(State.ProgramCounter);
+            PushCallReturnAddress(State.ProgramCounter, target);
             State.ProgramCounter = target;
             CompleteTiming(M68kInstructionTimingKey.JsrAbsoluteLong);
         }
@@ -8914,7 +8915,7 @@ namespace Copper68k
             var extensionAddress = State.ProgramCounter;
             var extension = FetchWord();
             var target = CalculateIndexedOperandAddress(extensionAddress, extension, 0x4EBB);
-            PushLong(State.ProgramCounter);
+            PushCallReturnAddress(State.ProgramCounter, target);
             State.ProgramCounter = target;
             CompleteIndexedCalculationTiming(M68kInstructionTimingKey.JsrPcBriefIndexed, extension,
                 M68kInstructionTimingKey.FullIndexedSubroutine, "JSR <full-indexed>", operationCycles: 3,
@@ -18025,8 +18026,9 @@ namespace Copper68k
             if (condition == 0x1)
             {
                 var writeStart = Math.Max(State.NativeCycles, _timing.BusControllerAvailableNativeCycle);
-                PushLong(branchBase);
-                State.ProgramCounter = unchecked((uint)(branchBase + displacement));
+                var target = unchecked((uint)(branchBase + displacement));
+                PushCallReturnAddress(branchBase, target);
+                State.ProgramCounter = target;
                 CompleteTiming(M68kInstructionTimingKey.BsrByte, postedWriteStart: writeStart);
                 return;
             }
@@ -18574,8 +18576,9 @@ namespace Copper68k
 
             if (condition == 0x1)
             {
-                PushLong(returnAddress);
-                State.ProgramCounter = unchecked((uint)(branchBase + displacement));
+                var target = unchecked((uint)(branchBase + displacement));
+                PushCallReturnAddress(returnAddress, target);
+                State.ProgramCounter = target;
                 CompleteTiming(M68kInstructionTimingKey.BsrWord);
                 return;
             }
@@ -18603,8 +18606,9 @@ namespace Copper68k
 
             if (condition == 0x1)
             {
-                PushLong(returnAddress);
-                State.ProgramCounter = unchecked((uint)(branchBase + displacement));
+                var target = unchecked((uint)(branchBase + displacement));
+                PushCallReturnAddress(returnAddress, target);
+                State.ProgramCounter = target;
                 CompleteTiming(M68kInstructionTimingKey.BsrLong);
                 return;
             }
@@ -19106,6 +19110,19 @@ namespace Copper68k
         {
             State.SetActiveStackPointer(State.A[7] - 4);
             WriteLong(State.A[7], value);
+        }
+
+        internal void PushCallReturnAddress(uint returnAddress, uint target)
+        {
+            try
+            {
+                PushLong(returnAddress);
+            }
+            catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040)
+            {
+                ex.CompleteCallWrite(State, target);
+                throw;
+            }
         }
 
         protected uint PullLong()

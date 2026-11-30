@@ -1637,7 +1637,8 @@ namespace Copper68k
         (uint Address, int ByteCount)? SplitOperand = null,
         bool Locked = false,
         bool InstructionExtension = false,
-        uint? IntegerWriteSource = null)
+        uint? IntegerWriteSource = null,
+        bool CompletedFlowChange = false)
     {
         internal const uint TransparentTranslationHit = 0x04; // MC68060 FSLW TTR.
         internal uint OperandAddress => SplitOperand?.Address ?? LogicalAddress;
@@ -1682,8 +1683,27 @@ namespace Copper68k
         internal void CaptureIntegerWriteSource(uint source)
             => Fault = Fault with { IntegerWriteSource = source };
 
-        internal void CompleteIntegerWrite(uint nextPc)
-            => Fault = Fault with { CompletedIntegerWrite = true, StackedProgramCounter = nextPc };
+        internal void CompleteIntegerWrite(uint nextPc, bool changesFlow = false)
+            => Fault = Fault with
+            {
+                CompletedIntegerWrite = true,
+                CompletedFlowChange = changesFlow,
+                StackedProgramCounter = nextPc
+            };
+
+        internal void CompleteCallWrite(M68kCpuState state, uint target)
+        {
+            if (!Fault.Write || Fault.AccessKind != M68kBusAccessKind.CpuDataWrite || Fault.OperandByteCount != 4)
+                return;
+
+            // Translation failure restarts the call with its original SP.
+            // A physical write failure leaves the return address in WB1 and
+            // resumes at the already-resolved target after guest writeback.
+            if (Fault.TranslationFault)
+                state.SetActiveStackPointer(unchecked(Fault.OperandAddress + 4));
+            else if (Fault.WriteValue.HasValue)
+                CompleteIntegerWrite(target, changesFlow: true);
+        }
     }
 
     internal sealed class M68040LogicalBus : IM68kBus, IM68kCodeReader, IM68kFastMemoryBus, IM68kFunctionCodeBus
@@ -1707,7 +1727,7 @@ namespace Copper68k
         public byte? AlternateFunctionCode { get; set; }
         private readonly M68kCpuState _state;
         private readonly M68040MmuState _mmu;
-        private readonly bool _repeatFirstPageAccess;
+        internal bool IsM68040 { get; }
         private PhysicalMapPageCache _instructionMapCache;
         private PhysicalMapPageCache _dataReadMapCache;
         private PhysicalMapPageCache _dataWriteMapCache;
@@ -1742,7 +1762,7 @@ namespace Copper68k
 
             _state = state ?? throw new ArgumentNullException(nameof(state));
             _mmu = state.M68040Mmu;
-            _repeatFirstPageAccess = model == M68kAcceleratorModel.M68040;
+            IsM68040 = model == M68kAcceleratorModel.M68040;
             _readPhysicalLong = ReadPhysicalLong;
             _writePhysicalLong = WritePhysicalLong;
         }
@@ -1830,7 +1850,7 @@ namespace Copper68k
             {
                 // MC68040UM 4.1: the first page's partial access repeats
                 // even for serialized pages.
-                if (_repeatFirstPageAccess)
+                if (IsM68040)
                     TransferPageFragment(address, firstPageBytes, kind, write, value >> shift, ref cycle, movesFunctionCode, lockedRead);
                 uint high = TransferPageFragment(address, firstPageBytes, kind, write,
                     value >> shift, ref cycle, movesFunctionCode, lockedRead);
@@ -2557,6 +2577,12 @@ namespace Copper68k
 
         internal bool TryRaiseCompiledTransferAccessFault(M68040MmuFault fault, uint instructionPc)
         {
+            if (fault.CompletedIntegerWrite)
+            {
+                RaiseMmuFault(fault);
+                return true;
+            }
+
             if (fault.MovemEffectiveAddress.HasValue)
             {
                 RaiseMmuFault(fault with
@@ -4504,8 +4530,9 @@ namespace Copper68k
             var size = bytes == 1 ? 0x20 : bytes == 2 ? 0x40 : 0;
             var modifier = (savedSr & M68kCpuState.Supervisor) != 0 ? 5 : 1;
             if (fault.MovesFunctionCode is byte fc) modifier = MovesTransferAttributes(fc);
-            // Ordinary integer stores do not trigger T0; MOVES does (8.2.6).
-            var trace = fault.CompletedIntegerWrite && (savedSr & 0x8000) != 0 ||
+            // T0 is also pending for completed calls and MOVES (8.2.6).
+            var traceMask = fault.CompletedFlowChange ? 0xc000 : 0x8000;
+            var trace = fault.CompletedIntegerWrite && (savedSr & traceMask) != 0 ||
                 fault.CompletedMovesWrite && (savedSr & 0xc000) != 0;
             uint data = fault.WriteValue!.Value;
             if (bytes == 1) data = (data & 0xff) << 24;

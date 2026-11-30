@@ -404,6 +404,120 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     }
 
     [Theory]
+    [InlineData("interpreter", 0x613c, 0)] // BSR.S
+    [InlineData("interpreter", 0x6100, 0x4000)] // BSR.W with trace on change of flow
+    [InlineData("interpreter", 0x61ff, 0)] // BSR.L
+    [InlineData("interpreter", 0x4eb9, 0)] // JSR absolute long
+    [InlineData("interpreter", 0x4eb7, 0x4000)] // JSR (A7,D0.L)
+    [InlineData("v1", 0x613c, 0)]
+    [InlineData("v1", 0x4eb9, 0)]
+    [InlineData("v2", 0x613c, 0)]
+    [InlineData("v2", 0x4eb9, 0)]
+    public void CallLongwordFaultRetainsReturnAddressAndResolvedTarget(string engine, ushort opcode, ushort trace)
+    {
+        const uint instructionPc = 0x2002;
+        const uint target = 0x2040;
+        const uint stack = 0x4700;
+        const uint traceHandler = Handler + 0x40;
+        var memory = new FaultBus();
+        memory.Initialize(0x2000, 0x72ff, 2); // MOVEQ #-1,D1
+        memory.Initialize(instructionPc, opcode, 2);
+        var returnPc = instructionPc + 2;
+        if (opcode is 0x61ff or 0x4eb9)
+        {
+            memory.Initialize(returnPc, opcode == 0x4eb9 ? target : target - returnPc, 4);
+            returnPc += 4;
+        }
+        else if (opcode is 0x6100 or 0x4eb7)
+        {
+            memory.Initialize(returnPc, opcode == 0x4eb7 ? 0x0800u : target - returnPc, 2);
+            returnPc += 2;
+        }
+        memory.Initialize(returnPc, 0x6000u | (unchecked(0x2000u - returnPc - 2) & 0xff), 2);
+        memory.Initialize(target, 0x4e75, 2); // RTS
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(9 * 4, traceHandler, 4);
+        memory.Initialize(Handler, 0x4e73, 2); // RTE
+        memory.Initialize(traceHandler, 0x4e71, 2);
+        var bus = new ImmutableCodeBus(memory, target + 2);
+        using var cpu = engine == "interpreter"
+            ? M68kCoreFactory.Default.Create(M68kCpuModel.M68040, bus)
+            : M68kJitCore.CreateM68040ForTesting(bus, enableV2: engine == "v2");
+        if (cpu is M68kJitCore warm)
+        {
+            warm.Reset(0x2000, stack);
+            warm.State.CacheControlRegister = 0x8000;
+            for (var n = 0; n < 150; n++)
+                warm.ExecuteInstructions(4, warm.State.Cycles + 1000, new Boundary());
+            warm.ResetForBenchmark(0x2000, stack);
+        }
+        else
+            cpu.Reset(instructionPc, stack);
+
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.StatusRegister |= trace;
+        cpu.State.D[0] = unchecked(target - stack);
+        cpu.State.D[1] = 0;
+        memory.Initialize(stack - 4, 0, 4);
+        memory.Accesses.Clear();
+        var sequence = cpu.State.ExceptionSequence;
+        var boundary = new Boundary(() => cpu.State.ExceptionSequence == sequence);
+        memory.Arm(stack - 4, M68kBusAccessKind.CpuDataWrite);
+        int executed = 1;
+        int fallbacks = 0;
+        long v2Hits = 0;
+        if (cpu is M68kJitCore jit)
+        {
+            fallbacks = (int)jit.Counters.FallbackInstructions;
+            v2Hits = jit.Counters.V2TraceHits;
+            executed = jit.ExecuteInstructions(2, jit.State.Cycles + 1000, boundary);
+        }
+        else
+            Execute(cpu);
+
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        var rejected = Assert.Single(memory.Rejected);
+        Assert.Equal((stack - 4, 4), (rejected.Address, rejected.Width));
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
+        Assert.Equal(stack - 4 - 60, frame);
+        Assert.Equal(target, memory.Peek(frame + 2, 4));
+        Assert.Equal(trace != 0 ? instructionPc : 0, memory.Peek(frame + 8, 4));
+        Assert.Equal(trace != 0 ? 0x2005u : 5u, memory.Peek(frame + 12, 2));
+        Assert.Equal(0x85u, memory.Peek(frame + 18, 2));
+        Assert.Equal(stack - 4, memory.Peek(frame + 20, 4));
+        Assert.Equal(stack - 4, memory.Peek(frame + 40, 4));
+        Assert.Equal(returnPc, memory.Peek(frame + 44, 4));
+        Assert.Equal(0u, memory.Peek(stack - 4, 4));
+        if (cpu is M68kJitCore compiled)
+        {
+            Assert.Equal(fallbacks, compiled.Counters.FallbackInstructions);
+            Assert.Equal(engine == "v2", compiled.Counters.V2TraceHits > v2Hits);
+            Assert.Equal(2, executed);
+            Assert.Equal(2, boundary.Instructions);
+            Assert.Equal(uint.MaxValue, cpu.State.D[1]);
+        }
+
+        memory.Initialize(stack - 4, returnPc, 4); // Guest handler completes WB1.
+        Execute(cpu);
+        if (trace != 0)
+        {
+            Assert.Equal(9, cpu.State.LastExceptionVector);
+            Assert.Equal(traceHandler, cpu.State.ProgramCounter);
+            Assert.Equal(target, memory.Peek(cpu.State.A[7] + 2, 4));
+        }
+        else
+        {
+            Assert.Equal(target, cpu.State.ProgramCounter);
+            Assert.Equal(stack - 4, cpu.State.A[7]);
+            Execute(cpu);
+            Assert.Equal(returnPc, cpu.State.ProgramCounter);
+            Assert.Equal(stack, cpu.State.A[7]);
+        }
+    }
+
+    [Theory]
     [InlineData(false, 0)] [InlineData(false, 1)] [InlineData(false, 2)] [InlineData(false, 3)]
     [InlineData(true, 0)] [InlineData(true, 1)] [InlineData(true, 2)] [InlineData(true, 3)]
     public void WarmMove16FaultKeepsBurstOrderAndWritebackData(bool write, int faultBeat)
