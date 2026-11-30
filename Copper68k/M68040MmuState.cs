@@ -9,7 +9,7 @@ internal sealed class M68040MmuState
     private struct Entry
     {
         internal ulong Key;
-        internal uint Descriptor, DescriptorAddress;
+        internal uint Descriptor;
         internal bool Valid, UpperWriteProtected;
     }
     private readonly Entry[] _atc = new Entry[128];
@@ -104,38 +104,42 @@ internal sealed class M68040MmuState
         var instruction = kind == M68kBusAccessKind.CpuInstructionFetch;
         var key = GetAtcKey(page, instruction, supervisor);
         ref var cached = ref GetAtcEntry(page, mask, instruction);
-        uint descriptor, descriptorAddress; bool upperWriteProtected;
+        if (cached.Valid && cached.Key == key)
+        {
+            if (write && (cached.UpperWriteProtected || (cached.Descriptor & 4) != 0))
+                return Fail(address, kind, write, 4, out fault, 0x100);
+
+            if (!write || (cached.Descriptor & 0x10) != 0)
+            {
+                physical = (cached.Descriptor & ~mask) | (address & mask);
+                return true;
+            }
+        }
+
+        // The first write after a read traverses the tables to set M.
         try
         {
-            if (cached.Valid && cached.Key == key)
+            var rootAddress = (supervisor ? _srp : _urp) + ((address >> 25) * 4);
+            var root = read(rootAddress);
+            if ((root & 2) == 0) return Fail(address, kind, write, 0, out fault, 0x2000);
+            var pointerAddress = (root & 0xFFFFFE00) + (((address >> 18) & 127) * 4);
+            var pointer = read(pointerAddress);
+            if ((root & 8) == 0 && store is not null) store(rootAddress, root | 8);
+            if ((pointer & 2) == 0) return Fail(address, kind, write, 0, out fault, 0x1000);
+            var upperWriteProtected = ((root | pointer) & 4) != 0;
+            var pageShift = mask == 0xFFF ? 12 : 13;
+            var pageCountMask = mask == 0xFFF ? 63u : 31u;
+            var tableMask = mask == 0xFFF ? 0xFFFFFF00u : 0xFFFFFF80u;
+            var descriptorAddress = (pointer & tableMask) + (((address >> pageShift) & pageCountMask) * 4);
+            var descriptor = read(descriptorAddress);
+            if ((pointer & 8) == 0 && store is not null) store(pointerAddress, pointer | 8);
+            if ((descriptor & 3) == 2)
             {
-                descriptor = cached.Descriptor; descriptorAddress = cached.DescriptorAddress;
-                upperWriteProtected = cached.UpperWriteProtected;
-            }
-            else
-            {
-                var rootAddress = (supervisor ? _srp : _urp) + ((address >> 25) * 4);
-                var root = read(rootAddress);
-                if ((root & 2) == 0) return Fail(address, kind, write, 0, out fault, 0x2000);
-                if ((root & 8) == 0 && store is not null) store(rootAddress, root | 8);
-                var pointerAddress = (root & 0xFFFFFE00) + (((address >> 18) & 127) * 4);
-                var pointer = read(pointerAddress);
-                if ((pointer & 2) == 0) return Fail(address, kind, write, 0, out fault, 0x1000);
-                if ((pointer & 8) == 0 && store is not null) store(pointerAddress, pointer | 8);
-                upperWriteProtected = ((root | pointer) & 4) != 0;
-                var pageShift = mask == 0xFFF ? 12 : 13;
-                var pageCountMask = mask == 0xFFF ? 63u : 31u;
-                var tableMask = mask == 0xFFF ? 0xFFFFFF00u : 0xFFFFFF80u;
-                descriptorAddress = (pointer & tableMask) + (((address >> pageShift) & pageCountMask) * 4);
+                descriptorAddress = descriptor & 0xFFFFFFFC;
                 descriptor = read(descriptorAddress);
-                if ((descriptor & 3) == 2)
-                {
-                    descriptorAddress = descriptor & 0xFFFFFFFC;
-                    descriptor = read(descriptorAddress);
-                    if ((descriptor & 3) == 2) return Fail(address, kind, write, 0, out fault, 0x800);
-                }
-                if ((descriptor & 1) == 0) return Fail(address, kind, write, 0, out fault, 0x400);
+                if ((descriptor & 3) == 2) return Fail(address, kind, write, 0, out fault, 0x800);
             }
+            if ((descriptor & 1) == 0) return Fail(address, kind, write, 0, out fault, 0x400);
             if (!supervisor && (descriptor & 0x80) != 0) return Fail(address, kind, write, 0x80, out fault, 0x200);
             if (write && (upperWriteProtected || (descriptor & 4) != 0)) return Fail(address, kind, write, 4, out fault, 0x100);
             var required = 8u | (write ? 0x10u : 0);
@@ -146,7 +150,7 @@ internal sealed class M68040MmuState
             // A debugger/compiler peek must not install an ATC entry: the real
             // access still has to perform timed table reads and U/M writes.
             if (store is not null)
-                cached = new Entry { Key = key, Descriptor = descriptor, DescriptorAddress = descriptorAddress,
+                cached = new Entry { Key = key, Descriptor = descriptor,
                     UpperWriteProtected = upperWriteProtected, Valid = true };
             physical = (descriptor & ~mask) | (address & mask);
             return true;

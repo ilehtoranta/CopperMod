@@ -2537,7 +2537,11 @@ namespace Copper68k
         }
 
         private void WritePhysicalLong(uint address, uint value)
-            => _physicalBus.WriteLong(address, value, ref _translationCycle, M68kBusAccessKind.CpuDataWrite);
+        {
+            if (!IsPhysicalAddressMapped(address, 4, M68kBusAccessKind.CpuDataWrite))
+                throw new M68kEmulationException($"MC68040 MMU table write to unmapped physical address 0x{address:X8}.");
+            _physicalBus.WriteLong(address, value, ref _translationCycle, M68kBusAccessKind.CpuDataWrite);
+        }
     }
 
     internal readonly struct M68040ApproximateFallbackCheckpoint

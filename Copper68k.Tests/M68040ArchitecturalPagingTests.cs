@@ -22,7 +22,13 @@ public sealed class M68040ArchitecturalPagingTests
         var sp = 0x8000u - (uint)frameBytes;
         Assert.Equal(sp, cpu.State.A[7]);
         Assert.Equal(0x2700, bus.ReadWord(sp));
-        Assert.Equal(0x1000u, bus.ReadLong(sp + 2));
+        Assert.Equal(model == M68kCpuModel.M68040 ? 0x1006u : 0x1000u, bus.ReadLong(sp + 2));
+        if (model == M68kCpuModel.M68040)
+        {
+            Assert.Equal(0x85, bus.ReadWord(sp + 16)); // Pending supervisor data longword in WB2.
+            Assert.Equal(0x01002000u, bus.ReadLong(sp + 32));
+            Assert.Equal(0x12345678u, bus.ReadLong(sp + 36));
+        }
         Assert.Equal(format, bus.ReadWord(sp + 6));
         Assert.Equal(0x01002000u, bus.ReadLong(sp + (model == M68kCpuModel.M68040 ? 20u : 8u)));
         Assert.Equal(0x12345678u, cpu.State.D[0]);
@@ -165,6 +171,35 @@ public sealed class M68040ArchitecturalPagingTests
         Assert.False(mmu.TryTranslate(0x2000, M68kBusAccessKind.CpuDataWrite, true, true, bus.ReadLong, out _, out var fault, bus.WriteLong));
         Assert.Equal(0x100u, fault.FaultReason);
         Assert.Equal(0u, bus.ReadLong(0x4408) & 0x10);
+    }
+
+    [Fact]
+    public void TableSearchReadsEachNextDescriptorBeforeUpdatingTheParent()
+    {
+        var descriptors = new Dictionary<uint, uint> { [0x4000] = 0x4202, [0x4200] = 0x4402, [0x4408] = 0x9001 };
+        var accesses = new List<(uint Address, bool Write)>();
+        var mmu = new M68040MmuState { SupervisorRootPointer = 0x4000, TranslationControl = 0x8000 };
+        uint Read(uint address)
+        {
+            accesses.Add((address, false));
+            return descriptors[address];
+        }
+        void Write(uint address, uint value)
+        {
+            accesses.Add((address, true));
+            descriptors[address] = value;
+        }
+
+        Assert.True(mmu.TryTranslate(0x2000, M68kBusAccessKind.CpuDataWrite, true, true, Read,
+            out var physical, out _, Write));
+
+        Assert.Equal(0x9000u, physical);
+        Assert.Equal(new[]
+        {
+            (0x4000u, false), (0x4200u, false), (0x4000u, true),
+            (0x4408u, false), (0x4200u, true), (0x4408u, true)
+        }, accesses);
+        Assert.Equal(0x9019u, descriptors[0x4408]);
     }
 
     [Fact]
