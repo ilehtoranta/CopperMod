@@ -89,7 +89,7 @@ public sealed class SyntheticM68040BatchFaultTests(ITestOutputHelper output)
             else if (!scalarBus.Accesses.SequenceEqual(batchBus.Accesses))
                 mismatch = "Batch repeated, omitted or reordered a CPU bus transfer";
             else if (scalarBus.Rejected.Count != (outcome == "entry" ? 1 : 2) || batchBus.Rejected.Count != scalarBus.Rejected.Count ||
-                batchBus.Rejected[0].Address != second.FaultAddress || batchBus.Rejected[0].Width != width)
+                (batchBus.Rejected[0].Address, batchBus.Rejected[0].Width) != second.RejectedTransfer)
                 mismatch = "Fault width/address/count differs";
             else if (cached && form is "load" or "store" or "mixed-load" or "mixed-store" or "self-fetch" &&
                 (batchBus.RootPeeksAtArm == 0 || batchBus.RootPeeks != batchBus.RootPeeksAtArm))
@@ -117,7 +117,8 @@ public sealed class SyntheticM68040BatchFaultTests(ITestOutputHelper output)
         catch (Exception ex) { report.Record(id, "mismatching", ex.Message); }
     }
 
-    private sealed record Fixture(ArchitecturalExpectation Expected, FaultBoundary Boundary, uint Frame, uint FaultAddress, uint Sequence);
+    private sealed record Fixture(ArchitecturalExpectation Expected, FaultBoundary Boundary, uint Frame, uint Sequence,
+        (uint Address, int Width) RejectedTransfer, uint OperandAddress, uint CompletedStoreBytes);
 
     private static Fixture Prepare(SyntheticMachine m, CodeBus bus, string form, bool cached, int prefix,
         string bank, ushort trace, int ccr, uint alignment, uint vbr, string outcome, uint offset, int width, int faultByte)
@@ -199,10 +200,23 @@ public sealed class SyntheticM68040BatchFaultTests(ITestOutputHelper output)
                     e.Memory[accessFrame + 44 + ((faultAddress + (uint)n) & 3)] = (byte)(storeValue >> (8 * (3 - n)));
             }
         }
+        var transfer = ExpectedFaultTransfer(faultAddress, width, faultByte);
+        uint completedStoreBytes = write ? transfer.Address - faultAddress : 0;
+        for (uint byteIndex = 0; byteIndex < completedStoreBytes; byteIndex++)
+            e.Write(faultAddress + byteIndex, (byte)(storeValue >> (int)((3 - byteIndex) * 8)), 1, m.Model);
         var boundary = new FaultBoundary(m.Core, bus, prefix, incomingSr, faultAddress + (uint)faultByte, kind,
             outcome == "fatal-stack" ? accessFrame : outcome == "fatal-vector" ? vbr + 8 : null,
             outcome == "fatal-stack" ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead);
-        return new(e, boundary, frame, faultAddress, sequence);
+        return new(e, boundary, frame, sequence, transfer, faultAddress, completedStoreBytes);
+    }
+
+    private static (uint Address, int Width) ExpectedFaultTransfer(uint address, int width, int faultByte)
+    {
+        if (width != 4 || (address & 3) == 0)
+            return (address, width);
+        if ((address & 1) == 0)
+            return (address + (uint)(faultByte & ~1), 2);
+        return faultByte is 1 or 2 ? (address + 1, 2) : (address + (uint)faultByte, 1);
     }
 
     private static string? VerifyFatal(SyntheticMachine m, CodeBus bus, Fixture fixture)
@@ -214,10 +228,13 @@ public sealed class SyntheticM68040BatchFaultTests(ITestOutputHelper output)
         if (!s.D.SequenceEqual(e.D) || !s.A.Take(7).SequenceEqual(e.A.Take(7))) return "Fatal batch changed unrelated or partially committed registers";
         if (s.A[7] < e.A[7] || s.A[7] > fixture.Frame || bus.Accesses.Count != bus.Rejected[^1].AccessCount)
             return "Fatal batch changed memory after rejection or escaped its partial frame";
-        if (bus.Accesses.Where(a => a.Write).Any(a => a.Address < e.A[7] || (ulong)a.Address + (uint)a.Width > fixture.Frame))
-            return "Fatal batch wrote outside its partial frame";
-        // Original operand accesses are reads only before the rejected write.
-        // Compare outside the opaque partial frame against the initial memory.
+        if (bus.Accesses.Where(a => a.Write).Any(a =>
+            (a.Address < e.A[7] || (ulong)a.Address + (uint)a.Width > fixture.Frame) &&
+            (a.Address < fixture.OperandAddress ||
+             (ulong)a.Address + (uint)a.Width > fixture.OperandAddress + fixture.CompletedStoreBytes)))
+            return "Fatal batch wrote outside its partial frame or completed operand bytes";
+        // Compare the expected memory, including any accepted store prefix,
+        // outside the opaque partial frame.
         if (e.Memory.Keys.Concat(bus.Memory.Keys).Distinct().Any(at => (at < e.A[7] || at >= fixture.Frame) &&
             e.Memory.GetValueOrDefault(at) != bus.Peek(at))) return "Fatal batch changed original operands/frame/neighbors";
         return null;
