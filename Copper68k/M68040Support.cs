@@ -1716,13 +1716,13 @@ namespace Copper68k
                 StackedProgramCounter = nextPc
             };
 
-        internal bool TryCompleteNormalLongWrite(uint nextPc)
+        internal bool TryCompleteNormalLongWrite(uint nextPc, bool changesFlow = false)
         {
             if (Fault.TranslationFault || !Fault.Write || Fault.OperandByteCount != 4 ||
                 Fault.AccessKind != M68kBusAccessKind.CpuDataWrite || !Fault.WriteValue.HasValue)
                 return false;
 
-            CompleteNormalWrite(nextPc);
+            CompleteNormalWrite(nextPc, changesFlow);
             return true;
         }
 
@@ -3849,28 +3849,43 @@ namespace Copper68k
             var is040 = _profile.Model == M68kAcceleratorModel.M68040;
             var reverseRegisterOrder = is040 ? registersToMemory && maskMode < 2 : predecrementEa;
             var reverseLongwords = is040 && registersToMemory && predecrementEa != reverseRegisterOrder;
-            for (var slot = 0; slot < 8; slot++)
+            var slot = 0;
+            try
             {
-                if ((mask & (0x80 >> slot)) == 0)
+                for (; slot < 8; slot++)
                 {
-                    continue;
-                }
+                    if ((mask & (0x80 >> slot)) == 0)
+                    {
+                        continue;
+                    }
 
-                var fpRegister = reverseRegisterOrder ? 7 - slot : slot;
-                if (registersToMemory)
-                {
-                    WriteFpuExtendedSlot(slotAddress, State.M68040Fpu.FP[fpRegister], reverseLongwords);
-                }
-                else
-                {
-                    State.M68040Fpu.FP[fpRegister] = ReadFpuExtendedSlot(slotAddress);
-                }
+                    var fpRegister = reverseRegisterOrder ? 7 - slot : slot;
+                    if (registersToMemory)
+                    {
+                        WriteFpuExtendedSlot(slotAddress, State.M68040Fpu.FP[fpRegister], reverseLongwords);
+                    }
+                    else
+                    {
+                        State.M68040Fpu.FP[fpRegister] = ReadFpuExtendedSlot(slotAddress);
+                    }
 
-                slotAddress = unchecked((uint)(slotAddress + step));
+                    slotAddress = unchecked((uint)(slotAddress + step));
+                }
+            }
+            catch (M68040MmuFaultException ex) when (is040 && registersToMemory)
+            {
+                // WB1 can complete the last physical store without replaying
+                // the registers already written. Translation faults still retry.
+                bool finalSlot = (mask & ((0x80 >> slot) - 1)) == 0;
+                bool completed = finalSlot && ex.Fault.OperandAddress == unchecked(slotAddress + 8) &&
+                    ex.TryCompleteNormalLongWrite(State.ProgramCounter, changesFlow: true); // FMOVEM triggers T0.
+                if (completed && predecrementEa)
+                {
+                    WriteGeneralRegister(true, register, slotAddress);
+                }
+                throw;
             }
 
-            // A fault can commit earlier transfers, but the instruction must
-            // retry with the original An. Update it only after the last slot.
             if (mode is 3 or 4)
                 WriteGeneralRegister(true, register, predecrementEa ? unchecked(slotAddress + slotSize) : slotAddress);
 

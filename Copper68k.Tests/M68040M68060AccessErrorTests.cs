@@ -478,6 +478,162 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(0xf210, 0xf0a0, 0, 2, false, false)]
+    [InlineData(0xf220, 0xe0a0, 7, 5, false, false)]
+    [InlineData(0xf210, 0xe0a0, 7, 5, true, false)]
+    [InlineData(0xf220, 0xf0a0, 0, 2, true, false)]
+    [InlineData(0xf227, 0xe0a0, 7, 5, false, false)]
+    [InlineData(0xf220, 0xe0a0, 7, 5, false, true)]
+    public void FmovemLastPhysicalLongwordHasWriteback(
+        ushort opcode, ushort command, int firstRegister, int lastRegister, bool reverseLongwords, bool traceFlow)
+    {
+        const uint address = 0x4200;
+        bool predecrement = (opcode & 0x0038) == 0x0020;
+        int addressRegister = opcode & 7;
+        uint firstSlot = predecrement ? address + 12 : address;
+        uint lastSlot = predecrement ? address : address + 12;
+        uint faultAddress = lastSlot + 8;
+        uint writeback = reverseLongwords ? (uint)(0x3ff0 + lastRegister) << 16 : 0x89abcde0u + (uint)lastRegister;
+        var bus = NewBus(opcode, command); // FMOVEM.X FP register list to memory.
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bus.Initialize(9 * 4, 0x6100, 4); // Trace vector.
+        bus.Initialize(0x6100, 0x4e73, 2); // RTE
+        bus.Arm(faultAddress, M68kBusAccessKind.CpuDataWrite);
+        using var cpu = Create(bus, M68kCpuModel.M68040, false);
+        uint initialAddress = predecrement ? address + 24 : address;
+        if (addressRegister == 7)
+            cpu.State.SetActiveStackPointer(initialAddress);
+        else
+            cpu.State.A[addressRegister] = initialAddress;
+        if (traceFlow)
+            cpu.State.StatusRegister |= 0x4000;
+        for (int register = 0; register < 8; register++)
+        {
+            cpu.State.M68040Fpu.FP[register] = ExtF80.FromBits((ushort)(0x3ff0 + register),
+                0x8123_4567_89ab_cde0UL + (uint)register);
+        }
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        var rejected = Assert.Single(bus.Rejected);
+        Assert.Equal((faultAddress, 4, M68kBusAccessKind.CpuDataWrite),
+            (rejected.Address, rejected.Width, rejected.Kind));
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x1004u, bus.Peek(frame + 2, 4));
+        Assert.Equal(traceFlow ? 0x2005u : 5u, bus.Peek(frame + 12, 2));
+        Assert.Equal(traceFlow ? 0x1000u : 0u, bus.Peek(frame + 8, 4));
+        Assert.Equal(0u, bus.Peek(frame + 14, 2));
+        Assert.Equal(0u, bus.Peek(frame + 16, 2));
+        Assert.Equal(0x85u, bus.Peek(frame + 18, 2));
+        Assert.Equal(faultAddress, bus.Peek(frame + 20, 4));
+        Assert.Equal(faultAddress, bus.Peek(frame + 40, 4));
+        Assert.Equal(writeback, bus.Peek(frame + 44, 4));
+        Assert.Equal(address, addressRegister == 7 ? frame + 60 : cpu.State.A[addressRegister]);
+        Assert.Equal(0u, bus.Peek(faultAddress, 4));
+
+        var accepted = new[] { firstSlot, firstSlot + 4, firstSlot + 8, lastSlot, lastSlot + 4 };
+        Assert.Equal(accepted, WrittenOperandAddresses());
+        bus.Initialize(faultAddress, writeback, 4); // Guest completes WB1.
+        bus.Initialize(frame + 18, 0, 2);
+        cpu.ExecuteInstruction(); // RTE
+        if (traceFlow)
+        {
+            Assert.Equal(9, cpu.State.LastExceptionVector);
+            Assert.Equal(0x6100u, cpu.State.ProgramCounter);
+            uint traceFrame = cpu.State.A[7];
+            Assert.Equal(0x1004u, bus.Peek(traceFrame + 2, 4));
+            Assert.Equal(0x2024u, bus.Peek(traceFrame + 6, 2));
+            Assert.Equal(0x1000u, bus.Peek(traceFrame + 8, 4));
+            cpu.ExecuteInstruction();
+        }
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        Assert.Equal(address, cpu.State.A[addressRegister]);
+        Assert.Equal(accepted, WrittenOperandAddresses());
+        Assert.Equal(ExpectedWords(firstRegister), Enumerable.Range(0, 3).Select(word => bus.Peek(firstSlot + (uint)word * 4, 4)));
+        Assert.Equal(ExpectedWords(lastRegister), Enumerable.Range(0, 3).Select(word => bus.Peek(lastSlot + (uint)word * 4, 4)));
+
+        IEnumerable<uint> WrittenOperandAddresses() => bus.Accesses
+            .Where(access => access.Write && unchecked(access.Address - address) < 24)
+            .Select(access => access.Address);
+
+        uint[] ExpectedWords(int register)
+        {
+            uint exponent = (uint)(0x3ff0 + register) << 16;
+            uint low = 0x89abcde0u + (uint)register;
+            return reverseLongwords ? [low, 0x81234567u, exponent] : [exponent, 0x81234567u, low];
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FmovemSplitFinalLongwordDistinguishesPhysicalWritebackFromTranslationRetry(bool translationFault)
+    {
+        const uint address = 0x2fea;
+        const uint operand = 0x2ffe;
+        const uint firstHalf = 0x9ffe;
+        const uint secondHalf = 0xb000;
+        const uint value = 0x89abcde2;
+        var bus = NewBus(0xf210, 0xf0a0); // FMOVEM.X FP0/FP2,(A0)
+        bus.Initialize(0x6000, 0x4e73, 2);
+        if (translationFault)
+            bus.Initialize(0x440c, 0, 4);
+        else
+            bus.Arm(secondHalf, M68kBusAccessKind.CpuDataWrite);
+
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.A[0] = address;
+        cpu.State.M68040Fpu.FP[0] = ExtF80.FromBits(0x3ff0, 0x8123_4567_89ab_cde0UL);
+        cpu.State.M68040Fpu.FP[2] = ExtF80.FromBits(0x3ff2, 0x8123_4567_89ab_cde2UL);
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(operand, bus.Peek(frame + 20, 4));
+        Assert.Equal(translationFault ? 0x1000u : 0x1004u, bus.Peek(frame + 2, 4));
+        Assert.Equal(translationFault ? 0x0c05u : 5u, bus.Peek(frame + 12, 2));
+        Assert.Equal(translationFault ? 0u : 0x85u, bus.Peek(frame + 18, 2));
+        Assert.Equal(address, cpu.State.A[0]);
+        Assert.Equal(value >> 16, bus.Peek(firstHalf, 2));
+        Assert.Equal(0u, bus.Peek(secondHalf, 2));
+        Assert.Equal(7, FirstPageWrites());
+        Assert.Equal(2, bus.Accesses.Count(access => access.Write && access.Address == firstHalf && access.Width == 2));
+
+        if (translationFault)
+        {
+            Assert.Empty(bus.Rejected);
+            bus.Initialize(0x440c, 0xb001, 4);
+            cpu.State.M68040Mmu.Flush();
+        }
+        else
+        {
+            var rejected = Assert.Single(bus.Rejected);
+            Assert.Equal((secondHalf, 2), (rejected.Address, rejected.Width));
+            Assert.Equal(operand, bus.Peek(frame + 40, 4));
+            Assert.Equal(0xcde289abu, bus.Peek(frame + 44, 4)); // WB1 data aligned to the bus lanes.
+            bus.Initialize(secondHalf, value & 0xffff, 2);
+        }
+
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(translationFault ? 0x1000u : 0x1004u, cpu.State.ProgramCounter);
+        if (translationFault)
+            cpu.ExecuteInstruction();
+
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        Assert.Equal(address, cpu.State.A[0]);
+        Assert.Equal(value & 0xffff, bus.Peek(secondHalf, 2));
+        Assert.Equal(translationFault ? 14 : 7, FirstPageWrites());
+
+        int FirstPageWrites() => bus.Accesses.Count(access =>
+            access.Write && access.Address >= 0x9fea && access.Address <= firstHalf);
+    }
+
+    [Theory]
     [InlineData(M68kCpuModel.M68040, false, 1, true)]
     [InlineData(M68kCpuModel.M68040, false, 2, true)]
     [InlineData(M68kCpuModel.M68040, false, 2, false)]
