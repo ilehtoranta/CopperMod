@@ -478,6 +478,57 @@ public sealed class M68040UncachedJitTests
         Assert.Equal(new[] { returnAddress }, returnWrites.Select(a => a.Value).Distinct());
     }
 
+    [Fact]
+    public void ReturnLongwordFaultKeepsTheStackAndRetiredPrefix()
+    {
+        const uint code = 0x00500000;
+        const uint stack = 0x8000;
+        const uint handler = 0x1000;
+        var bus = new FaultingReturnBus(code + 4, stack);
+        bus.Initialize(code, 0x2e45, 2); // MOVEA.L D5,A7
+        bus.Initialize(code + 2, 0x72ff, 2); // MOVEQ #-1,D1
+        bus.Initialize(code + 4, 0x4e75, 2); // RTS
+        bus.Initialize(code + 6, 0x60f8, 2); // BRA.S code
+        bus.Initialize(stack, code + 6, 4);
+        bus.Initialize(8, handler, 4);
+        bus.Initialize(handler, 0x4e73, 2);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: true, enableUncachedFastRamTraces: true);
+        cpu.Reset(code, stack);
+        cpu.State.D[5] = stack;
+        Assert.Equal(400, cpu.ExecuteInstructions(400, 10000, new Boundary()));
+        Assert.True(cpu.GetJitStatistics().CompiledInstructions > 0);
+
+        cpu.ResetForBenchmark(code, stack);
+        cpu.State.D[1] = 0;
+        cpu.State.D[5] = stack;
+        var v2Hits = cpu.Counters.V2TraceHits;
+        var fallbacks = cpu.Counters.FallbackInstructions;
+        bus.RejectReturnRead = true;
+
+        int executed = cpu.ExecuteInstructions(3, 10000, new Boundary());
+
+        Assert.True(cpu.Counters.V2TraceHits > v2Hits);
+        Assert.Equal(fallbacks, cpu.Counters.FallbackInstructions);
+        Assert.False(bus.RejectReturnRead);
+        Assert.Equal(handler, cpu.State.ProgramCounter);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(3, executed);
+        Assert.Equal(uint.MaxValue, cpu.State.D[1]);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(stack - 60, frame);
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(code + 4, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x0105u, bus.Peek(frame + 12, 2));
+        Assert.Equal(stack, bus.Peek(frame + 20, 4));
+
+        Assert.Equal(1, cpu.ExecuteInstructions(1, 10000, new Boundary())); // RTE
+        Assert.Equal(code + 4, cpu.State.ProgramCounter);
+        Assert.Equal(stack, cpu.State.A[7]);
+        Assert.Equal(1, cpu.ExecuteInstructions(1, 10000, new Boundary())); // Retry RTS.
+        Assert.Equal(code + 6, cpu.State.ProgramCounter);
+        Assert.Equal(stack + 4, cpu.State.A[7]);
+    }
+
     private sealed class Boundary : IM68kBusAccessTraceBatchBoundary, IM68kPureCpuTraceBatchBoundary
     {
         public Action? AtBatchEntry { get; set; }
@@ -502,10 +553,11 @@ public sealed class M68040UncachedJitTests
         public void AfterPureCpuTraceBatch(long previous, long current, int count) { }
     }
 
-    private sealed class LeafCallBus(uint leaf, uint stackAddress, uint patchedReturn)
+    private class LeafCallBus(uint leaf, uint stackAddress, uint patchedReturn)
         : WritableCodeBus, IM68kJitFastMemoryBus
     {
         private readonly byte[] _stack = new byte[4];
+        protected uint StackAddress => stackAddress;
 
         public bool TryReadJitZeroWaitMemory(uint address, M68kOperandSize size, out uint value)
         {
@@ -539,6 +591,21 @@ public sealed class M68040UncachedJitTests
             => Initialize(address, patchedReturn != 0
                 ? patchedReturn
                 : System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(_stack), count);
+    }
+
+    private sealed class FaultingReturnBus(uint leaf, uint stack) : LeafCallBus(leaf, stack, 0), IM68kPhysicalAddressMap
+    {
+        public bool RejectReturnRead { get; set; }
+
+        public bool IsCpuPhysicalAddressMapped(uint address, int count, M68kBusAccessKind kind)
+        {
+            if (kind != M68kBusAccessKind.CpuDataRead || !RejectReturnRead ||
+                unchecked(StackAddress - address) >= (uint)count)
+                return true;
+
+            RejectReturnRead = false;
+            return false;
+        }
     }
 
     private class WritableCodeBus(uint codeBase = 0x00500000) : SparseRecordingBus, IM68kBus, IM68kCodeReader, IM68kJitBus

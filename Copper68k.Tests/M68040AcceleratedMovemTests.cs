@@ -36,6 +36,61 @@ public sealed class M68040AcceleratedMovemTests
             Assert.Equal(bus.WholeRangeProbes * 3, bus.ScalarReads);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FaultableMovemRangeRejectsTheActualLongword(bool contiguous)
+    {
+        const uint handler = 0x1000;
+        var bus = new FaultMovemBus(contiguous ? 0 : 1);
+        bus.Initialize(MovemBus.Code, 0x2045, 2); // MOVEA.L D5,A0
+        bus.Initialize(MovemBus.Code + 2, 0x4cd8, 2);
+        bus.Initialize(MovemBus.Code + 4, 0x0007, 2); // MOVEM.L (A0)+,D0-D2
+        bus.Initialize(MovemBus.Code + 6, 0x60f8, 2);
+        bus.Initialize(8, handler, 4);
+        bus.Initialize(handler, 0x4e73, 2);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: true, enableUncachedFastRamTraces: true);
+        cpu.Reset(MovemBus.Code, 0x7800);
+        cpu.State.D[5] = MovemBus.Source;
+        Assert.Equal(300, cpu.ExecuteInstructions(300, 10000, new Boundary()));
+        Assert.True(cpu.GetJitStatistics().CompiledInstructions > 0);
+
+        cpu.ResetForBenchmark(MovemBus.Code, 0x7800);
+        cpu.State.D[0] = 0;
+        cpu.State.D[1] = 0xaaaaaaaa;
+        cpu.State.D[2] = 0xbbbbbbbb;
+        cpu.State.D[5] = MovemBus.Source;
+        var scalarReads = bus.ScalarReads;
+        var v2Hits = cpu.Counters.V2TraceHits;
+        var fallbacks = cpu.Counters.FallbackInstructions;
+        bus.RejectAddress = MovemBus.Source + 4;
+
+        Assert.Equal(2, cpu.ExecuteInstructions(2, 10000, new Boundary()));
+
+        Assert.True(cpu.Counters.V2TraceHits > v2Hits);
+        Assert.Equal(fallbacks, cpu.Counters.FallbackInstructions);
+        Assert.Equal((MovemBus.Source + 4, 4), Assert.Single(bus.Rejected));
+        Assert.Equal(handler, cpu.State.ProgramCounter);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(scalarReads + 1, bus.ScalarReads);
+        Assert.Equal(0x12345678u, cpu.State.D[0]);
+        Assert.Equal(0xaaaaaaaau, cpu.State.D[1]);
+        Assert.Equal(0xbbbbbbbbu, cpu.State.D[2]);
+        Assert.Equal(MovemBus.Source, cpu.State.A[0]);
+        var frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(MovemBus.Code + 2, bus.Peek(frame + 2, 4));
+        Assert.Equal(MovemBus.Source, bus.Peek(frame + 8, 4));
+        Assert.Equal(0x1105u, bus.Peek(frame + 12, 2));
+        Assert.Equal(MovemBus.Source + 4, bus.Peek(frame + 20, 4));
+        Assert.Equal(1, cpu.ExecuteInstructions(1, 10000, new Boundary())); // RTE
+        Assert.Equal(MovemBus.Code + 2, cpu.State.ProgramCounter);
+        Assert.Equal(1, cpu.ExecuteInstructions(1, 10000, new Boundary())); // Continue MOVEM.
+        Assert.Equal(0x9abcdef0u, cpu.State.D[1]);
+        Assert.Equal(0x6800u, cpu.State.D[2]);
+        Assert.Equal(MovemBus.Source + 12, cpu.State.A[0]);
+    }
+
     private sealed class Boundary : IM68kBusAccessTraceBatchBoundary
     {
         public bool BeforeInstruction() => true;
@@ -50,7 +105,7 @@ public sealed class M68040AcceleratedMovemTests
         public void AfterBusAccessTraceBatch(long previous, long current, int count) { }
     }
 
-    private sealed class MovemBus : SparseRecordingBus, IM68kCodeReader, IM68kJitBus, IM68kJitFastMemoryBus
+    private class MovemBus : SparseRecordingBus, IM68kCodeReader, IM68kJitBus, IM68kJitFastMemoryBus
     {
         internal const uint Code = 0x00500000;
         internal const uint Source = 0x00600000;
@@ -118,5 +173,22 @@ public sealed class M68040AcceleratedMovemTests
         }
 
         public void CompleteJitZeroWaitWrite(uint address, int count) { }
+    }
+
+    private sealed class FaultMovemBus(int rangeMode) : MovemBus(rangeMode), IM68kPhysicalAddressMap
+    {
+        public uint? RejectAddress { get; set; }
+        public List<(uint Address, int Width)> Rejected { get; } = [];
+
+        public bool IsCpuPhysicalAddressMapped(uint address, int count, M68kBusAccessKind kind)
+        {
+            if (kind != M68kBusAccessKind.CpuDataRead || RejectAddress is not uint rejected ||
+                unchecked(rejected - address) >= (uint)count)
+                return true;
+
+            RejectAddress = null;
+            Rejected.Add((address, count));
+            return false;
+        }
     }
 }

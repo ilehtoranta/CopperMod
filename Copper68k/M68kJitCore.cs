@@ -152,6 +152,7 @@ namespace Copper68k
         private readonly int _m68000DirectZeroWaitBankMask;
         private readonly M68kJitHostAdapter? _amigaBus;
         private readonly IM68kPhysicalAddressMap? _physicalAddressMap;
+        private readonly bool _hasStablePhysicalMapping;
         private readonly IM68kCore _fallback;
         private readonly IM68kJitFallbackFetchSynchronization? _fallbackFetchSynchronization;
         private readonly IM68000PipelineStateTransfer? _fallbackPipelineStateTransfer;
@@ -757,6 +758,10 @@ namespace Copper68k
                     options.CpuModel == M68kJitCpuModel.M68040,
                     options.CpuModel == M68kJitCpuModel.M68000);
             _physicalAddressMap = bus as IM68kPhysicalAddressMap;
+            // A map without this contract can reject the next transfer.
+            // Speculative checks must leave that rejection for its actual bus cycle.
+            _hasStablePhysicalMapping =
+                _physicalAddressMap is null or IM68kStablePhysicalAddressMap or IM68kFixedPhysicalAddressMap;
             _readPhysicalLongForM68040Mmu = ReadPhysicalLongForM68040Mmu;
             _cpuModel = options.CpuModel;
             _cacheFlushOnlyInvalidation = options.CacheFlushOnlyInvalidation;
@@ -764,7 +769,7 @@ namespace Copper68k
             _uncachedFastRamTraces = options.EnableUncachedFastRamTraces && options.EnableV2 &&
                 _directRamBus == null && bus is IM68kCodeReader;
             _canPromoteFastRamLoops = _cpuModel == M68kJitCpuModel.M68040 && options.EnableV2BusAccess &&
-                _uncachedFastRamTraces && _fastMemoryBus?.CanBindUnwatchedFastRam == true;
+                _uncachedFastRamTraces && _hasStablePhysicalMapping && _fastMemoryBus?.CanBindUnwatchedFastRam == true;
             _minimalCycleTiming = options.MinimalCycleTiming;
             _v2Enabled = options.EnableV2;
             _v2Tier3Enabled = options.EnableV2Tier3;
@@ -8705,9 +8710,13 @@ namespace Copper68k
             }
 
             context.EmitStoreState(recordLazyWriteback: false);
+            if (context.ReportM68040MemoryFaults)
+                il.BeginExceptionBlock();
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Call, PullLongMethod);
             il.Emit(OpCodes.Stloc, target);
+            if (context.ReportM68040MemoryFaults)
+                EmitV2MemoryFaultWriteback(il, context, flushState: false);
             context.EmitReloadState();
             il.MarkLabel(stackResolved);
             context.EmitSetProgramCounter(target);
@@ -12991,7 +13000,7 @@ namespace Copper68k
             if (_cpuModel != M68kJitCpuModel.M68040 ||
                 _m68040Move16CopyStrategy == M68040Move16CopyStrategy.Fallback ||
                 !State.M68040Mmu.DirectIdentityAccessEnabled ||
-                _physicalAddressMap is not (null or IM68kStablePhysicalAddressMap or IM68kFixedPhysicalAddressMap) ||
+                !_hasStablePhysicalMapping ||
                 !TryResolveM68040DirectRam(sourcePhysical, 16, out var sourceMemory, out var sourceOffset, out var sourceKind) ||
                 !TryResolveM68040DirectRam(destinationPhysical, 16, out var destinationMemory, out var destinationOffset, out var destinationKind) ||
                 !IsM68040PhysicalAddressMapped(sourcePhysical, 16, M68kBusAccessKind.CpuDataRead) ||
@@ -13823,7 +13832,8 @@ namespace Copper68k
 
         private bool TryLoadZeroWaitMovemLong(M68kDecodedEa ea, ushort registerMask)
         {
-            if (_fastMemoryBus == null || !State.M68040Mmu.DirectIdentityAccessEnabled || registerMask == 0 ||
+            if (_fastMemoryBus == null || !_hasStablePhysicalMapping ||
+                !State.M68040Mmu.DirectIdentityAccessEnabled || registerMask == 0 ||
                 ea.Kind is not (M68kJitEaKind.AddressIndirect or M68kJitEaKind.AddressPostincrement))
                 return false;
 
@@ -13831,9 +13841,9 @@ namespace Copper68k
             var bytes = transferred * 4;
             var address = State.A[ea.Register];
             if ((address & 1) != 0 || (ulong)address + (uint)bytes > 0x1_0000_0000UL ||
-                !IsM68040PhysicalAddressMapped(address, bytes, M68kBusAccessKind.CpuDataRead) ||
                 !_fastMemoryBus.TryGetJitZeroWaitReadMemory(address, bytes, out var memory, out var offset, out _) ||
-                memory == null || offset < 0 || offset > memory.Length - bytes)
+                memory == null || offset < 0 || offset > memory.Length - bytes ||
+                !IsM68040PhysicalAddressMapped(address, bytes, M68kBusAccessKind.CpuDataRead))
             {
                 return false;
             }
@@ -15040,7 +15050,7 @@ namespace Copper68k
         private bool TryReadUncachedLeafReturn(uint target, uint stack, out uint returnAddress)
         {
             returnAddress = 0;
-            if (InstructionCacheEnabled || _fastMemoryBus == null || _jitBus == null ||
+            if (InstructionCacheEnabled || _fastMemoryBus == null || _jitBus == null || !_hasStablePhysicalMapping ||
                 (target & 1) != 0 || !State.M68040Mmu.DirectIdentityAccessEnabled ||
                 !_jitBus.IsJitCodeAddress(target, 2, M68kBusAccessKind.CpuInstructionFetch) ||
                 !IsM68040PhysicalAddressMapped(target, 2, M68kBusAccessKind.CpuInstructionFetch) ||
@@ -15057,10 +15067,10 @@ namespace Copper68k
         {
             var address = unchecked(stackPointer - 4);
             if ((address & 1) != 0 || address > uint.MaxValue - 3 || _fastMemoryBus == null ||
-                !State.M68040Mmu.DirectIdentityAccessEnabled ||
-                !IsM68040PhysicalAddressMapped(address, 4, M68kBusAccessKind.CpuDataWrite) ||
+                !_hasStablePhysicalMapping || !State.M68040Mmu.DirectIdentityAccessEnabled ||
                 !_fastMemoryBus.TryGetJitZeroWaitWriteMemory(address, 4, out var memory, out var offset, out _) ||
-                memory == null || offset < 0 || offset > memory.Length - 4)
+                memory == null || offset < 0 || offset > memory.Length - 4 ||
+                !IsM68040PhysicalAddressMapped(address, 4, M68kBusAccessKind.CpuDataWrite))
                 return false;
 
             WriteDirectRamLong(memory, offset, value);
@@ -15072,7 +15082,7 @@ namespace Copper68k
         {
             value = 0;
             return (address & 1) == 0 && address <= uint.MaxValue - 3 && _fastMemoryBus != null &&
-                State.M68040Mmu.DirectIdentityAccessEnabled &&
+                _hasStablePhysicalMapping && State.M68040Mmu.DirectIdentityAccessEnabled &&
                 IsM68040PhysicalAddressMapped(address, 4, M68kBusAccessKind.CpuDataRead) &&
                 _fastMemoryBus.TryReadJitZeroWaitMemory(address, M68kOperandSize.Long, out value);
         }
