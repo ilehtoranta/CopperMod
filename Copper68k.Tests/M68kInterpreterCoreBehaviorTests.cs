@@ -842,6 +842,33 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		Assert.Equal(0x21FCu, cpu.State.A[1]);
 		Assert.True(cpu.State.GetFlag(M68kCpuState.Negative));
 	}
+
+	[Theory]
+	[InlineData(0)]
+	[InlineData(1)]
+	[InlineData(2)]
+	public void DisplacedMuluReadsOperandBeforeSuccessorRefill(int dispatch)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = 0x1006,
+			DelayedInstructionFetchCycles = 12
+		};
+		Write(bus.Memory, 0x1000, Words(0x4E71, 0xC6E8, 0x0004, 0x4E71, 0x4E71));
+		Write(bus.Memory, 0x2004, Words(0x0003));
+		using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+		cpu.Reset(0x1000, 0x8000);
+		cpu.State.A[0] = 0x2000;
+		cpu.State.D[3] = 2;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		Assert.Equal(new uint[] { 0x1004, 0x1006, 0x2004, 0x1008 },
+			bus.CpuBusPhases.Select(phase => phase.Address));
+		Assert.Equal(6u, cpu.State.D[3]);
+	}
 	[Theory]
 	[InlineData(0, 0x1039)]
 	[InlineData(1, 0x1039)]

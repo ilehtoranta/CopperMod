@@ -12041,11 +12041,17 @@ namespace Copper68k
                     return true;
                 }
 
-                var sourceEa = ResolveEa(
-                    mode,
-                    eaReg,
-                    M68kOperandSize.Word,
-                    completeWordPostIncrementBeforeRead: true);
+                var timedDisplacement = mode == 5 && _m68000BusCycleTiming is not null &&
+                    !UsesFormatWordExceptionFrames;
+                var sourceEa = timedDisplacement
+                    ? ResolveEaWithoutPrefetchTopUp(mode, eaReg, M68kOperandSize.Word)
+                    : ResolveEa(mode, eaReg, M68kOperandSize.Word, completeWordPostIncrementBeforeRead: true);
+                if (timedDisplacement && _prefetchCount == 0)
+                {
+                    // Consuming the displacement fetches the next opcode.
+                    // Refill the remaining slot after reading the operand.
+                    PrefetchFallthroughBeforeMemoryWriteback();
+                }
                 if (!sourceEa.IsRegister)
                 {
                     AddInstructionCyclesFromBase(_instructionCycleFloor, 4);
