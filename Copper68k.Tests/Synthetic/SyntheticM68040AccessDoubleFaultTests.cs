@@ -715,6 +715,90 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     }
 
     [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public void CachedTraceRaisesTimedFetchFaultBeforeItsFirstLongMove(bool v2, bool memorySource, bool vectorFault)
+    {
+        const uint instruction = 0x2000;
+        const uint stack = 0x4700;
+        const uint data = 0x4200;
+        const uint expected = 0x12345678;
+        uint nextPc = instruction + (memorySource ? 2u : 6u);
+        var memory = new FaultBus();
+        memory.Initialize(instruction, memorySource ? 0x2010u : 0x203cu, 2); // MOVE.L (A0) or immediate,D0
+        memory.Initialize(data, expected, 4);
+        if (!memorySource)
+            memory.Initialize(instruction + 2, expected, 4);
+        memory.Initialize(nextPc, memorySource ? 0x60fcu : 0x60f8u, 2); // BRA.S $2000
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(Handler, 0x4e73, 2); // RTE
+        var bus = new ImmutableCodeBus(memory, nextPc + 2);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: v2);
+        cpu.Reset(instruction, stack);
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.A[0] = data;
+        for (int n = 0; n < 150; n++)
+            Assert.Equal(2, cpu.ExecuteInstructions(2, cpu.State.Cycles + 1000, new Boundary()));
+        Assert.True(cpu.Counters.TraceHits > 0);
+        Assert.Equal(v2, cpu.Counters.V2TraceHits > 0);
+
+        cpu.ResetForBenchmark(instruction, stack); // Keep the trace, clear the CPU cache.
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.A[0] = data;
+        memory.Accesses.Clear();
+        memory.Arm(instruction, M68kBusAccessKind.CpuInstructionFetch);
+        if (vectorFault)
+            memory.Arm(10, M68kBusAccessKind.CpuDataRead);
+        Assert.Equal(0, cpu.ExecuteInstructions(2, cpu.State.Cycles + 1000, new RefusingInstructionBoundary()));
+        Assert.Empty(memory.Rejected);
+        Assert.Empty(memory.Accesses);
+
+        var sequence = cpu.State.ExceptionSequence;
+        var boundary = new Boundary(() => cpu.State.ExceptionSequence == sequence, singleBatch: true);
+        Assert.Equal(1, cpu.ExecuteInstructions(2, cpu.State.Cycles + 1000, boundary));
+        Assert.Equal(1, boundary.Instructions);
+        Assert.Equal(0, cpu.Counters.FallbackInstructions);
+        if (v2)
+        {
+            Assert.Equal(memorySource ? 1 : 0, boundary.BusBatchInstructions);
+            Assert.Equal(memorySource ? 0 : 1, boundary.PureBatchInstructions);
+        }
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0u, cpu.State.D[0]);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(stack - 60, frame);
+        Assert.Equal(instruction, memory.Peek(frame + 2, 4));
+        Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
+        Assert.Equal(0x0146u, memory.Peek(frame + 12, 2));
+        Assert.Equal(instruction, memory.Peek(frame + 20, 4));
+        Assert.Equal(vectorFault ? 2 : 1, memory.Rejected.Count);
+        var fetch = memory.Rejected[0];
+        Assert.Equal((instruction, 2, M68kBusAccessKind.CpuInstructionFetch), (fetch.Address, fetch.Width, fetch.Kind));
+        Assert.DoesNotContain(memory.Accesses, access => unchecked(access.Address - instruction) < 8 || access.Address == data);
+        Assert.Equal(vectorFault, cpu.State.Halted);
+        if (vectorFault)
+        {
+            var vector = memory.Rejected[1];
+            Assert.Equal((8u, 4, M68kBusAccessKind.CpuDataRead), (vector.Address, vector.Width, vector.Kind));
+            Assert.DoesNotContain(memory.Accesses, access => access.Address == Handler);
+            return;
+        }
+
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        Execute(cpu); // RTE
+        Assert.Equal(instruction, cpu.State.ProgramCounter);
+        Execute(cpu);
+        Assert.Equal(nextPc, cpu.State.ProgramCounter);
+        Assert.Equal(expected, cpu.State.D[0]);
+    }
+
+    [Theory]
     [InlineData("interpreter", false, 4)]
     [InlineData("interpreter", true, 4)]
     [InlineData("classic", false, 4)]
@@ -1434,14 +1518,30 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         public void WriteLong(uint address, uint value, ref long cycle, M68kBusAccessKind kind) => memory.WriteLong(address, value, ref cycle, kind);
     }
 
-    private sealed class Boundary(Func<bool>? shouldContinue = null) : IM68kBusAccessTraceBatchBoundary, IM68kPureCpuTraceBatchBoundary
+    private sealed class RefusingInstructionBoundary : IM68kInstructionBoundary
+    {
+        public bool BeforeInstruction() => false;
+        public void AfterInstruction(long previousCycle, long currentCycle) => throw new InvalidOperationException();
+    }
+
+    private sealed class Boundary(Func<bool>? shouldContinue = null, bool singleBatch = false) : IM68kBusAccessTraceBatchBoundary, IM68kPureCpuTraceBatchBoundary
     {
         public int Instructions { get; private set; }
+        public int BusBatchInstructions { get; private set; }
+        public int PureBatchInstructions { get; private set; }
         public bool BeforeInstruction() => shouldContinue?.Invoke() ?? true;
         public void AfterInstruction(long previousCycle, long currentCycle) => Instructions++;
-        public bool TryBeginBusAccessTraceBatch(M68kCpuState state, long target, out long batchTarget) { batchTarget = target; return true; }
-        public void AfterBusAccessTraceBatch(long previous, long current, int count) => Instructions += count;
-        public bool TryBeginPureCpuTraceBatch(M68kCpuState state, long target, out long batchTarget) { batchTarget = target; return true; }
-        public void AfterPureCpuTraceBatch(long previous, long current, int count) => Instructions += count;
+        public bool TryBeginBusAccessTraceBatch(M68kCpuState state, long target, out long batchTarget) { batchTarget = target; return !singleBatch || (shouldContinue?.Invoke() ?? true); }
+        public void AfterBusAccessTraceBatch(long previous, long current, int count)
+        {
+            BusBatchInstructions += count;
+            Instructions += count;
+        }
+        public bool TryBeginPureCpuTraceBatch(M68kCpuState state, long target, out long batchTarget) { batchTarget = target; return !singleBatch || (shouldContinue?.Invoke() ?? true); }
+        public void AfterPureCpuTraceBatch(long previous, long current, int count)
+        {
+            PureBatchInstructions += count;
+            Instructions += count;
+        }
     }
 }

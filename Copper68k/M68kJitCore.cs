@@ -1202,10 +1202,7 @@ namespace Copper68k
             if (_cpuModel == M68kJitCpuModel.M68040 && State.ProgramCounter != pc)
                 return 0;
 
-            // A cached trace retains its dispatch check. A cold lookup
-            // leaves a dynamic rejection for the timed fetch.
-            bool checkDynamicDispatch = !_hasStablePhysicalMapping && _traces.ContainsKey(pc);
-            if (!CanUseJitForCacheState(pc, out var addressEligibilityChecked, checkDynamicDispatch))
+            if (!CanUseJitForCacheState(pc, out var addressEligibilityChecked))
             {
                 _pendingFallbackReason = M68kJitFallbackReason.CacheState;
                 return 0;
@@ -1416,6 +1413,13 @@ namespace Copper68k
                 _guardedBatchMustExit)
             {
                 return null;
+            }
+
+            if (State.Cycles < batchTargetCycle && TryGetCompiledFetchFault(trace.Root, out var fetchFault))
+            {
+                DeliverM68040CompiledMmuFault(fetchFault, trace.Root);
+                batchBoundary.AfterPureCpuTraceBatch(previousCycle, State.Cycles, 1);
+                return 1;
             }
 
             _counters.TraceHits++;
@@ -2185,6 +2189,13 @@ namespace Copper68k
                 return null;
             }
 
+            if (State.Cycles < batchTargetCycle && TryGetCompiledFetchFault(trace.Root, out var fetchFault))
+            {
+                DeliverM68040CompiledMmuFault(fetchFault, trace.Root);
+                batchBoundary.AfterBusAccessTraceBatch(previousCycle, State.Cycles, 1);
+                return 1;
+            }
+
             _counters.TraceHits++;
             _counters.V2TraceHits++;
             var executed = ExecuteV2BusAccessTraceBatchChain(
@@ -2466,6 +2477,13 @@ namespace Copper68k
                 return null;
             }
 
+            if (State.Cycles < batchTargetCycle && TryGetCompiledFetchFault(trace.Root, out var fetchFault))
+            {
+                DeliverM68040CompiledMmuFault(fetchFault, trace.Root);
+                batchBoundary.AfterPureCpuTraceBatch(previousCycle, State.Cycles, 1);
+                return 1;
+            }
+
             _counters.TraceHits++;
             _fallbackFetchSynchronized = false;
             var executed = pureCompiled(this, maxInstructions, batchTargetCycle, boundary);
@@ -2672,6 +2690,23 @@ namespace Copper68k
             {
                 _counters.M68040FpuBsunSlowPathExits++;
             }
+        }
+
+        private bool TryGetCompiledFetchFault(uint pc, out M68040MmuFault fault)
+        {
+            fault = default;
+            // Query dynamic mapping only once this trace is allowed to run.
+            // A rejection here is the fault of the opcode fetch that the JIT replaced.
+            if (_hasStablePhysicalMapping || _cpuModel != M68kJitCpuModel.M68040 ||
+                State.ProgramCounter != pc || State.Halted || State.Stopped ||
+                TryTranslateM68040Address(pc, M68kBusAccessKind.CpuInstructionFetch,
+                    write: false, byteCount: 2, out _, out fault))
+            {
+                return false;
+            }
+
+            fault = fault with { StackedProgramCounter = pc, ByteCount = 2 };
+            return true;
         }
 
         private bool HandleM68040CompiledMmuFault(M68040MmuFault fault, IM68kInstructionBoundary boundary)
@@ -2952,10 +2987,10 @@ namespace Copper68k
         }
 
         private bool TryProbeInstructionAddress(
-            uint logicalAddress, out uint physicalAddress, bool checkDynamicMapping = false)
+            uint logicalAddress, out uint physicalAddress)
             => TryTranslateM68040Address(
                 logicalAddress, M68kBusAccessKind.CpuInstructionFetch, write: false, byteCount: 2,
-                out physicalAddress, out _, checkPhysicalMapping: _hasStablePhysicalMapping || checkDynamicMapping);
+                out physicalAddress, out _, checkPhysicalMapping: _hasStablePhysicalMapping);
 
         private bool TryTranslateM68040Address(
             uint logicalAddress,
@@ -4392,6 +4427,7 @@ namespace Copper68k
                 il.Emit(OpCodes.Ldc_I4, (int)GetClassicM68000Microsequence(in instruction).Kind);
                 il.Emit(OpCodes.Ldc_I4, instruction.ExtensionCount);
                 il.Emit(OpCodes.Ldc_I4, instruction.Extension0);
+                il.Emit(emitBoundaryCalls && i == 0 ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
                 il.Emit(OpCodes.Call, begin);
                 il.Emit(OpCodes.Brfalse, returnLabels[i]);
 
@@ -10909,13 +10945,19 @@ namespace Copper68k
             uint nextProgramCounter,
             M68000CompiledMicrosequenceKind microsequenceKind,
             int extensionCount,
-            ushort expectedExtension0)
+            ushort expectedExtension0,
+            bool checkEntryFetch)
         {
             programCounter = Normalize(programCounter);
             _compiledInstructionPreviousCycle = State.Cycles;
             if (State.ProgramCounter != programCounter)
             {
                 return false;
+            }
+
+            if (checkEntryFetch && TryGetCompiledFetchFault(programCounter, out var fetchFault))
+            {
+                throw new M68040MmuFaultException(fetchFault) { CompiledInstructionsBeforeFault = 0 };
             }
 
             var cycle = State.Cycles;
@@ -16285,8 +16327,7 @@ namespace Copper68k
         private bool CanUseJitForCacheState(uint root)
             => CanUseJitForCacheState(root, out _);
 
-        private bool CanUseJitForCacheState(
-            uint root, out bool addressEligibilityChecked, bool checkDynamicMapping = false)
+        private bool CanUseJitForCacheState(uint root, out bool addressEligibilityChecked)
         {
             addressEligibilityChecked = false;
             if (_cpuModel != M68kJitCpuModel.M68040)
@@ -16295,7 +16336,7 @@ namespace Copper68k
             }
 
             if (_amigaBus == null ||
-                !TryProbeInstructionAddress(root, out var physical, checkDynamicMapping))
+                !TryProbeInstructionAddress(root, out var physical))
             {
                 return false;
             }

@@ -2692,7 +2692,9 @@ namespace Copper68k
             if (fault.TranslationFault || fault.ByteCount is not (1 or 2 or 4))
                 return false;
 
-            if (fault.AccessKind == M68kBusAccessKind.CpuDataRead && !fault.Write)
+            if (fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch)
+                fault = fault with { StackedProgramCounter = fault.LogicalAddress };
+            else if (fault.AccessKind == M68kBusAccessKind.CpuDataRead && !fault.Write)
                 fault = fault with { StackedProgramCounter = instructionPc, UnbufferedOperandRead = true };
             else if (TryCompleteFaultedIntegerWrite(fault))
                 fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedNormalWrite = true };
