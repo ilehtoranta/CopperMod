@@ -1781,6 +1781,7 @@ namespace Copper68k
         private readonly PhysicalMapRange _dataReadMapRange;
         private readonly PhysicalMapRange _dataWriteMapRange;
         private readonly bool _allPhysicalAddressesMapped;
+        private readonly bool _isM68060;
         private readonly Func<uint, uint> _readPhysicalLong;
         private readonly Action<uint, uint> _writePhysicalLong;
         private long _translationCycle;
@@ -1824,6 +1825,7 @@ namespace Copper68k
             _state = state ?? throw new ArgumentNullException(nameof(state));
             _mmu = state.M68040Mmu;
             IsM68040 = model == M68kAcceleratorModel.M68040;
+            _isM68060 = model == M68kAcceleratorModel.M68060;
             _readPhysicalLong = ReadPhysicalLong;
             _writePhysicalLong = WritePhysicalLong;
         }
@@ -1837,7 +1839,11 @@ namespace Copper68k
         internal bool CanUseDirectIdentityAccess(uint address, int byteCount)
             => _allPhysicalAddressesMapped &&
                 _mmu.DirectIdentityAccessEnabled &&
-                (uint)(byteCount - 1) <= uint.MaxValue - address;
+                (uint)(byteCount - 1) <= uint.MaxValue - address &&
+                (byteCount != 4 || !NeedsLongwordFragments(address));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool NeedsLongwordFragments(uint address) => (address & 3) != 0 && _isM68060;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public byte ReadByte(uint address, ref long cycle, M68kBusAccessKind accessKind)
@@ -1854,6 +1860,8 @@ namespace Copper68k
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public uint ReadLong(uint address, ref long cycle, M68kBusAccessKind accessKind)
         {
+            if (NeedsLongwordFragments(address) && accessKind == M68kBusAccessKind.CpuDataRead)
+                return TransferMisalignedLongword(address, accessKind, false, 0, ref cycle);
             if (CrossesPage(address, 4))
                 return TransferSplitOperand(address, 4, accessKind, false, 0, ref cycle);
             return _physicalBus.ReadLong(TranslateTimed(address, accessKind, false, 4, ref cycle), ref cycle, accessKind);
@@ -1877,6 +1885,11 @@ namespace Copper68k
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void WriteLong(uint address, uint value, ref long cycle, M68kBusAccessKind accessKind)
         {
+            if (NeedsLongwordFragments(address) && accessKind == M68kBusAccessKind.CpuDataWrite)
+            {
+                TransferMisalignedLongword(address, accessKind, true, value, ref cycle);
+                return;
+            }
             if (CrossesPage(address, 4))
             {
                 TransferSplitOperand(address, 4, accessKind, true, value, ref cycle);
@@ -1901,6 +1914,21 @@ namespace Copper68k
             };
         }
 
+        private uint TransferMisalignedLongword(uint address, M68kBusAccessKind kind,
+            bool write, uint value, ref long cycle, byte? movesFunctionCode = null)
+        {
+            // MC68060UM 7.6: an external misaligned longword uses two
+            // aligned words or byte/word/byte, even within one page.
+            try
+            {
+                return TransferByteAndWordFragments(address, 4, kind, write, value, ref cycle, movesFunctionCode, lockedRead: false);
+            }
+            catch (M68040MmuFaultException ex)
+            {
+                throw WithSplitOperand(ex, address, 4, write ? value : null);
+            }
+        }
+
         private uint TransferSplitOperand(uint address, int byteCount, M68kBusAccessKind kind,
             bool write, uint value, ref long cycle, byte? movesFunctionCode = null, bool lockedRead = false)
         {
@@ -1912,10 +1940,10 @@ namespace Copper68k
                 // MC68040UM 4.1: the first page's partial access repeats
                 // even for serialized pages.
                 if (IsM68040)
-                    TransferPageFragment(address, firstPageBytes, kind, write, value >> shift, ref cycle, movesFunctionCode, lockedRead);
-                uint high = TransferPageFragment(address, firstPageBytes, kind, write,
+                    TransferByteAndWordFragments(address, firstPageBytes, kind, write, value >> shift, ref cycle, movesFunctionCode, lockedRead);
+                uint high = TransferByteAndWordFragments(address, firstPageBytes, kind, write,
                     value >> shift, ref cycle, movesFunctionCode, lockedRead);
-                uint low = TransferPageFragment(unchecked(address + (uint)firstPageBytes), secondPageBytes,
+                uint low = TransferByteAndWordFragments(unchecked(address + (uint)firstPageBytes), secondPageBytes,
                     kind, write, value, ref cycle, movesFunctionCode, lockedRead);
                 return (high << shift) | low;
             }
@@ -1925,7 +1953,7 @@ namespace Copper68k
             }
         }
 
-        private uint TransferPageFragment(uint address, int bytes, M68kBusAccessKind kind,
+        private uint TransferByteAndWordFragments(uint address, int bytes, M68kBusAccessKind kind,
             bool write, uint value, ref long cycle, byte? movesFunctionCode, bool lockedRead)
         {
             uint result = 0;
@@ -1962,6 +1990,8 @@ namespace Copper68k
             // physical alternate spaces and bypass translation (MC68040UM 3.1).
             bool physicalSpace = (fc & 3) is 0 or 3;
             var kind = write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead;
+            if (size == M68kOperandSize.Long && NeedsLongwordFragments(address))
+                return TransferMisalignedLongword(address, kind, write, value, ref cycle, fc);
             if (!physicalSpace && CrossesPage(address, (uint)size))
                 return TransferSplitOperand(address, (int)size, kind, write, value, ref cycle, fc);
 
@@ -2129,7 +2159,7 @@ namespace Copper68k
 
         public bool TryReadFastLong(uint address, M68kBusAccessKind accessKind, out uint value)
         {
-            if (!_mmu.DirectIdentityAccessEnabled) { value = 0; return false; }
+            if (!_mmu.DirectIdentityAccessEnabled || NeedsLongwordFragments(address)) { value = 0; return false; }
             var physical = Translate(address, accessKind, write: false, byteCount: 4);
             if (_fastMemoryBus is not null && CanFastReadPhysical(physical))
             {
@@ -2166,7 +2196,7 @@ namespace Copper68k
 
         public bool TryWriteFastLong(uint address, uint value, M68kBusAccessKind accessKind)
         {
-            if (!_mmu.DirectIdentityAccessEnabled) return false;
+            if (!_mmu.DirectIdentityAccessEnabled || NeedsLongwordFragments(address)) return false;
             var physical = Translate(address, accessKind, write: true, byteCount: 4, writeValue: value);
             if (_fastMemoryBus is null || !CanFastWritePhysical(physical))
             {
