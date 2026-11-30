@@ -66,7 +66,8 @@ internal sealed class M68040MmuState
         if (BypassTranslation) return true;
         if (TryTransparent(address, kind, supervisor, out var transparent))
         {
-            if (write && (transparent & 4) != 0) return Fail(address, kind, write, 4, out fault);
+            if (write && (transparent & 4) != 0)
+                return Fail(address, kind, write, 4, out fault, 0x100 | M68040MmuFault.TransparentTranslationHit);
             return true;
         }
         if (!Enabled) return true;
@@ -149,7 +150,7 @@ internal sealed class M68040MmuState
 
     private static bool Fail(uint address, M68kBusAccessKind kind, bool write, uint status, out M68040MmuFault fault, uint reason = 0x100)
     { fault = new(address, kind, write, status, FaultReason: reason); return false; }
-    private bool TryTransparent(uint address, M68kBusAccessKind kind, bool supervisor, out uint attributes)
+    internal bool TryTransparent(uint address, M68kBusAccessKind kind, bool supervisor, out uint attributes)
     {
         var instruction = kind == M68kBusAccessKind.CpuInstructionFetch;
         var first = instruction ? _itt0 : _dtt0; var second = instruction ? _itt1 : _dtt1;

@@ -281,6 +281,161 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(false, false, false, 0x01450024u)]
+    [InlineData(false, true, false, 0x00c50014u)]
+    [InlineData(false, true, true, 0x00c50104u)]
+    [InlineData(true, false, false, 0x01450024u)]
+    [InlineData(true, true, false, 0x00c50014u)]
+    [InlineData(true, true, true, 0x00c50104u)]
+    public void Mc68060LongwordFaultReportsTransparentTranslation(
+        bool paged, bool write, bool writeProtected, uint expectedStatus)
+    {
+        const uint address = 0x01002000;
+        var bus = NewBus(write ? (ushort)0x2080 : (ushort)0x2010, 0x4e71);
+        using var cpu = Create(bus, M68kCpuModel.M68060, paged);
+        cpu.State.M68040Mmu.DataTransparentTranslation0 = 0x0100a000u | (writeProtected ? 4u : 0u);
+        cpu.State.A[0] = address;
+        if (!writeProtected)
+            bus.Arm(address, write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead);
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(writeProtected ? 0 : 1, bus.Rejected.Count);
+        Assert.DoesNotContain(bus.Accesses, access => access.Address == address);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(address, bus.Peek(frame + 8, 4));
+        Assert.Equal(expectedStatus, bus.Peek(frame + 12, 4));
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(false, 2)]
+    [InlineData(false, 4)]
+    [InlineData(true, 0)]
+    [InlineData(true, 2)]
+    [InlineData(true, 4)]
+    public void Mc68060DistinguishesOpcodeAndLongImmediateFetchFaults(bool paged, uint faultOffset)
+    {
+        const uint opcodeAddress = 0x1002;
+        uint opcodePhysical = paged ? 0xa002u : opcodeAddress;
+        var bus = NewBus(0x4e71, 0x4e71);
+        bus.Initialize(opcodePhysical, 0x203c, 2); // MOVE.L #$12345678,D0
+        bus.Initialize(opcodePhysical + 2, 0x12345678, 4);
+        bus.Initialize(paged ? 0xc000u : 0x6000u, 0x4e73, 2);
+        bus.Initialize(0x4404, 0xa001, 4);
+        bus.Initialize(0x4418, 0xc001, 4);
+        using var cpu = Create(bus, M68kCpuModel.M68060, paged, opcodeAddress);
+        cpu.State.M68040Mmu.InstructionTransparentTranslation0 = 0;
+        cpu.State.D[0] = 0x87654321;
+        bus.Arm(opcodePhysical + faultOffset, M68kBusAccessKind.CpuInstructionFetch);
+
+        cpu.ExecuteInstruction();
+
+        Assert.Single(bus.Rejected);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x87654321u, cpu.State.D[0]);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(opcodeAddress, bus.Peek(frame + 2, 4));
+        Assert.Equal(opcodeAddress, bus.Peek(frame + 8, 4));
+        Assert.Equal(faultOffset != 0 ? 0x09268020u : 0x01268020u, bus.Peek(frame + 12, 4));
+
+        cpu.ExecuteInstruction(); // RTE retries the opcode and extension.
+        Assert.Equal(opcodeAddress, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x12345678u, cpu.State.D[0]);
+    }
+
+    [Fact]
+    public void Mc68060PageFaultOnLongImmediateIdentifiesTheOpcode()
+    {
+        const uint opcodeAddress = 0x1ffe;
+        var bus = NewBus(0x4e71, 0x4e71);
+        bus.Initialize(0xaffc, 0x4e71203c, 4); // The immediate begins on the next page.
+        bus.Initialize(0x4404, 0xa001, 4);
+        bus.Initialize(0x4408, 0, 4);
+        bus.Initialize(0x4418, 0xc001, 4);
+        bus.Initialize(0xc000, 0x4e73, 2);
+        using var cpu = Create(bus, M68kCpuModel.M68060, true, opcodeAddress);
+        cpu.State.M68040Mmu.InstructionTransparentTranslation0 = 0;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Empty(bus.Rejected);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(opcodeAddress, bus.Peek(frame + 2, 4));
+        Assert.Equal(opcodeAddress, bus.Peek(frame + 8, 4));
+        Assert.Equal(0x09268400u, bus.Peek(frame + 12, 4));
+
+        bus.Initialize(0x4408, 0xb001, 4);
+        bus.Initialize(0xb000, 0x12345678, 4);
+        cpu.State.M68040Mmu.Flush();
+        cpu.ExecuteInstruction();
+        Assert.Equal(opcodeAddress, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x12345678u, cpu.State.D[0]);
+    }
+
+    [Theory]
+    [InlineData(0x7012, false)] // MOVEQ #$12,D0, followed by a faulting opcode.
+    [InlineData(0x7012, true)]
+    [InlineData(0x203c, false)] // MOVE.L #imm,D0, which needs the faulting word.
+    [InlineData(0x203c, true)]
+    [InlineData(0x6004, false)] // BRA.S, which discards the faulting word.
+    [InlineData(0x6004, true)]
+    public void Mc68060DeliversSpeculativeFetchFaultOnlyWhenWordIsNeeded(ushort opcode, bool batch)
+    {
+        var bus = NewBus(0x4e7b, 0x1002, new CodeFaultBus()); // MOVEC D1,CACR
+        bus.Initialize(0x1004, (uint)opcode << 16 | 0x1234, 4);
+        bus.Initialize(0x1008, 0x56784e71, 4);
+        using var cpu = Create(bus, M68kCpuModel.M68060, true);
+        var boundary = new PlanTierBatchBoundary();
+        cpu.State.D[1] = 0x8000;
+        ExecuteNextInstruction();
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        bus.Arm(0x1006, M68kBusAccessKind.CpuInstructionFetch);
+
+        ExecuteNextInstruction();
+
+        Assert.Single(bus.Rejected);
+        if (opcode == 0x7012)
+        {
+            Assert.Equal(0x12u, cpu.State.D[0]);
+            Assert.Equal(0x1006u, cpu.State.ProgramCounter);
+            ExecuteNextInstruction();
+        }
+        else if (opcode == 0x6004)
+        {
+            Assert.Equal(0x100au, cpu.State.ProgramCounter);
+            ExecuteNextInstruction();
+            Assert.Equal(0x100cu, cpu.State.ProgramCounter);
+            Assert.Single(bus.Rejected);
+            return;
+        }
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Single(bus.Rejected);
+        Assert.DoesNotContain(bus.Accesses, access => !access.Write && access.Address == 0x1006);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(opcode == 0x203c ? 0x1004u : 0x1006u, bus.Peek(frame + 2, 4));
+        Assert.Equal(opcode == 0x203c ? 0x1004u : 0x1006u, bus.Peek(frame + 8, 4));
+        Assert.Equal(opcode == 0x203c ? 0x09268024u : 0x01268024u, bus.Peek(frame + 12, 4));
+
+        void ExecuteNextInstruction()
+        {
+            if (batch)
+                Assert.Equal(1, ((IM68kBatchCore)cpu).ExecuteInstructions(1, null, boundary));
+            else
+                cpu.ExecuteInstruction();
+        }
+    }
+
+    [Theory]
     [InlineData(M68kCpuModel.M68040, false)]
     [InlineData(M68kCpuModel.M68040, true)]
     [InlineData(M68kCpuModel.M68060, false)]
@@ -338,9 +493,14 @@ public sealed class M68040M68060AccessErrorTests
         Assert.DoesNotContain(bus.Accesses, a => a.Address == 0x9000 || (a.Write && a.Address == 0xb000));
     }
 
-    private static FaultBus NewBus(ushort opcode, ushort following)
+    private sealed class CodeFaultBus : FaultBus, IM68kCodeReader
     {
-        var bus = new FaultBus();
+        public ushort ReadHostWord(uint address) => (ushort)Peek(address, 2);
+    }
+
+    private static FaultBus NewBus(ushort opcode, ushort following, FaultBus? recordingBus = null)
+    {
+        var bus = recordingBus ?? new FaultBus();
         bus.Initialize(0x1000, (uint)opcode << 16 | following, 4);
         bus.Initialize(0x1004, 0x4e714e71, 4);
         bus.Initialize(8, 0x6000, 4);
@@ -354,10 +514,10 @@ public sealed class M68040M68060AccessErrorTests
         return bus;
     }
 
-    private static IM68kCore Create(FaultBus bus, M68kCpuModel model, bool paged)
+    private static IM68kCore Create(FaultBus bus, M68kCpuModel model, bool paged, uint pc = 0x1000)
     {
         var cpu = M68kCoreFactory.Default.Create(model, bus);
-        cpu.Reset(0x1000, 0x8000);
+        cpu.Reset(pc, 0x8000);
         if (paged)
         {
             cpu.State.M68040Mmu.SupervisorRootPointer = 0x4000;

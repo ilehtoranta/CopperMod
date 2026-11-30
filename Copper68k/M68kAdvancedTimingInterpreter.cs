@@ -4120,6 +4120,7 @@ namespace Copper68k
         private bool _synchronize0;
         private bool _synchronize1;
         private bool _synchronize2;
+        private M68040MmuFaultException? _deferredFault;
 
         internal int Count { get; private set; }
 
@@ -4131,7 +4132,14 @@ namespace Copper68k
         {
             Count = 0;
             NextAddress = nextAddress;
+            _deferredFault = null;
         }
+
+        internal M68040MmuFaultException? DeferredFaultAt(uint address)
+            => address == NextAddress ? _deferredFault : null;
+
+        internal void DeferFault(M68040MmuFaultException fault)
+            => _deferredFault = fault;
 
         internal bool Contains(uint address)
             => Count != 0 && _address0 == address;
@@ -18904,7 +18912,6 @@ namespace Copper68k
             if (!_instructionPipe.TryConsumeHead(address, out var value, out var requiresSynchronization) &&
                 !_instructionPipe.TryConsume(address, out value, out requiresSynchronization))
             {
-                _instructionPipe.Reset(address);
                 if ((address & 1) != 0)
                 {
                     throw new InvalidOperationException("Unable to consume the MC68020/030 instruction pipe head.");
@@ -18912,7 +18919,18 @@ namespace Copper68k
 
                 // This demand fetch retires immediately. Keep the empty pipe's
                 // next address without storing and consuming a prefetched word.
-                value = _timedBus.ReadInstructionFetchWordHot(address, out _, out requiresSynchronization);
+                try
+                {
+                    if (_instructionPipe.DeferredFaultAt(address) is { } deferred)
+                        throw deferred;
+                    _instructionPipe.Reset(address);
+                    value = _timedBus.ReadInstructionFetchWordHot(address, out _, out requiresSynchronization);
+                }
+                catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68060 &&
+                    address != ExecutionBoundaryProgramCounter)
+                {
+                    throw new M68040MmuFaultException(ex.Fault with { InstructionExtension = true });
+                }
                 _instructionPipe.Reset(unchecked(address + 2u));
             }
 
@@ -18961,10 +18979,27 @@ namespace Copper68k
                     break;
                 }
 
-                if (!AppendInstructionPipeWord(_instructionPipe.NextAddress))
+                if (!TryPrefetchInstructionPipeWord(_instructionPipe.NextAddress))
                 {
                     break;
                 }
+            }
+        }
+
+        private bool TryPrefetchInstructionPipeWord(uint address)
+        {
+            if (_instructionPipe.DeferredFaultAt(address) is not null)
+                return false;
+            try
+            {
+                return AppendInstructionPipeWord(address);
+            }
+            catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68060)
+            {
+                // Retain the failed fetch at the tail without advancing it.
+                // A demand consumes its fault and a taken branch discards it.
+                _instructionPipe.DeferFault(ex);
+                return false;
             }
         }
 
@@ -19746,6 +19781,8 @@ namespace Copper68k
                 return false;
             }
 
+            if (_instructionPipe.DeferredFaultAt(address) is { } deferred)
+                throw deferred;
             _instructionPipe.Reset(address);
             AppendInstructionPipeWord(address);
             if (CanReadAheadInstructionWords())

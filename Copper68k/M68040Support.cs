@@ -1635,8 +1635,10 @@ namespace Copper68k
         bool TranslationFault = false,
         bool MisalignedPageFault = false,
         (uint Address, int ByteCount)? SplitOperand = null,
-        bool Locked = false)
+        bool Locked = false,
+        bool InstructionExtension = false)
     {
+        internal const uint TransparentTranslationHit = 0x04; // MC68060 FSLW TTR.
         internal uint OperandAddress => SplitOperand?.Address ?? LogicalAddress;
         internal int OperandByteCount => SplitOperand?.ByteCount ?? ByteCount;
     }
@@ -2112,7 +2114,8 @@ namespace Copper68k
             {
                 if (!IsPhysicalAddressMapped(physical, byteCount, accessKind))
                 {
-                    return ThrowPhysicalAddressFault(address, accessKind, write, byteCount, writeValue, supervisor);
+                    bool transparent = _mmu.TryTransparent(address, translationKind, supervisor, out _);
+                    return ThrowPhysicalAddressFault(address, accessKind, write, byteCount, writeValue, supervisor, transparent);
                 }
 
                 return physical;
@@ -2129,10 +2132,11 @@ namespace Copper68k
             bool write,
             int byteCount,
             uint? writeValue,
-            bool? supervisor = null)
+            bool? supervisor = null,
+            bool transparent = false)
         {
             var fault = CreatePhysicalAddressFault(address, accessKind, write,
-                supervisor ?? ((_state.StatusRegister & M68kCpuState.Supervisor) != 0)) with
+                supervisor ?? ((_state.StatusRegister & M68kCpuState.Supervisor) != 0), transparent) with
                 { ByteCount = byteCount, WriteValue = writeValue };
             // The existing integer fallback writes predecrement longs as two
             // descending words. Preserve its transfers, while describing the
@@ -2261,12 +2265,14 @@ namespace Copper68k
             uint logicalAddress,
             M68kBusAccessKind accessKind,
             bool write,
-            bool supervisor)
+            bool supervisor,
+            bool transparent)
         {
             var status = 0x0000_0010u |
                 (write ? 0x0000_0100u : 0) |
                 (supervisor ? 0x0000_0200u : 0);
-            return new M68040MmuFault(logicalAddress, accessKind, write, status, FaultReason: write ? 0x10u : 0x20u);
+            var reason = (write ? 0x10u : 0x20u) | (transparent ? M68040MmuFault.TransparentTranslationHit : 0);
+            return new M68040MmuFault(logicalAddress, accessKind, write, status, FaultReason: reason);
         }
 
         private M68040MmuFault WithStackedProgramCounter(
@@ -2506,7 +2512,8 @@ namespace Copper68k
         {
             // The prefetch bus address may cover an extension or the other
             // half of an aligned long. Restart the executing instruction.
-            if (!State.M68040Mmu.Enabled && fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch)
+            if (fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch &&
+                (_profile.Model == M68kAcceleratorModel.M68060 || !State.M68040Mmu.Enabled))
                 fault = fault with { StackedProgramCounter = ExecutionBoundaryProgramCounter };
             else if (_profile.Model == M68kAcceleratorModel.M68040 && fault.CompletedMove16Line.HasValue &&
                 fault.Write && fault.AccessKind == M68kBusAccessKind.CpuDataWrite &&

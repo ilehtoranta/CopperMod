@@ -408,15 +408,17 @@ namespace Copper68k
                 size = 3;
                 transfer |= 8; // TT=1 identifies MOVE16.
             }
-            var operandAddress = fault.OperandAddress;
-            bool laterTransfer = !instruction && operandAddress != fault.LogicalAddress;
+            var faultAddress = instruction ? pc : fault.OperandAddress;
+            // With IO set, MA distinguishes a demanded extension word from
+            // the opcode. The address and restart PC both identify the opcode.
+            bool ma = instruction ? fault.InstructionExtension : faultAddress != fault.LogicalAddress;
             var access = fault.Locked ? 3u : fault.Write ? 1u : 2u;
-            var fslw = fault.FaultReason | (instruction ? 0x8000u : 0u) | (laterTransfer ? 0x08000000u : 0u) |
+            var fslw = fault.FaultReason | (instruction ? 0x8000u : 0u) | (ma ? 0x08000000u : 0u) |
                 (fault.Locked ? 0x02000000u : 0u) |
                 (access << 23) | (size << 21) | (transfer << 16);
             try
             {
-                PushLong(fslw); PushLong(operandAddress); PushWord(0x4008); PushLong(pc); PushWord(sr);
+                PushLong(fslw); PushLong(faultAddress); PushWord(0x4008); PushLong(pc); PushWord(sr);
                 State.ProgramCounter = ReadLong(State.VectorBaseRegister + 8);
                 DiscardInstructionPrefetch(); CompleteTiming(M68kInstructionTimingKey.IllegalInstruction);
             }
