@@ -296,6 +296,90 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(M68kCpuModel.M68040, 0x0e98, false, false)]
+    [InlineData(M68kCpuModel.M68040, 0x0ea0, false, false)]
+    [InlineData(M68kCpuModel.M68040, 0x0e98, true, false)]
+    [InlineData(M68kCpuModel.M68040, 0x0ea0, true, false)]
+    [InlineData(M68kCpuModel.M68040, 0x0e98, false, true)]
+    [InlineData(M68kCpuModel.M68040, 0x0ea0, false, true)]
+    [InlineData(M68kCpuModel.M68040, 0x0e98, true, true)]
+    [InlineData(M68kCpuModel.M68040, 0x0ea0, true, true)]
+    [InlineData(M68kCpuModel.M68060, 0x0e98, false, false)]
+    [InlineData(M68kCpuModel.M68060, 0x0ea0, false, false)]
+    [InlineData(M68kCpuModel.M68060, 0x0e98, true, false)]
+    [InlineData(M68kCpuModel.M68060, 0x0ea0, true, false)]
+    [InlineData(M68kCpuModel.M68060, 0x0e98, false, true)]
+    [InlineData(M68kCpuModel.M68060, 0x0ea0, false, true)]
+    [InlineData(M68kCpuModel.M68060, 0x0e98, true, true)]
+    [InlineData(M68kCpuModel.M68060, 0x0ea0, true, true)]
+    public void MovesLongFaultCommitsAutoAddressOnlyForWriteback(
+        M68kCpuModel model, ushort opcode, bool write, bool translationFault)
+    {
+        const uint initialD0 = 0x12345678;
+        const uint initialMemory = 0xaabbccdd;
+        bool is040 = model == M68kCpuModel.M68040;
+        bool predecrement = opcode == 0x0ea0;
+        bool completeWriteback = is040 && write && !translationFault;
+        uint operand = translationFault ? 0x2ffeu : 0x2200u;
+        uint originalAddress = predecrement ? operand + 4 : operand;
+        uint advancedAddress = predecrement ? operand : operand + 4;
+        var bus = NewBus(opcode, write ? (ushort)0x0800 : (ushort)0x0000);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        if (translationFault)
+        {
+            bus.Initialize(0x9ffe, initialMemory >> 16, 2);
+            bus.Initialize(0xb000, initialMemory & 0xffff, 2);
+            bus.Initialize(0x440c, 0, 4);
+        }
+        else
+        {
+            bus.Initialize(operand, initialMemory, 4);
+            bus.Arm(operand, write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead);
+        }
+
+        using var cpu = Create(bus, model, translationFault);
+        cpu.State.A[0] = originalAddress;
+        cpu.State.D[0] = initialD0;
+        cpu.State.SourceFunctionCode = cpu.State.DestinationFunctionCode = 5;
+        cpu.State.StatusRegister |= 0x15;
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(translationFault ? 0 : 1, bus.Rejected.Count);
+        Assert.Equal(is040 ? 0x7008u : 0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(completeWriteback ? 0x1004u : 0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(operand, bus.Peek(frame + (is040 ? 20u : 8u), 4));
+        Assert.Equal(completeWriteback ? advancedAddress : originalAddress, cpu.State.A[0]);
+        Assert.Equal(initialD0, cpu.State.D[0]);
+        Assert.Equal(0x15u, bus.Peek(frame, 2) & 0x1f);
+
+        if (completeWriteback)
+        {
+            Assert.Equal(0x85u, bus.Peek(frame + 18, 2));
+            Assert.Equal(operand, bus.Peek(frame + 40, 4));
+            Assert.Equal(initialD0, bus.Peek(frame + 44, 4));
+            bus.Initialize(operand, initialD0, 4); // Guest completes the recorded WB1.
+        }
+        if (translationFault)
+        {
+            bus.Initialize(0x440c, 0xb001, 4);
+            cpu.State.M68040Mmu.Flush();
+        }
+
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(completeWriteback ? 0x1004u : 0x1000u, cpu.State.ProgramCounter);
+        if (!completeWriteback)
+            cpu.ExecuteInstruction(); // Retry MOVES at its original address.
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        Assert.Equal(advancedAddress, cpu.State.A[0]);
+        Assert.Equal(write ? initialD0 : initialMemory, cpu.State.D[0]);
+        uint memory = translationFault ? (bus.Peek(0x9ffe, 2) << 16) | bus.Peek(0xb000, 2) : bus.Peek(operand, 4);
+        Assert.Equal(write ? initialD0 : initialMemory, memory);
+    }
+
+    [Theory]
     [InlineData(1, 0x9000u, 0x01u)]
     [InlineData(5, 0x9000u, 0x05u)]
     [InlineData(3, 0x2000u, 0x13u)]

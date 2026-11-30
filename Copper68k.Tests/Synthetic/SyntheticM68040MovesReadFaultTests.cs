@@ -77,7 +77,7 @@ public sealed class SyntheticM68040MovesReadFaultTests(ITestOutputHelper output)
             var stack = bank == "MSP" ? 0x7400u : 0x4700u; var frame = stack - 60;
             var faultAddress = stage == "extension" ? 0x1004u : stage == "pointer" ? pointer : target;
             var faultWidth = stage == "operand" ? width : 4;
-            if (stage == "operand" && form is "post" or "pre") e.A[0] = form == "post" ? target + (uint)width : target;
+            // The stacked PC restarts MOVES, including its address adjustment.
             e.A[7] = frame; if (bank == "MSP") e.MasterStackPointer = frame;
             e.Pc = Handler; e.ExceptionVector = 2;
             e.ControlChecks["exception sequence"] = (x => x.ExceptionSequence, sequence + 1);

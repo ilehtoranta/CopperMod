@@ -71,6 +71,31 @@ public sealed class M68kOperandTransferTests
         Assert.Equal(0xcafebabeu, state.D[2]);
     }
 
+    [Theory]
+    [InlineData(M68kCpuModel.M68040, false, 0x4004u)]
+    [InlineData(M68kCpuModel.M68040, true, 0x3ffcu)]
+    [InlineData(M68kCpuModel.M68060, false, 0x4000u)]
+    [InlineData(M68kCpuModel.M68060, true, 0x4000u)]
+    public void MovesLongStoreUsesTheModelSpecificValueOfItsOwnAddressRegister(
+        M68kCpuModel model, bool predecrement, uint expectedValue)
+    {
+        var bus = new FunctionCodeBus();
+        bus.Initialize(0x1000, predecrement ? 0x0ea08800u : 0x0e988800u, 4); // MOVES.L A0,-(A0) or (A0)+
+        using var cpu = M68kCoreFactory.Default.Create(model, bus);
+        cpu.Reset(0x1000, 0x7000);
+        cpu.State.A[0] = 0x4000;
+        cpu.State.DestinationFunctionCode = 5;
+
+        cpu.ExecuteInstruction();
+
+        uint address = predecrement ? 0x3ffcu : 0x4000u;
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        Assert.Equal(predecrement ? 0x3ffcu : 0x4004u, cpu.State.A[0]);
+        Assert.Equal([(address, (byte?)5)], bus.Operands);
+        Assert.Equal(expectedValue, bus.Peek(address, 4));
+        Assert.Null(bus.AlternateFunctionCode);
+    }
+
     [Fact]
     public void Ec020WrapsLongwordForBusesWithoutBoundarySupport()
     {

@@ -115,37 +115,38 @@ internal partial class M68kAdvancedTimingInterpreter
             var ext = FetchWord(); var general = (ext >> 12) & 7;
             var ar = (ext & 0x8000) != 0; var store = (ext & 0x800) != 0;
             var size = (M68kOperandSize)(1 << field);
+            var originalAddressRegister = State.A[r];
             var address = ResolveMoveAddress(m, r, size, opcode);
             if (m == 3) WriteGeneralRegister(true, r, unchecked(address + M68kIntegerSemantics.AddressIncrement(r, size)));
+            var fc = (byte)((store ? State.DestinationFunctionCode : State.SourceFunctionCode) & 7);
+            uint storeValue = 0;
             if (store)
             {
-                try { _timedBus.TransferMoves(address, size, (byte)(State.DestinationFunctionCode & 7),
-                    write: true, ReadGeneralRegister(ar, general)); }
-                catch (M68040MmuFaultException ex) when ((_profile.Model == M68kAcceleratorModel.M68040 ||
-                    !State.M68040Mmu.Enabled) && !ex.Fault.TranslationFault &&
-                    ex.Fault.Write && ex.Fault.WriteValue.HasValue &&
+                // The 060 samples an aliased source before pre/post adjustment.
+                bool originalSource = _profile.Model == M68kAcceleratorModel.M68060 && ar && general == r && (m is 3 or 4);
+                storeValue = originalSource ? originalAddressRegister : ReadGeneralRegister(ar, general);
+            }
+            uint value;
+            try
+            {
+                value = _timedBus.TransferMoves(address, size, fc, store, storeValue);
+            }
+            catch (M68040MmuFaultException ex)
+            {
+                if (_profile.Model == M68kAcceleratorModel.M68040 && store &&
+                    !ex.Fault.TranslationFault && ex.Fault.Write && ex.Fault.WriteValue.HasValue &&
                     ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite)
                 {
-                    // The actual store is already latched by the logical bus;
-                    // extensions and EA effects must not be performed again.
+                    // The 040 guest completes the latched store through WB1.
                     throw new M68040MmuFaultException(ex.Fault with
-                    { MovesFunctionCode = (byte)(State.DestinationFunctionCode & 7), CompletedMovesWrite = true });
+                    { MovesFunctionCode = fc, CompletedMovesWrite = true });
                 }
+                // The fault frame restarts the instruction at the same operand.
+                if (m is 3 or 4) WriteGeneralRegister(true, r, originalAddressRegister);
+                throw;
             }
-            else
+            if (!store)
             {
-                uint value;
-                try { value = _timedBus.TransferMoves(address, size, (byte)(State.SourceFunctionCode & 7),
-                    write: false, 0); }
-                catch (M68040MmuFaultException ex) when (!State.M68040Mmu.Enabled &&
-                    !ex.Fault.Write && ex.Fault.AccessKind == M68kBusAccessKind.CpuDataRead)
-                {
-                    // Only the actual MOVES operand uses SFC. Address calculation
-                    // (including indirect pointers) and extension fetches precede
-                    // this scope. Carry provenance without retrying any access.
-                    throw new M68040MmuFaultException(ex.Fault with
-                    { MovesFunctionCode = (byte)(State.SourceFunctionCode & 7) });
-                }
                 if (ar) WriteGeneralRegister(true, general, M68kCpuState.SignExtend(value, size));
                 else WriteDataRegisterSized(general, value, size);
             }
