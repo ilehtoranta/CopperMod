@@ -2876,6 +2876,12 @@ namespace Copper68k
                     return true;
                 }
 
+                if (_jitBus != null)
+                {
+                    value = _jitBus.ReadJitCodeWord(physicalAddress);
+                    return true;
+                }
+
                 var cycle = State.Cycles;
                 value = _bus.ReadWord(physicalAddress, ref cycle, M68kBusAccessKind.CpuInstructionFetch);
                 return true;
@@ -3052,7 +3058,11 @@ namespace Copper68k
             State.M68040Mmu.BypassTranslation = true;
             try
             {
-                if (!IsM68040PhysicalAddressMapped(physicalAddress, 4, M68kBusAccessKind.CpuDataRead))
+                // A dynamic map can reject a single bus transfer. Only the timed
+                // MMU walk may query that map. The JIT reads the descriptor through
+                // the host's code peek, without issuing an emulated data read.
+                if (_hasStablePhysicalMapping &&
+                    !IsM68040PhysicalAddressMapped(physicalAddress, 4, M68kBusAccessKind.CpuDataRead))
                 {
                     throw new M68kEmulationException(
                         $"MC68040 MMU table read from unmapped physical address 0x{physicalAddress:X8}.");

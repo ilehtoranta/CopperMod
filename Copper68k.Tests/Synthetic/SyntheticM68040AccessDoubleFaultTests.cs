@@ -651,6 +651,59 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     }
 
     [Theory]
+    [InlineData(false, 0x4000u)]
+    [InlineData(false, 0x4200u)]
+    [InlineData(false, 0x4408u)]
+    [InlineData(true, 0x4000u)]
+    [InlineData(true, 0x4200u)]
+    [InlineData(true, 0x4408u)]
+    public void JitOpcodeProbePreservesTheTimedDescriptorBusFault(bool v2, uint rejectedDescriptor)
+    {
+        const uint instruction = 0x2000;
+        const uint physicalInstruction = 0xa000;
+        const uint stack = 0x4700;
+        var memory = new FaultBus();
+        memory.Initialize(physicalInstruction, 0x70014e71, 4); // MOVEQ #1,D0; NOP
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(Handler, 0x4e73, 2); // RTE
+        memory.Initialize(0x4000, 0x4202, 4);
+        memory.Initialize(0x4200, 0x4402, 4);
+        memory.Initialize(0x4400, 1, 4); // Vector table.
+        memory.Initialize(0x4408, physicalInstruction | 1, 4);
+        memory.Initialize(0x4410, 0x4001, 4); // Stack page.
+        memory.Initialize(0x4424, 0x9001, 4); // Handler page.
+        var bus = new ImmutableCodeBus(memory);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: v2);
+        cpu.Reset(instruction, stack);
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.M68040Mmu.SupervisorRootPointer = 0x4000;
+        cpu.State.M68040Mmu.TranslationControl = 0x8000;
+        memory.Arm(rejectedDescriptor, M68kBusAccessKind.CpuDataRead);
+
+        Execute(cpu);
+
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0u, cpu.State.D[0]);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(stack - 60, frame);
+        Assert.Equal(instruction, memory.Peek(frame + 2, 4));
+        Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
+        Assert.Equal(0x0506u, memory.Peek(frame + 12, 2) & ~0x60u);
+        Assert.Equal(instruction, memory.Peek(frame + 20, 4));
+        var rejected = Assert.Single(memory.Rejected);
+        Assert.Equal((rejectedDescriptor, 4, M68kBusAccessKind.CpuDataRead),
+            (rejected.Address, rejected.Width, rejected.Kind));
+        Assert.DoesNotContain(memory.Accesses, access => access.Address == physicalInstruction);
+
+        Execute(cpu); // RTE
+        Assert.Equal(instruction, cpu.State.ProgramCounter);
+        Execute(cpu);
+        Assert.Equal(instruction + 2, cpu.State.ProgramCounter);
+        Assert.Equal(1u, cpu.State.D[0]);
+    }
+
+    [Theory]
     [InlineData("interpreter", false, 4)]
     [InlineData("interpreter", true, 4)]
     [InlineData("classic", false, 4)]
