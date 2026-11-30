@@ -9,8 +9,8 @@
     <Title>Copper68k</Title>
     <Authors>Ilkka Lehtoranta</Authors>
     <Description>Reusable Motorola 68000-family CPU emulation core with cycle-aware interpreter backends and an opt-in MC68040 JIT.</Description>
-    <Version>1.5.21-dev.access-errors.20</Version>
-    <PackageVersion>1.5.21-dev.access-errors.20</PackageVersion>
+    <Version>1.5.21-dev.access-errors.21</Version>
+    <PackageVersion>1.5.21-dev.access-errors.21</PackageVersion>
     <PackageReleaseNotes>Preserve MC68040 access-error state and writeback data for compiled reads, long integer stores, subroutine calls, PEA and LINK stack writes, split and compiled MOVE, translated MOVES, MOVEM continuation, and MOVE16 bus faults. Keep UNLK and RTR restartable after stack read faults on MC68040 and MC68060. Restore MOVES auto-address registers on retry and preserve the original MC68060 store source for aliased address registers. Preserve scalar FPU operand state on retry, MC68040 single-longword floating-point writeback with pending exception continuation, and v2 instruction counts on FPU bus faults. Correct FMOVEM.X register and longword ordering, dynamic mask selection, and address-register updates on faults. Preserve accepted floating-point control loads, their original address registers on retry, and MC68040 writeback for the last control store. Read full FRESTORE headers before committing FPU state and validate both FSAVE pages before writing a frame. Preserve longword faults through fast RAM dispatch and correct MC68040 compiled CLR reads, MC68060 MOVE16, deferred instruction fetch, and transparent translation access-error status.</PackageReleaseNotes>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ilehtoranta/CopperMod</PackageProjectUrl>

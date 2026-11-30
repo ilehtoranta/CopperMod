@@ -12675,7 +12675,9 @@ namespace Copper68k
                         var stored = value.Classification == ExtF80Class.SignalingNaN
                             ? ExtF80.FromBits(value.SignExponent, value.Significand | 0x4000_0000_0000_0000UL)
                             : value;
-                        WriteM68040Extended(address, stored);
+                        WriteLong(address, (uint)stored.SignExponent << 16);
+                        WriteLong(address + 4, (uint)(stored.Significand >> 32));
+                        WriteM68040FpuLongword(address, (uint)stored.Significand, vector, command, source, offset: 8);
                     }
 
                     return vector;
@@ -12707,7 +12709,7 @@ namespace Copper68k
                     if (M68040FpuHelpers.ShouldCommitDestination(format, vector))
                     {
                         WriteMemoryValue(address, (uint)(converted.Value >> 32), M68kOperandSize.Long);
-                        WriteMemoryValue(address + 4, (uint)converted.Value, M68kOperandSize.Long);
+                        WriteM68040FpuLongword(address, (uint)converted.Value, vector, command, source, offset: 4);
                     }
 
                     return vector;
@@ -12734,15 +12736,16 @@ namespace Copper68k
             }
         }
 
-        private void WriteM68040FpuLongword(uint address, uint value, int pendingVector, ushort command, ExtF80 source)
+        private void WriteM68040FpuLongword(
+            uint address, uint value, int pendingVector, ushort command, ExtF80 source, uint offset = 0)
         {
             try
             {
-                WriteLong(address, value);
+                WriteLong(address + offset, value);
             }
             catch (M68040MmuFaultException ex)
             {
-                ex.CompleteFaultedFpuLongWrite(State, pendingVector, command, source);
+                ex.CompleteFaultedFpuLongWrite(State, address, pendingVector, command, source);
                 throw;
             }
         }
@@ -12753,13 +12756,6 @@ namespace Copper68k
             var significand = ((ulong)ReadMemoryValue(address + 4, M68kOperandSize.Long) << 32) |
                 ReadMemoryValue(address + 8, M68kOperandSize.Long);
             return ExtF80.FromBits(signExponent, significand);
-        }
-
-        private void WriteM68040Extended(uint address, ExtF80 value)
-        {
-            WriteMemoryValue(address, (uint)value.SignExponent << 16, M68kOperandSize.Long);
-            WriteMemoryValue(address + 4, (uint)(value.Significand >> 32), M68kOperandSize.Long);
-            WriteMemoryValue(address + 8, (uint)value.Significand, M68kOperandSize.Long);
         }
 
         private int ApplyM68040FpuDestinationExceptions(

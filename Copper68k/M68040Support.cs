@@ -1663,7 +1663,7 @@ namespace Copper68k
         bool InstructionExtension = false,
         uint? IntegerWriteSource = null,
         bool CompletedFlowChange = false,
-        int FpuPostInstructionVector = 0)
+        (int Vector, uint EffectiveAddress)? FpuPostInstructionException = null)
     {
         internal const uint TransparentTranslationHit = 0x04; // MC68060 FSLW TTR.
         internal uint OperandAddress => SplitOperand?.Address ?? LogicalAddress;
@@ -1726,7 +1726,8 @@ namespace Copper68k
             return true;
         }
 
-        internal void CompleteFaultedFpuLongWrite(M68kCpuState state, int pendingVector, ushort command, ExtF80 source)
+        internal void CompleteFaultedFpuLongWrite(
+            M68kCpuState state, uint effectiveAddress, int pendingVector, ushort command, ExtF80 source)
         {
             if (!TryCompleteNormalLongWrite(state.ProgramCounter))
                 return;
@@ -1734,8 +1735,8 @@ namespace Copper68k
             state.M68040Fpu.RecordMoveOut(state.LastInstructionProgramCounter);
             if (pendingVector != 0)
             {
-                state.M68040Fpu.PrepareMoveOutException(pendingVector, command, Fault.OperandAddress, source);
-                Fault = Fault with { FpuPostInstructionVector = pendingVector };
+                state.M68040Fpu.PrepareMoveOutException(pendingVector, command, effectiveAddress, source);
+                Fault = Fault with { FpuPostInstructionException = (pendingVector, effectiveAddress) };
             }
         }
 
@@ -4090,7 +4091,9 @@ namespace Copper68k
                         var stored = value.Classification == ExtF80Class.SignalingNaN
                             ? ExtF80.FromBits(value.SignExponent, value.Significand | 0x4000_0000_0000_0000UL)
                             : value;
-                        WriteFpuExtendedSlot(address, stored);
+                        WriteLong(address, (uint)stored.SignExponent << 16);
+                        WriteLong(address + 4, (uint)(stored.Significand >> 32));
+                        WriteFpuLongword(address, (uint)stored.Significand, vector, command, source, offset: 8);
                     }
                     return vector;
                 }
@@ -4120,7 +4123,7 @@ namespace Copper68k
                     if (M68040FpuHelpers.ShouldCommitDestination(format, vector))
                     {
                         WriteLong(address, (uint)(converted.Value >> 32));
-                        WriteLong(address + 4, (uint)converted.Value);
+                        WriteFpuLongword(address, (uint)converted.Value, vector, command, source, offset: 4);
                     }
 
                     return vector;
@@ -4146,15 +4149,16 @@ namespace Copper68k
             }
         }
 
-        private void WriteFpuLongword(uint address, uint value, int pendingVector, ushort command, ExtF80 source)
+        private void WriteFpuLongword(
+            uint address, uint value, int pendingVector, ushort command, ExtF80 source, uint offset = 0)
         {
             try
             {
-                WriteLong(address, value);
+                WriteLong(address + offset, value);
             }
             catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040)
             {
-                ex.CompleteFaultedFpuLongWrite(State, pendingVector, command, source);
+                ex.CompleteFaultedFpuLongWrite(State, address, pendingVector, command, source);
                 throw;
             }
         }
@@ -4638,10 +4642,10 @@ namespace Copper68k
             var traceMask = fault.CompletedFlowChange ? 0xc000 : 0x8000;
             var trace = fault.CompletedNormalWrite && (savedSr & traceMask) != 0 ||
                 fault.CompletedMovesWrite && (savedSr & 0xc000) != 0;
-            var fpuVector = fault.FpuPostInstructionVector;
+            var fpuVector = fault.FpuPostInstructionException?.Vector ?? 0;
             // CP takes priority over CT. The original trace bits remain in the saved SR.
             var continuation = fpuVector != 0 ? 0x8000 : trace ? 0x2000 : fault.MovemEffectiveAddress.HasValue ? 0x1000 : 0;
-            var effectiveAddress = fpuVector != 0 ? address :
+            var effectiveAddress = fault.FpuPostInstructionException?.EffectiveAddress ??
                 fault.MovemEffectiveAddress ?? (trace ? State.LastInstructionProgramCounter : 0);
             uint data = fault.WriteValue!.Value;
             if (bytes == 1) data = (data & 0xff) << 24;

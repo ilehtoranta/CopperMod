@@ -651,22 +651,41 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     }
 
     [Theory]
-    [InlineData("interpreter", false)]
-    [InlineData("interpreter", true)]
-    [InlineData("classic", false)]
-    [InlineData("classic", true)]
-    [InlineData("v2", false)]
-    [InlineData("v2", true)]
-    public void FmoveLongBusFaultPreservesReadRetryOrWriteback(string engine, bool write)
+    [InlineData("interpreter", false, 4)]
+    [InlineData("interpreter", true, 4)]
+    [InlineData("classic", false, 4)]
+    [InlineData("classic", true, 4)]
+    [InlineData("v2", false, 4)]
+    [InlineData("v2", true, 4)]
+    [InlineData("interpreter", true, 8)]
+    [InlineData("interpreter", true, 12)]
+    [InlineData("classic", true, 8)]
+    [InlineData("classic", true, 12)]
+    [InlineData("v2", true, 8)]
+    [InlineData("v2", true, 12)]
+    public void FmoveLongBusFaultPreservesReadRetryOrWriteback(string engine, bool write, int size)
     {
         const uint data = 0x4200;
         const uint instructionPc = 0x2002;
         const uint nextPc = 0x2006;
         const uint oldFpiar = 0x1920;
-        var fp = ExtF80Math.FromInt32(0x12345678);
+        uint[] words = size switch
+        {
+            8 => [0x3ff80000u, 0x0002468au],
+            12 => [0x3fff0000u, 0xc0000000u, 0x12345000u],
+            _ => [0x12345678u],
+        };
+        var fp = size == 4 ? ExtF80Math.FromInt32(0x12345678) : ExtF80.FromBits(0x3fff, 0xc000000012345000);
+        uint lastWord = data + (uint)size - 4;
+        uint instruction = size switch
+        {
+            8 => 0xf2207400u,  // FMOVE.D FP0,-(A0)
+            12 => 0xf2206800u, // FMOVE.X FP0,-(A0)
+            _ => write ? 0xf2206000u : 0xf2184000u, // FMOVE.L
+        };
         var memory = new FaultBus();
         memory.Initialize(0x2000, 0x72ff, 2); // MOVEQ #-1,D1
-        memory.Initialize(instructionPc, write ? 0xf2206000u : 0xf2184000u, 4); // FMOVE.L
+        memory.Initialize(instructionPc, instruction, 4);
         memory.Initialize(nextPc, 0x60f8, 2); // BRA.S $2000
         memory.Initialize(8, Handler, 4);
         memory.Initialize(Handler, 0x4e73, 2);
@@ -674,7 +693,7 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         using var cpu = engine == "interpreter"
             ? M68kCoreFactory.Default.Create(M68kCpuModel.M68040, bus)
             : M68kJitCore.CreateM68040ForTesting(bus, enableV2: engine == "v2");
-        uint initialAddress = write ? data + 4 : data;
+        uint initialAddress = write ? data + (uint)size : data;
         cpu.Reset(engine == "interpreter" ? instructionPc : 0x2000, 0x4700);
         if (cpu is M68kJitCore warm)
         {
@@ -692,9 +711,10 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         cpu.State.A[0] = initialAddress;
         cpu.State.M68040Fpu.Fpiar = oldFpiar;
         cpu.State.M68040Fpu.FP[0] = write ? fp : ExtF80.PositiveZero;
-        memory.Initialize(data, write ? 0u : 0x12345678u, 4);
+        for (int n = 0; n < words.Length; n++)
+            memory.Initialize(data + (uint)n * 4, write ? 0u : words[n], 4);
         memory.Accesses.Clear();
-        memory.Arm(data, write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead);
+        memory.Arm(lastWord, write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead);
         var sequence = cpu.State.ExceptionSequence;
         var boundary = new Boundary(() => cpu.State.ExceptionSequence == sequence);
         if (cpu is M68kJitCore jit)
@@ -716,22 +736,22 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Equal(2, cpu.State.LastExceptionVector);
         Assert.Equal(Handler, cpu.State.ProgramCounter);
         var rejected = Assert.Single(memory.Rejected);
-        Assert.Equal((data, 4), (rejected.Address, rejected.Width));
+        Assert.Equal((lastWord, 4), (rejected.Address, rejected.Width));
         uint frame = cpu.State.A[7];
         Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
         Assert.Equal(write ? nextPc : instructionPc, memory.Peek(frame + 2, 4));
         Assert.Equal(write ? 0x0005u : 0x0105u, memory.Peek(frame + 12, 2));
         Assert.Equal(write ? 0x85u : 0u, memory.Peek(frame + 18, 2));
-        Assert.Equal(data, memory.Peek(frame + 20, 4));
+        Assert.Equal(lastWord, memory.Peek(frame + 20, 4));
         Assert.Equal(data, cpu.State.A[0]);
         Assert.Equal(write ? instructionPc : oldFpiar, cpu.State.M68040Fpu.Fpiar);
         Assert.Equal(write ? fp : ExtF80.PositiveZero, cpu.State.M68040Fpu.FP[0]);
         if (write)
         {
-            Assert.Equal(data, memory.Peek(frame + 40, 4));
-            Assert.Equal(0x12345678u, memory.Peek(frame + 44, 4));
-            Assert.Equal(0u, memory.Peek(data, 4));
-            memory.Initialize(data, 0x12345678, 4); // Guest completes WB1.
+            Assert.Equal(lastWord, memory.Peek(frame + 40, 4));
+            Assert.Equal(words[^1], memory.Peek(frame + 44, 4));
+            Assert.Equal(0u, memory.Peek(lastWord, 4));
+            memory.Initialize(lastWord, words[^1], 4); // Guest completes WB1.
         }
 
         Execute(cpu);
@@ -741,27 +761,40 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Equal(nextPc, cpu.State.ProgramCounter);
         Assert.Equal(write ? data : data + 4, cpu.State.A[0]);
         Assert.Equal(fp, cpu.State.M68040Fpu.FP[0]);
-        Assert.Equal(0x12345678u, memory.Peek(data, 4));
+        for (int n = 0; n < words.Length; n++)
+        {
+            uint wordAddress = data + (uint)n * 4;
+            Assert.Equal(words[n], memory.Peek(wordAddress, 4));
+            if (wordAddress != lastWord)
+                Assert.Single(memory.Accesses.Where(access => access.Write && access.Address == wordAddress));
+        }
     }
 
     [Theory]
-    [InlineData("interpreter", false, false)]
-    [InlineData("interpreter", false, true)]
-    [InlineData("interpreter", true, true)]
-    [InlineData("classic", false, false)]
-    [InlineData("classic", true, false)]
-    [InlineData("v2", false, false)]
-    [InlineData("v2", true, false)]
-    public void FmoveWritebackContinuesThePendingFloatingPointException(string engine, bool integer, bool traced)
+    [InlineData("interpreter", 1, false)]
+    [InlineData("interpreter", 1, true)]
+    [InlineData("interpreter", 0, true)]
+    [InlineData("classic", 1, false)]
+    [InlineData("classic", 0, false)]
+    [InlineData("v2", 1, false)]
+    [InlineData("v2", 0, false)]
+    [InlineData("interpreter", 5, false)]
+    [InlineData("interpreter", 5, true)]
+    [InlineData("classic", 5, false)]
+    [InlineData("v2", 5, false)]
+    public void FmoveWritebackContinuesThePendingFloatingPointException(string engine, int format, bool traced)
     {
         const uint destination = 0x4200;
         const uint initialStack = 0x4700;
         const uint instructionPc = 0x2002;
         const uint nextPc = 0x2006;
         const uint fpHandler = 0x9040;
+        bool integer = format == 0;
+        bool isDouble = format == 5;
+        uint lastWord = destination + (isDouble ? 4u : 0u);
         var vector = integer ? 52 : 53;
-        ushort command = integer ? (ushort)0x6000 : (ushort)0x6400;
-        uint stored = integer ? 0x7fffffffu : 0x7f800000u;
+        ushort command = (ushort)(0x6000 | (format << 10));
+        uint stored = integer ? 0x7fffffffu : isDouble ? 0u : 0x7f800000u;
         var memory = new FaultBus();
         memory.Initialize(0x2000, 0x72ff, 2); // MOVEQ #-1,D1
         memory.Initialize(instructionPc, 0xf2200000u | command, 4); // FMOVE FP0,-(A0)
@@ -784,21 +817,21 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
             warm.State.M68040Fpu.FP[0] = ExtF80Math.FromInt32(1);
             for (int n = 0; n < 150; n++)
             {
-                warm.State.A[0] = destination + 4;
+                warm.State.A[0] = lastWord + 4;
                 warm.ExecuteInstructions(3, warm.State.Cycles + 1000, new Boundary());
             }
             warm.ResetForBenchmark(0x2000, initialStack);
         }
 
         cpu.State.CacheControlRegister = 0x8000;
-        cpu.State.A[0] = destination + 4;
+        cpu.State.A[0] = lastWord + 4;
         if (traced)
             cpu.State.StatusRegister |= 0x8000;
         var fpu = cpu.State.M68040Fpu;
         fpu.FP[0] = integer ? ExtF80.FromBits(0x401e, 0x8000000000000000) : ExtF80.FromBits(0x7ffe, ulong.MaxValue);
-        memory.Initialize(destination, 0, 4);
+        memory.Initialize(lastWord, uint.MaxValue, 4);
         memory.Accesses.Clear();
-        memory.Arm(destination, M68kBusAccessKind.CpuDataWrite);
+        memory.Arm(lastWord, M68kBusAccessKind.CpuDataWrite);
         var sequence = cpu.State.ExceptionSequence;
         if (cpu is M68kJitCore jit)
         {
@@ -825,11 +858,13 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Equal(destination, memory.Peek(accessFrame + 8, 4));
         Assert.Equal(0x8005u, memory.Peek(accessFrame + 12, 2)); // CP takes priority over CT.
         Assert.Equal(0x85u, memory.Peek(accessFrame + 18, 2));
-        Assert.Equal(destination, memory.Peek(accessFrame + 20, 4));
-        Assert.Equal(destination, memory.Peek(accessFrame + 40, 4));
+        Assert.Equal(lastWord, memory.Peek(accessFrame + 20, 4));
+        Assert.Equal(lastWord, memory.Peek(accessFrame + 40, 4));
         Assert.Equal(stored, memory.Peek(accessFrame + 44, 4));
         Assert.Equal(traced ? 0x8000u : 0u, memory.Peek(accessFrame, 2) & 0x8000);
-        Assert.Equal(0u, memory.Peek(destination, 4));
+        Assert.Equal(uint.MaxValue, memory.Peek(lastWord, 4));
+        if (isDouble)
+            Assert.Equal(0x7ff00000u, memory.Peek(destination, 4));
         Assert.Equal(destination, cpu.State.A[0]);
         Assert.Equal(instructionPc, fpu.Fpiar);
         Assert.Equal(command, fpu.StateFrameCommand);
@@ -838,7 +873,7 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
 
         for (int n = 0; n < 3; n++)
             Execute(cpu); // Guest repairs WB1 and clears its valid bit.
-        Assert.Equal(stored, memory.Peek(destination, 4));
+        Assert.Equal(stored, memory.Peek(lastWord, 4));
         Assert.Equal(0u, memory.Peek(accessFrame + 18, 2));
         fpu.Fpsr = 0; // Handler activity cannot change the pending vector.
         Execute(cpu); // RTE converts the real format-7 frame to format 3.
