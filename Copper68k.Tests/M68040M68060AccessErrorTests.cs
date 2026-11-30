@@ -3558,6 +3558,142 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal((0x4408u, 4, kind), (rejected.Address, rejected.Width, rejected.Kind));
     }
 
+    [Theory]
+    [InlineData(M68kCpuModel.M68060, false, true)]
+    [InlineData(M68kCpuModel.M68060, true, false)]
+    [InlineData(M68kCpuModel.M68040, false, false)]
+    public void DefaultWriteProtectionAppliesToUnpagedLongwordStores(
+        M68kCpuModel model, bool explicitWritableRegion, bool writeFaults)
+    {
+        const uint original = 0x12345678;
+        const uint replacement = 0x89abcdef;
+        uint address = explicitWritableRegion ? 0x02002000u : 0x2000u;
+        var bus = NewBus(0x4e7b, 0x0003); // MOVEC D0,TC
+        bus.Initialize(0x1004, 0x22102082, 4); // MOVE.L (A0),D1; MOVE.L D2,(A0)
+        bus.Initialize(address, original, 4);
+        using var cpu = Create(bus, model, false);
+        PlaceExceptionDataInTransparentRegion(cpu, bus);
+        if (explicitWritableRegion)
+            cpu.State.M68040Mmu.DataTransparentTranslation1 = 0x0200a000;
+        cpu.State.D[0] = 0x20; // TC.DWO
+        cpu.State.D[2] = replacement;
+        cpu.State.A[0] = address;
+
+        cpu.ExecuteInstruction();
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1006u, cpu.State.ProgramCounter);
+        Assert.Equal(original, cpu.State.D[1]);
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(writeFaults ? original : replacement, bus.Peek(address, 4));
+        Assert.Equal(writeFaults ? 2 : -1, cpu.State.LastExceptionVector);
+        if (writeFaults)
+        {
+            uint frame = cpu.State.A[7];
+            Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+            Assert.Equal(0x1006u, bus.Peek(frame + 2, 4));
+            Assert.Equal(0x4008u, bus.Peek(frame + 6, 2));
+            Assert.Equal(address, bus.Peek(frame + 8, 4));
+            Assert.Equal(0x00c50100u, bus.Peek(frame + 12, 4));
+            Assert.DoesNotContain(bus.Accesses, a => a.Write && a.Address == address);
+        }
+    }
+
+    [Fact]
+    public void DefaultWriteProtectionAlsoGuardsDirectIdentityLongwordStores()
+    {
+        const uint address = 0x2000;
+        var state = new M68kCpuState();
+        state.M68040Mmu.TranslationControl = 0x20;
+        var bus = new AllPhysicalAddressesMappedBus();
+        var logical = new M68040LogicalBus(bus, state, M68kAcceleratorModel.M68060);
+        long cycle = 0;
+
+        var ex = Assert.Throws<M68040MmuFaultException>(() =>
+            logical.WriteLong(address, 0x12345678, ref cycle, M68kBusAccessKind.CpuDataWrite));
+
+        Assert.Equal(address, ex.Fault.LogicalAddress);
+        Assert.Equal(0x100u, ex.Fault.FaultReason);
+        Assert.Empty(bus.Accesses);
+    }
+
+    [Theory]
+    [InlineData(0xf5c8, 1, M68kBusAccessKind.CpuDataRead, 2)]
+    [InlineData(0xf588, 1, M68kBusAccessKind.CpuDataWrite, 1)]
+    [InlineData(0xf5c8, 5, M68kBusAccessKind.CpuDataRead, 2)]
+    public void PlpaReportsSelectedFunctionCodeOnDescriptorFault(
+        int opcode, uint functionCode, M68kBusAccessKind kind, int occurrence)
+    {
+        const uint address = 0x2008;
+        var bus = NewBus((ushort)opcode, 0x4e71);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        using var cpu = Create(bus, M68kCpuModel.M68060, true);
+        PlaceExceptionDataInTransparentRegion(cpu, bus);
+        cpu.State.M68040Mmu.UserRootPointer = 0x4000;
+        cpu.State.DestinationFunctionCode = functionCode;
+        cpu.State.A[0] = address;
+        bus.Arm(0x4408, kind, occurrence);
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(address, bus.Peek(frame + 8, 4));
+        Assert.Equal(address, cpu.State.A[0]);
+        Assert.Equal(0x9001u, bus.Peek(0x4408, 4));
+        var rejected = Assert.Single(bus.Rejected);
+        Assert.Equal((0x4408u, 4, kind), (rejected.Address, rejected.Width, rejected.Kind));
+        uint status = bus.Peek(frame + 12, 4);
+        Assert.Equal(functionCode, (status >> 16) & 7);
+        Assert.Equal(0x80u, status & 0x1fff); // TWE
+
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+        Assert.Equal(0x9008u, cpu.State.A[0]);
+        Assert.Equal(opcode == 0xf588 ? 0x9019u : 0x9009u, bus.Peek(0x4408, 4));
+        Assert.DoesNotContain(bus.Accesses, a => a.Address == 0x9008);
+    }
+
+    [Fact]
+    public void PlpawChecksDefaultWriteProtectionWhenPagingIsDisabled()
+    {
+        const uint address = 0x2008;
+        var bus = NewBus(0xf588, 0x4e71); // PLPAW (A0)
+        using var cpu = Create(bus, M68kCpuModel.M68060, false);
+        PlaceExceptionDataInTransparentRegion(cpu, bus);
+        cpu.State.M68040Mmu.TranslationControl = 0x20;
+        cpu.State.DestinationFunctionCode = 1;
+        cpu.State.A[0] = address;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(address, bus.Peek(frame + 8, 4));
+        Assert.Equal(address, cpu.State.A[0]);
+        Assert.Equal(0x100u, bus.Peek(frame + 12, 4) & 0x1fff); // WP
+        Assert.Equal(1u, (bus.Peek(frame + 12, 4) >> 16) & 7); // User data
+        Assert.DoesNotContain(bus.Accesses, a => a.Address is 0x4000 or 0x4200 or 0x4408 or address);
+    }
+
+    private sealed class AllPhysicalAddressesMappedBus : FaultBus, IM68kFixedPhysicalAddressMap
+    {
+        public bool TryGetCpuPhysicalAddressMappedRange(M68kBusAccessKind kind, out uint first, out uint last)
+        {
+            first = 0;
+            last = uint.MaxValue;
+            return true;
+        }
+    }
+
     private static void PlaceExceptionDataInTransparentRegion(IM68kCore cpu, FaultBus bus)
     {
         const uint vectors = 0x01000000;

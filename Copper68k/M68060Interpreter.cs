@@ -473,9 +473,10 @@ namespace Copper68k
             State.RecordException(2, pc, sr);
             State.StatusRegister = (ushort)((sr | M68kCpuState.Supervisor) & ~M68kCpuState.Trace);
             var instruction = fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch;
+            bool supervisorTransfer = fault.TransferSupervisor ?? (sr & M68kCpuState.Supervisor) != 0;
             var transfer = fault.MovesFunctionCode is byte alternate
                 ? (uint)MovesTransferAttributes(alternate)
-                : ((sr & M68kCpuState.Supervisor) != 0 ? 4u : 0u) | (instruction ? 2u : 1u);
+                : (supervisorTransfer ? 4u : 0u) | (instruction ? 2u : 1u);
             var size = fault.OperandByteCount switch
             {
                 1 => 0u,

@@ -1666,7 +1666,8 @@ namespace Copper68k
         (int Vector, uint EffectiveAddress)? FpuPostInstructionException = null,
         bool ReadOnlyOperand = false,
         bool PendingLongwordWriteback = false,
-        (uint Address, uint Value)? FollowingLockedLongword = null)
+        (uint Address, uint Value)? FollowingLockedLongword = null,
+        bool? TransferSupervisor = null)
     {
         internal const uint TransparentTranslationHit = 0x04; // MC68060 FSLW TTR.
         internal uint OperandAddress => SplitOperand?.Address ?? LogicalAddress;
@@ -2069,7 +2070,7 @@ namespace Copper68k
         }
 
         private bool CrossesPage(uint address, uint bytes)
-            => !_mmu.DirectIdentityAccessEnabled && (address & _mmu.OffsetMask) + bytes > _mmu.OffsetMask + 1;
+            => _mmu.CanSplitAtPageBoundary && (address & _mmu.OffsetMask) + bytes > _mmu.OffsetMask + 1;
 
         internal void ValidateFsavePages(uint address, uint size, ref long cycle)
         {
@@ -3197,7 +3198,11 @@ namespace Copper68k
                     {
                         if (!State.M68040Mmu.TryTranslate(address, kind, write, supervisor,
                             _mmuRead, out var physical, out var fault, _mmuWrite, isM68060: true))
-                            throw new M68040MmuFaultException(fault with { StackedProgramCounter = pc });
+                            throw new M68040MmuFaultException(fault with
+                            {
+                                StackedProgramCounter = pc,
+                                TransferSupervisor = supervisor
+                            });
                         WriteGeneralRegister(true, opcode & 7, physical);
                     }
                     else

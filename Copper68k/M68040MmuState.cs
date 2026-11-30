@@ -25,8 +25,10 @@ internal sealed class M68040MmuState
     public bool BypassTranslation { get; set; }
     public uint Generation { get; private set; }
     public bool Enabled => (_tc & 0x8000) != 0;
+    private const uint DefaultWriteProtect = 0x20; // MC68060 TCR.DWO, masked by MC68040 MOVEC.
     internal bool DirectIdentityAccessEnabled => BypassTranslation ||
-        (!Enabled && !HasTransparentTranslation);
+        ((_tc & (0x8000 | DefaultWriteProtect)) == 0 && !HasTransparentTranslation);
+    internal bool CanSplitAtPageBoundary => !BypassTranslation && (Enabled || HasTransparentTranslation);
     internal bool CanGuardIdentityAtc => Enabled && !HasTransparentTranslation;
     private bool HasTransparentTranslation => ((_itt0 | _itt1 | _dtt0 | _dtt1) & 0x8000) != 0;
     internal uint OffsetMask => (_tc & 0x4000) != 0 ? 0x1FFFu : 0xFFFu;
@@ -58,7 +60,7 @@ internal sealed class M68040MmuState
     {
         if (BypassTranslation) return true;
         if (TryTransparent(address, kind, supervisor, out var attributes)) return !write || (attributes & 4) == 0;
-        return !Enabled;
+        return !Enabled && (!write || (_tc & DefaultWriteProtect) == 0);
     }
 
     // A hit with U/M already set has no timed table traffic or descriptor writes.
@@ -99,7 +101,12 @@ internal sealed class M68040MmuState
                 return Fail(address, kind, write, 4, out fault, 0x100 | M68040MmuFault.TransparentTranslationHit);
             return true;
         }
-        if (!Enabled) return true;
+        if (!Enabled)
+        {
+            if (isM68060 && write && (_tc & DefaultWriteProtect) != 0)
+                return Fail(address, kind, write, 4, out fault, 0x100);
+            return true;
+        }
         var mask = OffsetMask;
         var page = address & ~mask;
         var instruction = kind == M68kBusAccessKind.CpuInstructionFetch;
