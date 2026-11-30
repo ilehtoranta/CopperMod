@@ -11,6 +11,111 @@ public sealed class M68040FastRamLoopTests
     private const uint Stack = Code + 0x900;
     private const int CallCount = 14;
     private const int LoopLength = 3 + 5 * CallCount;
+    private const uint FusionRoot = Code + 0x90;
+    private const uint FusionTarget = Code + 0x10;
+    private const int FusionLapLength = 8;
+
+    private const uint MappedOperand = Code + 0x4300;
+    private const uint MappedStack = Code + 0x5900;
+    private const uint RootTable = Code + 0x1000;
+    private const uint PointerTable = Code + 0x2000;
+    private const uint PageTable = Code + 0x3000;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MappedLoopWithDataCacheEnabledMatchesAtEveryCutoff(bool cycleLimit)
+    {
+        var controlBus = new FastRamBus(mappedFixture: true);
+        var compiledBus = new FastRamBus(mappedFixture: true);
+        using var control = CreateMappedCpu(controlBus, jit: false);
+        using var compiled = CreateMappedCpu(compiledBus, jit: true);
+        WarmMappedLoop(control, compiled);
+
+        for (var split = 1; split <= LoopLength; split++)
+        {
+            control.State.D[7] = compiled.State.D[7] = uint.MaxValue;
+            AssertMappedSlice(control, compiled, split, cycleLimit);
+            AssertSameState(control, controlBus, compiled, compiledBus);
+            if (split != LoopLength)
+            {
+                AssertMappedSlice(control, compiled, LoopLength - split, cycleLimit);
+                AssertSameState(control, controlBus, compiled, compiledBus);
+            }
+            Assert.Equal(Code, compiled.State.ProgramCounter);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStackAtcChangeAtTheDeviceBoundaryFallsBack(bool resume)
+    {
+        var controlBus = new FastRamBus(mappedFixture: true);
+        var compiledBus = new FastRamBus(mappedFixture: true);
+        using var control = CreateMappedCpu(controlBus, jit: false);
+        using var compiled = CreateMappedCpu(compiledBus, jit: true);
+        WarmMappedLoop(control, compiled);
+        if (resume)
+            AssertMappedSlice(control, compiled, 2, cycleLimit: true); // Inside the first call.
+
+        // The next actual stack write must set M again. A read can fill an ATC
+        // entry without setting this bit.
+        void InvalidateStack(M68kJitCore cpu, FastRamBus bus)
+        {
+            var cycle = cpu.State.Cycles;
+            var page = MappedStack & ~0xFFFu;
+            bus.WriteLong(PageTable + 5 * 4, page | 9, ref cycle, M68kBusAccessKind.CpuDataWrite);
+            cpu.State.M68040Mmu.Flush(page, supervisor: false, includeGlobal: true);
+            Assert.True(cpu.State.M68040Mmu.TryTranslate(MappedStack - 4, M68kBusAccessKind.CpuDataRead,
+                write: false, supervisor: false, address => bus.ReadLong(address, ref cycle, M68kBusAccessKind.CpuDataRead),
+                out _, out _, (address, value) => bus.WriteLong(address, value, ref cycle, M68kBusAccessKind.CpuDataWrite)));
+        }
+
+        InvalidateStack(control, controlBus);
+        var boundary = new SliceBoundary(fixedDeadline: true) { AtBatchEntry = () => InvalidateStack(compiled, compiledBus) };
+        var before = compiled.GetJitStatistics().CompiledInstructions;
+        var count = resume ? 4 : 2;
+        var deadline = control.State.Cycles + count;
+        Assert.Equal(count, control.ExecuteInstructions(count, deadline, new SliceBoundary(true)));
+        Assert.Equal(count, compiled.ExecuteInstructions(count, deadline, boundary));
+        Assert.Null(boundary.AtBatchEntry);
+        Assert.Equal(before, compiled.GetJitStatistics().CompiledInstructions);
+        AssertSameState(control, controlBus, compiled, compiledBus);
+    }
+
+    private static M68kJitCore CreateMappedCpu(FastRamBus bus, bool jit)
+    {
+        var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: jit, enableUncachedFastRamTraces: jit);
+        cpu.Reset(Code, MappedStack);
+        cpu.State.SetUserStackPointer(MappedStack);
+        cpu.State.StatusRegister = 0;
+        cpu.State.CacheControlRegister = 0x8000_0000;
+        cpu.State.M68040Mmu.UserRootPointer = RootTable;
+        cpu.State.M68040Mmu.TranslationControl = 0x8000;
+        cpu.State.A[0] = MappedOperand;
+        cpu.State.A[4] = MappedOperand + 4;
+        cpu.State.D[2] = 100;
+        return cpu;
+    }
+
+    private static void WarmMappedLoop(M68kJitCore control, M68kJitCore compiled)
+    {
+        const int count = 96 * LoopLength;
+        Assert.Equal(count, control.ExecuteInstructions(count, count, new SliceBoundary(true)));
+        Assert.Equal(count, compiled.ExecuteInstructions(count, count, new SliceBoundary(true)));
+        Assert.Equal(Code, compiled.State.ProgramCounter);
+    }
+
+    private static void AssertMappedSlice(M68kJitCore control, M68kJitCore compiled, int count, bool cycleLimit)
+    {
+        var before = compiled.GetJitStatistics().CompiledInstructions;
+        var deadline = control.State.Cycles + (cycleLimit ? count : count + 1);
+        var allowance = cycleLimit ? count + 1 : count;
+        Assert.Equal(count, control.ExecuteInstructions(allowance, deadline, new SliceBoundary(true)));
+        Assert.Equal(count, compiled.ExecuteInstructions(allowance, deadline, new SliceBoundary(true)));
+        Assert.Equal(count, compiled.GetJitStatistics().CompiledInstructions - before);
+    }
 
     [Fact]
     public void AHotFastRamLoopMatchesTheInterpreterAtTheSameDeadline()
@@ -179,6 +284,140 @@ public sealed class M68040FastRamLoopTests
         AssertSameState(control, controlBus, compiled, compiledBus);
     }
 
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FusedFastRamEdgeMatchesTheInterpreterAtEveryCutoff(bool cycleLimit)
+    {
+        var controlBus = new FastRamBus(fusionFixture: true);
+        var compiledBus = new FastRamBus(fusionFixture: true);
+        using var control = M68kJitCore.CreateM68040ForTesting(controlBus, enableV2: false);
+        using var compiled = M68kJitCore.CreateM68040(compiledBus, enableUncachedFastRamTraces: true);
+        WarmFusedEdge(compiled);
+
+        for (var split = 1; split <= FusionLapLength; split++)
+        {
+            ResetFusionCpu(control);
+            ResetFusionCpu(compiled);
+            ExecuteFusionSlice(control, split, cycleLimit);
+            ExecuteFusionSlice(compiled, split, cycleLimit);
+            AssertSameState(control, controlBus, compiled, compiledBus);
+            if (split < FusionLapLength)
+            {
+                ExecuteFusionSlice(control, FusionLapLength - split, cycleLimit);
+                ExecuteFusionSlice(compiled, FusionLapLength - split, cycleLimit);
+                AssertSameState(control, controlBus, compiled, compiledBus);
+            }
+
+            Assert.Equal(FusionLapLength, compiled.Counters.PureTraceBatchInstructions);
+            Assert.Equal(0, compiled.Counters.V2TraceHandoffExecutions);
+        }
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(5, false)]
+    [InlineData(5, true)]
+    public void ACodeWriteInvalidatesTheFusedInteriorEntry(int split, bool atBatchEntry)
+    {
+        var controlBus = new FastRamBus(fusionFixture: true);
+        var compiledBus = new FastRamBus(fusionFixture: true);
+        using var control = M68kJitCore.CreateM68040ForTesting(controlBus, enableV2: false);
+        using var compiled = M68kJitCore.CreateM68040(compiledBus, enableUncachedFastRamTraces: true);
+        WarmFusedEdge(compiled);
+        ResetFusionCpu(control);
+        ResetFusionCpu(compiled);
+
+        ExecuteFusionSlice(control, split, cycleLimit: true);
+        ExecuteFusionSlice(compiled, split, cycleLimit: true);
+        AssertSameState(control, controlBus, compiled, compiledBus);
+        var pc = control.State.ProgramCounter;
+        const ushort opcode = 0x5681; // ADDQ.L #3,D1
+        controlBus.PatchWord(pc, opcode);
+        var boundary = new SliceBoundary(fixedDeadline: true);
+        if (atBatchEntry)
+            boundary.AtBatchEntry = () => compiledBus.PatchWord(pc, opcode);
+        else
+            compiledBus.PatchWord(pc, opcode);
+
+        ExecuteFusionSlice(control, FusionLapLength - split, cycleLimit: true);
+        Assert.Equal(FusionLapLength - split, compiled.ExecuteInstructions(FusionLapLength,
+            FusionLapLength, boundary));
+        Assert.Null(boundary.AtBatchEntry);
+        Assert.True(compiled.GetJitStatistics().Invalidations > 0);
+        AssertSameState(control, controlBus, compiled, compiledBus);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void FusedFastRamEdgeInvalidatesBothBlocks(bool patchTarget, bool atBatchEntry)
+    {
+        var controlBus = new FastRamBus(fusionFixture: true);
+        var compiledBus = new FastRamBus(fusionFixture: true);
+        using var control = M68kJitCore.CreateM68040ForTesting(controlBus, enableV2: false);
+        using var compiled = M68kJitCore.CreateM68040(compiledBus, enableUncachedFastRamTraces: true);
+        WarmFusedEdge(compiled);
+        ResetFusionCpu(control);
+        ResetFusionCpu(compiled);
+
+        var pc = patchTarget ? FusionTarget : FusionRoot;
+        var opcode = (ushort)(patchTarget ? 0x5681 : 0x5480);
+        controlBus.PatchWord(pc, opcode);
+        var boundary = new SliceBoundary(fixedDeadline: true);
+        if (atBatchEntry)
+            boundary.AtBatchEntry = () => compiledBus.PatchWord(pc, opcode);
+        else
+            compiledBus.PatchWord(pc, opcode);
+
+        ExecuteFusionSlice(control, FusionLapLength, cycleLimit: true);
+        Assert.Equal(FusionLapLength, compiled.ExecuteInstructions(FusionLapLength,
+            FusionLapLength, boundary));
+        Assert.Null(boundary.AtBatchEntry);
+        Assert.True(compiled.GetJitStatistics().Invalidations > 0);
+        AssertSameState(control, controlBus, compiled, compiledBus);
+    }
+
+    private static void WarmFusedEdge(M68kJitCore cpu)
+    {
+        ResetFusionCpu(cpu);
+        var boundary = new SliceBoundary(fixedDeadline: true);
+        for (var attempt = 0; attempt < 200; attempt++)
+        {
+            var before = cpu.GetJitStatistics().CompiledInstructions;
+            var handoffs = cpu.Counters.V2TraceHandoffExecutions;
+            for (var lap = 0; lap < 64; lap++)
+                Assert.Equal(FusionLapLength, cpu.ExecuteInstructions(FusionLapLength,
+                    cpu.State.Cycles + FusionLapLength, boundary));
+            if (cpu.Counters.V2TierPromotions > 0 &&
+                cpu.GetJitStatistics().CompiledInstructions - before == 64 * FusionLapLength &&
+                cpu.Counters.V2TraceHandoffExecutions == handoffs)
+                return;
+            Thread.Sleep(2);
+        }
+        Assert.Fail("The hot source should retire both blocks in one compiled trace. " + DescribeExecution(cpu));
+    }
+
+    private static void ResetFusionCpu(M68kJitCore cpu)
+    {
+        cpu.ResetForBenchmark(FusionRoot, Stack);
+        cpu.State.D[0] = uint.MaxValue;
+        cpu.State.D[1] = 0x80000000;
+        cpu.State.D[2] = 0x7FFFFFFF;
+        cpu.State.StatusRegister = 0x2710;
+    }
+
+    private static void ExecuteFusionSlice(M68kJitCore cpu, int instructions, bool cycleLimit)
+    {
+        var allowance = instructions + (cycleLimit ? 1 : 0);
+        var deadline = cpu.State.Cycles + instructions + (cycleLimit ? 0 : 1);
+        Assert.Equal(instructions, cpu.ExecuteInstructions(allowance, deadline, new SliceBoundary(true)));
+    }
+
     private static M68kJitCore CreateCpu(FastRamBus bus, bool jit)
     {
         var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: jit, enableUncachedFastRamTraces: jit);
@@ -226,11 +465,15 @@ public sealed class M68040FastRamLoopTests
     {
         public bool PreservesBusDeadlineOnEarlyReturn => fixedDeadline;
         internal int LargestBusBatch { get; private set; }
+        internal Action? AtBatchEntry { get; set; }
 
         public bool BeforeInstruction() => true;
         public void AfterInstruction(long previousCycle, long currentCycle) { }
         public bool TryBeginBusAccessTraceBatch(M68kCpuState state, long target, out long deadline)
         {
+            var onEntry = AtBatchEntry;
+            AtBatchEntry = null;
+            onEntry?.Invoke();
             deadline = target;
             return deadline > state.Cycles;
         }
@@ -244,13 +487,38 @@ public sealed class M68040FastRamLoopTests
 
     private sealed class FastRamBus : IM68kBus, IM68kCodeReader, IM68kJitBus, IM68kJitFastMemoryBus
     {
-        internal byte[] Memory { get; } = new byte[4096];
+        internal byte[] Memory { get; }
+        private readonly uint _stack;
         internal bool StackObserved { get; set; }
         private readonly uint[] _generations = new uint[16];
         public event Action<uint, int>? JitCodeRangeWritten;
 
-        internal FastRamBus()
+        internal FastRamBus(bool fusionFixture = false, bool mappedFixture = false)
         {
+            Memory = new byte[mappedFixture ? 0x6000 : 0x1000];
+            _stack = mappedFixture ? MappedStack : Stack;
+            if (mappedFixture)
+            {
+                BinaryPrimitives.WriteUInt32BigEndian(At(RootTable, 4), PointerTable | 2);
+                BinaryPrimitives.WriteUInt32BigEndian(At(PointerTable + ((Code >> 18) & 127) * 4, 4), PageTable | 2);
+                foreach (var page in new uint[] { 0, 4, 5 })
+                    BinaryPrimitives.WriteUInt32BigEndian(At(PageTable + page * 4, 4), (Code + (page << 12)) | 0x21);
+            }
+            if (fusionFixture)
+            {
+                PatchWord(FusionRoot, 0x5280); // ADDQ.L #1,D0
+                PatchWord(FusionRoot + 2, 0xD280); // ADD.L D0,D1
+                PatchWord(FusionRoot + 4, 0xB382); // EOR.L D1,D2
+                PatchWord(FusionRoot + 6, 0x6000); // BRA.W FusionTarget
+                PatchWord(FusionRoot + 8, unchecked((ushort)(FusionTarget - (FusionRoot + 8))));
+                PatchWord(FusionTarget, 0x5481); // ADDQ.L #2,D1
+                PatchWord(FusionTarget + 2, 0xB181); // EOR.L D0,D1
+                PatchWord(FusionTarget + 4, 0x5282); // ADDQ.L #1,D2
+                PatchWord(FusionTarget + 6, 0x6000); // BRA.W FusionRoot
+                PatchWord(FusionTarget + 8, (ushort)(FusionRoot - (FusionTarget + 8)));
+                return;
+            }
+
             PatchWord(Code, 0x5287); // ADDQ.L #1,D7
             var pc = Code + 2;
             for (var call = 0; call < CallCount; call++, pc += 4)
@@ -264,7 +532,7 @@ public sealed class M68040FastRamLoopTests
             PatchWord(Callee + 2, 0x5280); // ADDQ.L #1,D0
             PatchWord(Callee + 4, 0x4280); // CLR.L D0
             PatchWord(Callee + 6, 0x4E75); // RTS
-            BinaryPrimitives.WriteUInt32BigEndian(At(Operand, 4), uint.MaxValue);
+            BinaryPrimitives.WriteUInt32BigEndian(At(mappedFixture ? MappedOperand : Operand, 4), uint.MaxValue);
         }
 
         private Span<byte> At(uint address, int size) => Memory.AsSpan((int)(address - Code), size);
@@ -356,7 +624,7 @@ public sealed class M68040FastRamLoopTests
         public bool TryGetJitUnwatchedFastRam(uint address, int size, out byte[] memory, out int offset)
         {
             var mapped = TryGetJitZeroWaitWriteMemory(address, size, out memory, out offset, out _);
-            return mapped && !StackObserved && address >= Stack - 32 && (ulong)address + (uint)size <= Stack;
+            return mapped && !StackObserved && address >= _stack - 32 && (ulong)address + (uint)size <= _stack;
         }
 
         public void CompleteJitZeroWaitWrite(uint address, int size)

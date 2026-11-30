@@ -245,7 +245,7 @@ public sealed class M68040UncachedJitTests
         var tier = Enum.Parse(compile.GetParameters()[1].ParameterType, tierName);
         return (Delegate)compile.Invoke(null,
             [code, tier, instructions, code, instructions.Sum(instruction => instruction.Length),
-                pureCpu, false, true, false, false, false, true, true])!;
+                pureCpu, false, true, false, false, false, true, true, false])!;
     }
 
     public enum CodeChange

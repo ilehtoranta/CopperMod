@@ -19,15 +19,50 @@ namespace Copper68k
         private Dictionary<uint, int>? _fastRamLoopEntries;
         private Dictionary<uint, FastRamLoop>? _fastRamLoops;
 
+        // The 040 timed data path currently accesses RAM directly with the
+        // data cache enabled. Keep instruction caching and other CACR modes
+        // on their existing paths.
+        private bool CanUseFastRamLoopCacheState =>
+            State.CacheControlRegister == 0 ||
+            (State.CacheControlRegister == 0x8000_0000 && State.M68040Mmu.CanGuardIdentityAtc);
+
+        private bool CanUseFastRamLoopAddress(uint address, int bytes, M68kBusAccessKind kind)
+        {
+            var mmu = State.M68040Mmu;
+            return mmu.DirectIdentityAccessEnabled || (mmu.CanGuardIdentityAtc &&
+                mmu.HasReadyIdentityAtcRange(address, bytes, kind,
+                    (State.StatusRegister & M68kCpuState.Supervisor) != 0));
+        }
+
+        private int TryExecuteMappedFastRamLoop(
+            int remaining, long? target, IM68kInstructionBoundary boundary)
+        {
+            if (!_canPromoteFastRamLoops || !target.HasValue || !State.M68040Mmu.CanGuardIdentityAtc ||
+                !CanUseFastRamLoopCacheState || _instructionFrequency.Enabled ||
+                (State.StatusRegister & 0xC000) != 0 ||
+                _fallback is M68kAdvancedTimingInterpreter { HasPendingM68040MovemContinuation: true } ||
+                boundary is not IM68kBusAccessTraceBatchBoundary batch)
+                return 0;
+
+            if (_fastRamResume?.Loop != null)
+                return TryResumeFastRamLoop(remaining, target, boundary);
+
+            var root = State.ProgramCounter;
+            return _fastRamLoops != null && _fastRamLoops.TryGetValue(root, out var loop)
+                ? ExecuteFastRamLoopBatch(loop, root, remaining, target.Value, batch)
+                : 0;
+        }
+
         // A promoted loop borrows the current V2 batch. Every instruction
         // still retires at the 040 zero-wait floor. The compiler eliminates
         // stores and computations that are private until that slice returns.
         private void ObserveFastRamLoopBackedge(uint from, uint target, IM68kBusAccessTraceBatchBoundary boundary)
         {
             if (_fastRamLoops?.Count >= 16 || (_fastRamLoops?.ContainsKey(target) ?? false) ||
-                State.CacheControlRegister != 0 ||
-                target >= from || from - target > 2048 ||
-                !State.M68040Mmu.DirectIdentityAccessEnabled || _jitBus == null)
+                !CanUseFastRamLoopCacheState || _instructionFrequency.Enabled ||
+                (State.StatusRegister & 0xC000) != 0 ||
+                target >= from || from - target > 2048 || _jitBus == null ||
+                !CanUseFastRamLoopAddress(target, 2, M68kBusAccessKind.CpuInstructionFetch))
                 return;
 
             var entries = _fastRamLoopEntries ??= new();
@@ -115,6 +150,7 @@ namespace Copper68k
             public ushort ReadHostWord(uint pc)
             {
                 if (pc >= 0x01000000 ||
+                    !cpu.CanUseFastRamLoopAddress(pc, 2, M68kBusAccessKind.CpuInstructionFetch) ||
                     !cpu.IsM68040PhysicalAddressMapped(pc, 2, M68kBusAccessKind.CpuInstructionFetch) ||
                     !code.IsJitCodeAddress(pc, 2, M68kBusAccessKind.CpuInstructionFetch) ||
                     !bus.TryGetJitZeroWaitReadMemory(pc, 2, out _, out _, out var kind) ||
@@ -154,12 +190,19 @@ namespace Copper68k
             if (_fastRamLoops == null || !_fastRamLoops.TryGetValue(root, out var loop))
                 return 0;
 
+            return ExecuteFastRamLoopBatch(loop, root, remaining, target, boundary);
+        }
+
+        private int ExecuteFastRamLoopBatch(FastRamLoop loop, uint root, int remaining, long target,
+            IM68kBusAccessTraceBatchBoundary boundary)
+        {
             var previous = State.Cycles;
             _uncachedCodeChanged = false;
             _guardedBatchMustExit = false;
             if (!boundary.TryBeginBusAccessTraceBatch(State, target, out var deadline) ||
-                _guardedBatchMustExit || Normalize(State.ProgramCounter) != root ||
-                !State.M68040Mmu.DirectIdentityAccessEnabled)
+                _guardedBatchMustExit || State.Stopped || State.Halted || State.ProgramCounter != root ||
+                !CanUseFastRamLoopCacheState || (State.StatusRegister & 0xC000) != 0 ||
+                _fallback is M68kAdvancedTimingInterpreter { HasPendingM68040MovemContinuation: true })
                 return 0;
 
             var executed = loop.Execute(this, remaining, deadline, boundary.PreservesBusDeadlineOnEarlyReturn,
@@ -182,8 +225,8 @@ namespace Copper68k
             while (plan.Count < instructionLimit && M68kDecoder.TryDecode(code, pc,
                 out var instruction, out _, M68kJitCpuModel.M68040))
             {
-                var next = Normalize(pc + (uint)instruction.Length);
-                var target = Normalize(instruction.BranchBase + unchecked((uint)instruction.Displacement));
+                var next = pc + (uint)instruction.Length;
+                var target = unchecked(instruction.BranchBase + (uint)instruction.Displacement);
                 plan.Add(instruction);
                 switch (instruction.Operation)
                 {
@@ -251,8 +294,8 @@ namespace Copper68k
             var resume = _fastRamResume!;
             var loop = resume.Loop!;
             resume.Loop = null;
-            if (!target.HasValue || _instructionFrequency.Enabled || State.CacheControlRegister != 0 ||
-                (State.StatusRegister & 0xC000) != 0 || !State.M68040Mmu.DirectIdentityAccessEnabled ||
+            if (!target.HasValue || _instructionFrequency.Enabled || !CanUseFastRamLoopCacheState ||
+                (State.StatusRegister & 0xC000) != 0 ||
                 boundary is not IM68kBusAccessTraceBatchBoundary { PreservesBusDeadlineOnEarlyReturn: true } batch ||
                 !resume.Matches(State))
                 return 0;
@@ -262,7 +305,7 @@ namespace Copper68k
             _guardedBatchMustExit = false;
             if (!batch.TryBeginBusAccessTraceBatch(State, target.Value, out var deadline) ||
                 _guardedBatchMustExit || State.Stopped || State.Halted || _instructionFrequency.Enabled ||
-                State.CacheControlRegister != 0 || !State.M68040Mmu.DirectIdentityAccessEnabled ||
+                !CanUseFastRamLoopCacheState ||
                 _fallback is M68kAdvancedTimingInterpreter { HasPendingM68040MovemContinuation: true } ||
                 !resume.Matches(State))
                 return 0;
@@ -488,8 +531,10 @@ namespace Copper68k
                 out int wholeLapInstructions)
             {
                 wholeLapInstructions = 0;
-                if (allowance < _length || target - cpu.State.Cycles < _length || !MatchesAddressInputs(cpu.State.A) ||
-                    !TryBindMemory(cpu))
+                var budget = Math.Min(allowance, target - cpu.State.Cycles);
+                if (budget <= 0 ||
+                    (budget < _length && (!allowFragment || cpu.State.M68040Mmu.DirectIdentityAccessEnabled)) ||
+                    !MatchesAddressInputs(cpu.State.A) || !TryBindMemory(cpu))
                     return 0;
                 var executed = ExecuteFromHead(cpu, allowance, target, allowFragment, out wholeLapInstructions,
                     out var nextIndex);
@@ -523,6 +568,8 @@ namespace Copper68k
                 var bus = cpu._fastMemoryBus!;
                 foreach (var pair in _codePages)
                 {
+                    if (!cpu.CanUseFastRamLoopAddress(pair.Key, 256, M68kBusAccessKind.CpuInstructionFetch))
+                        return false;
                     if (cpu._jitBus!.GetJitCodePageGeneration(pair.Key) != pair.Value)
                     {
                         cpu._fastRamLoops!.Remove(Root);
@@ -531,13 +578,16 @@ namespace Copper68k
                         return false;
                     }
                 }
-                if (!cpu.IsM68040PhysicalAddressMapped(_stackAddress, _stackLength, M68kBusAccessKind.CpuDataWrite) ||
+                if (!cpu.CanUseFastRamLoopAddress(_stackAddress, _stackLength, M68kBusAccessKind.CpuDataWrite) ||
+                    !cpu.CanUseFastRamLoopAddress(_stackAddress, _stackLength, M68kBusAccessKind.CpuDataRead) ||
+                    !cpu.IsM68040PhysicalAddressMapped(_stackAddress, _stackLength, M68kBusAccessKind.CpuDataWrite) ||
                     !bus.TryGetJitUnwatchedFastRam(_stackAddress, _stackLength, out var stack, out var offset) ||
                     !ReferenceEquals(stack, _memory.Stack) || offset + _stackLength != _memory.StackStart)
                     return false;
                 for (var i = 0; i < _reads.Length; i++)
                 {
-                    if (!cpu.IsM68040PhysicalAddressMapped(_reads[i], 4, M68kBusAccessKind.CpuDataRead) ||
+                    if (!cpu.CanUseFastRamLoopAddress(_reads[i], 4, M68kBusAccessKind.CpuDataRead) ||
+                        !cpu.IsM68040PhysicalAddressMapped(_reads[i], 4, M68kBusAccessKind.CpuDataRead) ||
                         !bus.TryReadJitZeroWaitMemory(_reads[i], M68kOperandSize.Long, out _memory.ReadValues[i]))
                         return false;
                 }

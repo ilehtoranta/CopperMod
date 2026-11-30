@@ -1067,10 +1067,11 @@ namespace Copper68k
                 int traced;
                 try
                 {
-                    // Paged/transparent accesses retain the interpreter's timed
-                    // walks, permission checks and model-specific fault frames.
+                    // Only the Fast RAM loop tier can prove that every access
+                    // in the slice is already covered by an identity ATC entry.
                     traced = _cpuModel == M68kJitCpuModel.M68040 && !State.M68040Mmu.DirectIdentityAccessEnabled
-                        ? 0 : TryExecuteTrace(maxInstructions - instructions, targetCycle, boundary);
+                        ? TryExecuteMappedFastRamLoop(maxInstructions - instructions, targetCycle, boundary)
+                        : TryExecuteTrace(maxInstructions - instructions, targetCycle, boundary);
                 }
                 catch (M68040MmuFaultException ex) when (_cpuModel == M68kJitCpuModel.M68040)
                 {
@@ -1226,7 +1227,15 @@ namespace Copper68k
                     return 0;
             }
 
-            if (!_traces.TryGetValue(pc, out var trace))
+            var trace = _fastRamFusionContinuation;
+            if (trace != null)
+            {
+                _fastRamFusionContinuation = null;
+                if (pc != _fastRamFusionContinuationPc || InstructionCacheEnabled)
+                    trace = null;
+            }
+
+            if (trace == null && !_traces.TryGetValue(pc, out trace))
             {
                 if (_canPromoteFastRamLoops && targetCycle.HasValue &&
                     boundary is IM68kBusAccessTraceBatchBoundary loopBoundary)
@@ -1242,7 +1251,7 @@ namespace Copper68k
                 return 0;
             }
 
-            if (!TryValidateTraceGeneration(pc, ref trace))
+            if (!TryValidateTraceGeneration(trace.Root, ref trace))
             {
                 _pendingFallbackReason = M68kJitFallbackReason.GenerationMismatch;
                 return 0;
@@ -1543,7 +1552,7 @@ namespace Copper68k
                     ClearPendingV2OutOfBlockBranch();
                     break;
                 }
-                MaybePromoteV2Trace(current, executed);
+                CompleteV2TraceExecution(current, executed);
                 if (current.M68000V2Pipeline == M68000V2PipelineMode.Preserve)
                 {
                     // The next trace must make its own decision about this live queue.
@@ -1636,6 +1645,8 @@ namespace Copper68k
                     break;
                 }
 
+                if (_uncachedFastRamTraces && pc < current.CodeStart)
+                    ObserveFastRamFusionEdge(current, pc);
                 current = next;
                 pendingHandoff = true;
             }
@@ -2256,7 +2267,8 @@ namespace Copper68k
                 return true;
             }
 
-            return maxInstructions == 1 && (trace.Compiled == null || trace.M68000V2Pipeline == M68000V2PipelineMode.Preserve);
+            return maxInstructions == 1 && (trace.HasFastRamFusionEntries || trace.Compiled == null ||
+                trace.M68000V2Pipeline == M68000V2PipelineMode.Preserve);
         }
 
         private static bool IsRomTraceRoot(uint root)
@@ -2371,7 +2383,7 @@ namespace Copper68k
                     ClearPendingV2OutOfBlockBranch();
                     break;
                 }
-                MaybePromoteV2Trace(current, executed);
+                CompleteV2TraceExecution(current, executed);
                 if (!_v2PendingOutOfBlockBranch)
                 {
                     if (State.Cycles >= batchTargetCycle && remaining > 0)
@@ -2591,6 +2603,10 @@ namespace Copper68k
             if (opcodeAvailable && _cpuModel == M68kJitCpuModel.M68040)
             {
                 RecordM68040FpuFallback(opcode);
+                if (_canPromoteFastRamLoops && opcode >= 0x6200 && opcode < 0x7000 &&
+                    State.LastInstructionProgramCounter == root && State.M68040Mmu.CanGuardIdentityAtc &&
+                    boundary is IM68kBusAccessTraceBatchBoundary batch)
+                    ObserveFastRamLoopBackedge(root, State.ProgramCounter, batch);
             }
 
             if (opcodeAvailable && ShouldFlushM68040JitAfterFallback(root, opcode))
@@ -3938,6 +3954,9 @@ namespace Copper68k
                 return false;
             }
 
+            if (input.FusionEdge is { } edge && !IsFastRamFusionPlan(input.Root, v2Trace, edge))
+                return false;
+
             var codeStart = input.CurrentCodeStart;
             var codeEnd = Normalize(input.CurrentCodeStart + (uint)input.CurrentByteLength);
             ExtendCodeRange(ref codeStart, ref codeEnd, v2Trace.CodeStart, v2Trace.ByteLength);
@@ -4615,7 +4634,8 @@ namespace Copper68k
             bool m68040TranslationChecksEnabled,
             bool m68040DirectRamEnabled,
             bool guardCodeWrites,
-            bool minimalCycleTiming)
+            bool minimalCycleTiming,
+            bool fastRamFusion = false)
         {
             var compiled = CompileV2(
                 root,
@@ -4630,7 +4650,8 @@ namespace Copper68k
                 m68040TranslationChecksEnabled,
                 m68040DirectRamEnabled,
                 guardCodeWrites,
-                minimalCycleTiming);
+                minimalCycleTiming,
+                fastRamFusion);
             return new V2TraceCompilation(
                 compiled,
                 plan.Tier,
@@ -4876,8 +4897,21 @@ namespace Copper68k
             return true;
         }
 
-        private void MaybePromoteV2Trace(TraceEntry trace, int executed)
+        private void CompleteV2TraceExecution(TraceEntry trace, int executed)
         {
+            if (trace.HasFastRamFusionEntries)
+            {
+                // Only a fused trace that just committed an interior PC can
+                // borrow that entry at the next dispatch.
+                var pc = State.ProgramCounter;
+                if (pc != trace.Root)
+                {
+                    _fastRamFusionContinuation = trace;
+                    _fastRamFusionContinuationPc = pc;
+                }
+                return;
+            }
+
             if (!_v2Enabled || trace.V2Compiled == null || executed <= 0 || _v2DisabledRoots.Contains(trace.Root))
             {
                 return;
@@ -6421,7 +6455,8 @@ namespace Copper68k
             bool m68040TranslationChecksEnabled,
             bool m68040DirectRamEnabled,
             bool guardCodeWrites,
-            bool minimalCycleTiming)
+            bool minimalCycleTiming,
+            bool fastRamFusion = false)
         {
             if (m68040TranslationChecksEnabled)
             {
@@ -6470,7 +6505,8 @@ namespace Copper68k
                     !useM68000MemoryHelpers,
                     useM68000MemoryHelpers && !preserveM68000Pipeline,
                     preserveM68000Pipeline,
-                    minimalCycleTiming)
+                    minimalCycleTiming,
+                    fastRamFusion)
                 : CompileV2BusAccessBatch(
                     root,
                     tier,
@@ -6532,7 +6568,8 @@ namespace Copper68k
             bool useM68020BriefIndexedAddressing,
             bool deferM68000CycleFloor,
             bool preserveM68000Pipeline,
-            bool minimalCycleTiming)
+            bool minimalCycleTiming,
+            bool fastRamFusion)
         {
             var method = new DynamicMethod(
                 "M68kV2Trace_" + tier + "_" + root.ToString("X6"),
@@ -6566,9 +6603,12 @@ namespace Copper68k
                 context.PipelineDivideOperand = il.DeclareLocal(typeof(uint));
             context.SetFpuExceptionRegisterWriteback(dirtyDataRegisters, dirtyAddressRegisters);
             var fastReadFailureLabels = new List<(Label Label, uint ProgramCounter)>();
-            context.EmitLoadState(root, returnZero, loadDataRegisters, loadAddressRegisters);
+            context.EmitLoadState(root, returnZero, loadDataRegisters, loadAddressRegisters, checkEntry: !fastRamFusion);
 
-            il.Emit(OpCodes.Br, labels[addressToIndex[root]]);
+            if (fastRamFusion)
+                EmitFastRamFusionEntry(il, context, root, labels, addressToIndex, returnZero);
+            else
+                il.Emit(OpCodes.Br, labels[addressToIndex[root]]);
             for (var i = 0; i < instructions.Length; i++)
             {
                 var instruction = instructions[i];
@@ -15758,11 +15798,14 @@ namespace Copper68k
             }
 
             _traces.Remove(root);
+            if (ReferenceEquals(_fastRamFusionContinuation, trace))
+                _fastRamFusionContinuation = null;
             _v2TraceHits.Remove(root);
             _v2TraceBranchExits.Remove(root);
             _v2UnsupportedGraphHoleExits.Remove(root);
             _v2ZeroInstructionExits.Remove(root);
             _v2BlockedPromotionTiers.Remove(root);
+            _fastRamFusionCandidates?.Remove(root);
             _v2HandoffQueuePressures.Remove(root);
             _v2BranchPressureLimitedRoots.Remove(root);
             _v2BranchPressureQueuedTargets.Remove(root);
@@ -15915,6 +15958,7 @@ namespace Copper68k
 
         private void ClearRuntimeState()
         {
+            _fastRamFusionCandidates?.Clear();
             _fastRamLoopEntryProbes?.Clear();
             _fastRamLoopEntries?.Clear();
             _fastRamLoops?.Clear();
@@ -15964,6 +16008,7 @@ namespace Copper68k
 
         private void ResetExecutionTransientState()
         {
+            _fastRamFusionContinuation = null;
             _compiledM68040FpuExceptionPending = false;
             _directPseudoFastAccessCount = 0;
             _directPseudoFastLongAccessBits = 0;
@@ -16220,6 +16265,9 @@ namespace Copper68k
 
         private void RecordAsyncCompileFailure(M68kJitCompileResult result)
         {
+            if (result.Key.Kind == M68kJitCompileKind.FastRamFusion)
+                return;
+
             if (result.Key.Kind == M68kJitCompileKind.Promotion)
             {
                 BlockV2PromotionTier(result.Key.Root, result.Key.Tier);
@@ -16315,6 +16363,9 @@ namespace Copper68k
 
         private static bool AsyncTraceResultImprovesExistingTrace(TraceEntry existing, TraceEntry candidate)
         {
+            if (existing.HasFastRamFusionEntries)
+                return false;
+
             if (candidate.V2Compiled == null)
             {
                 return false;
@@ -16344,9 +16395,12 @@ namespace Copper68k
                 return;
             }
 
+            var fastRamFusion = result.Key.Kind == M68kJitCompileKind.FastRamFusion;
             if (!_traces.TryGetValue(plan.Root, out var current) ||
-                current.V2Compiled == null ||
-                current.V2Tier >= plan.Tier)
+                current.V2Compiled == null || current.HasFastRamFusionEntries ||
+                (fastRamFusion
+                    ? !CanInstallFastRamFusion(current, plan)
+                    : current.V2Tier >= plan.Tier))
             {
                 _counters.AsyncCompletedDiscardedSuperseded++;
                 return;
@@ -16388,7 +16442,8 @@ namespace Copper68k
                         promotion.Compiled.Instructions,
                         promotion.Compiled.PureCpuBatchEligible,
                         promotion.Compiled.HasInternalLoop)
-                    : M68000V2PipelineMode.Discard);
+                    : M68000V2PipelineMode.Discard,
+                hasFastRamFusionEntries: fastRamFusion);
             AddTrace(updated);
             _counters.AsyncCompletedInstalled++;
             _v2TraceBranchExits[plan.Root] = 0;
@@ -17117,6 +17172,12 @@ namespace Copper68k
                 FastReadOnlyFailureLabel = failureLabel;
             }
 
+            public void EmitLoadProgramCounter()
+            {
+                _il.Emit(OpCodes.Ldloc, State);
+                _il.Emit(OpCodes.Call, ProgramCounterProperty.GetMethod!);
+            }
+
             public void EmitLoadState(
                 uint root,
                 Label returnZero,
@@ -17131,8 +17192,7 @@ namespace Copper68k
                 _il.Emit(OpCodes.Stloc, State);
                 if (checkEntry)
                 {
-                    _il.Emit(OpCodes.Ldloc, State);
-                    _il.Emit(OpCodes.Call, ProgramCounterProperty.GetMethod!);
+                    EmitLoadProgramCounter();
                     EmitLoadUIntConstant(_il, root);
                     _il.Emit(OpCodes.Bne_Un, returnZero);
                 }
@@ -18065,7 +18125,8 @@ namespace Copper68k
         private enum M68kJitCompileKind
         {
             Trace,
-            Promotion
+            Promotion,
+            FastRamFusion
         }
 
         private enum M68kTraceDelegatePolicy
@@ -18350,7 +18411,8 @@ namespace Copper68k
                 uint currentCodeStart,
                 int currentByteLength,
                 M68kJitCodeSnapshot snapshot,
-                M68kTraceCompilationOptions options)
+                M68kTraceCompilationOptions options,
+                FastRamFusionEdge? fusionEdge = null)
             {
                 Root = root;
                 Tier = tier;
@@ -18358,8 +18420,10 @@ namespace Copper68k
                 CurrentByteLength = currentByteLength;
                 Snapshot = snapshot;
                 Options = options;
+                FusionEdge = fusionEdge;
             }
 
+            public FastRamFusionEdge? FusionEdge { get; }
             public uint Root { get; }
 
             public V2TraceTier Tier { get; }
@@ -18510,7 +18574,8 @@ namespace Copper68k
                     priority,
                     branchPressurePromotion,
                     M68kJitCompileKind.Promotion,
-                    new M68kJitCompileKey(promotion.Root, promotion.Tier, M68kJitCompileKind.Promotion),
+                    new M68kJitCompileKey(promotion.Root, promotion.Tier, promotion.FusionEdge.HasValue
+                        ? M68kJitCompileKind.FastRamFusion : M68kJitCompileKind.Promotion),
                     default,
                     promotion);
 
@@ -18569,11 +18634,13 @@ namespace Copper68k
                         promotionPlan.M68040TranslationChecksEnabled,
                         promotionPlan.M68040DirectRamEnabled,
                         promotionPlan.GuardCodeWrites,
-                        promotionPlan.MinimalCycleTiming);
+                        promotionPlan.MinimalCycleTiming,
+                        fastRamFusion: Key.Kind == M68kJitCompileKind.FastRamFusion);
                     PrepareCompiledTrace(compiled.Compiled!);
                     return M68kJitCompileResult.ForPromotion(
                         Epoch,
                         BranchPressurePromotion,
+                        Key,
                         stopwatch,
                         GetCompileAllocatedBytes(allocationStart),
                         new M68kPromotionCompileSuccess(
@@ -18635,6 +18702,7 @@ namespace Copper68k
             public static M68kJitCompileResult ForPromotion(
                 int epoch,
                 bool branchPressurePromotion,
+                M68kJitCompileKey key,
                 Stopwatch stopwatch,
                 long compileAllocatedBytes,
                 M68kPromotionCompileSuccess promotion)
@@ -18644,7 +18712,7 @@ namespace Copper68k
                     succeeded: true,
                     stopwatch.ElapsedMilliseconds,
                     compileAllocatedBytes,
-                    new M68kJitCompileKey(promotion.Plan.Root, promotion.Plan.Tier, M68kJitCompileKind.Promotion),
+                    key,
                     M68kJitCompileReason.Promotion,
                     null,
                     promotion);
@@ -18952,7 +19020,8 @@ namespace Copper68k
                 bool v2PureCpuBatchEligible,
                 M68000V2PipelineMode m68000V2Pipeline,
                 bool m68040TranslationChecksEnabled,
-                uint m68040MmuGeneration)
+                uint m68040MmuGeneration,
+                bool hasFastRamFusionEntries = false)
             {
                 Root = root;
                 CodeStart = codeStart;
@@ -18961,6 +19030,7 @@ namespace Copper68k
                 EndGeneration = endGeneration;
                 CodeWords = codeWords;
                 InstructionKindPrefixes = instructionKindPrefixes;
+                HasFastRamFusionEntries = hasFastRamFusionEntries;
                 Compiled = compiled;
                 PureCpuBatchEligible = pureCpuBatchEligible;
                 PureCompiled = pureCompiled;
@@ -18996,6 +19066,7 @@ namespace Copper68k
 
             public CompiledTrace? V2Compiled { get; }
 
+            public bool HasFastRamFusionEntries { get; }
             public V2TraceTier V2Tier { get; }
 
             public int V2InstructionCount { get; }
@@ -19029,7 +19100,8 @@ namespace Copper68k
                     V2PureCpuBatchEligible,
                     M68000V2Pipeline,
                     M68040TranslationChecksEnabled,
-                    M68040MmuGeneration);
+                    M68040MmuGeneration,
+                    HasFastRamFusionEntries);
 
             public TraceEntry WithV2(
                 uint codeStart,
@@ -19042,7 +19114,8 @@ namespace Copper68k
                 int instructionCount,
                 bool hasInternalLoop,
                 bool pureCpuBatchEligible,
-                M68000V2PipelineMode m68000V2Pipeline)
+                M68000V2PipelineMode m68000V2Pipeline,
+                bool hasFastRamFusionEntries = false)
                 => new TraceEntry(
                     Root,
                     codeStart,
@@ -19061,7 +19134,8 @@ namespace Copper68k
                     pureCpuBatchEligible,
                     m68000V2Pipeline,
                     M68040TranslationChecksEnabled,
-                    M68040MmuGeneration);
+                    M68040MmuGeneration,
+                    hasFastRamFusionEntries);
         }
 
         private sealed class NoOpBoundary : IM68kInstructionBoundary

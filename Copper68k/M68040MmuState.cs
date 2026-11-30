@@ -26,7 +26,9 @@ internal sealed class M68040MmuState
     public uint Generation { get; private set; }
     public bool Enabled => (_tc & 0x8000) != 0;
     internal bool DirectIdentityAccessEnabled => BypassTranslation ||
-        (!Enabled && ((_itt0 | _itt1 | _dtt0 | _dtt1) & 0x8000) == 0);
+        (!Enabled && !HasTransparentTranslation);
+    internal bool CanGuardIdentityAtc => Enabled && !HasTransparentTranslation;
+    private bool HasTransparentTranslation => ((_itt0 | _itt1 | _dtt0 | _dtt1) & 0x8000) != 0;
     internal uint OffsetMask => (_tc & 0x4000) != 0 ? 0x1FFFu : 0xFFFu;
 
     private void Set(ref uint field, uint value)
@@ -59,6 +61,32 @@ internal sealed class M68040MmuState
         return !Enabled;
     }
 
+    // A hit with U/M already set has no timed table traffic or descriptor writes.
+    // The logical bus splits accesses at 4 KiB boundaries even with 8 KiB pages.
+    internal bool HasReadyIdentityAtcRange(uint address, int byteCount, M68kBusAccessKind kind, bool supervisor)
+    {
+        if ((address & 0xFFF) + (uint)byteCount > 0x1000)
+            return false;
+
+        var mask = OffsetMask;
+        var page = address & ~mask;
+        var instruction = kind == M68kBusAccessKind.CpuInstructionFetch;
+        var write = kind == M68kBusAccessKind.CpuDataWrite;
+        ref var entry = ref GetAtcEntry(page, mask, instruction);
+        var required = write ? 0x19u : 0x09u;
+        return entry.Valid && entry.Key == GetAtcKey(page, instruction, supervisor) &&
+            (entry.Descriptor & ~mask) == page &&
+            (entry.Descriptor & required) == required &&
+            (supervisor || (entry.Descriptor & 0x80) == 0) &&
+            (!write || (!entry.UpperWriteProtected && (entry.Descriptor & 4) == 0));
+    }
+
+    private static ulong GetAtcKey(uint page, bool instruction, bool supervisor)
+        => ((ulong)page << 2) | (instruction ? 2ul : 0ul) | (supervisor ? 1ul : 0ul);
+
+    private ref Entry GetAtcEntry(uint page, uint mask, bool instruction)
+        => ref _atc[((page >> (mask == 0xFFF ? 12 : 13)) & 63) + (instruction ? 64 : 0)];
+
     public bool TryTranslate(uint address, M68kBusAccessKind kind, bool write, bool supervisor,
         Func<uint, uint> read, out uint physical, out M68040MmuFault fault, Action<uint, uint>? store = null)
     {
@@ -74,8 +102,8 @@ internal sealed class M68040MmuState
         var mask = OffsetMask;
         var page = address & ~mask;
         var instruction = kind == M68kBusAccessKind.CpuInstructionFetch;
-        var key = ((ulong)page << 2) | (instruction ? 2ul : 0ul) | (supervisor ? 1ul : 0ul);
-        ref var cached = ref _atc[((page >> (mask == 0xFFF ? 12 : 13)) & 63) + (instruction ? 64 : 0)];
+        var key = GetAtcKey(page, instruction, supervisor);
+        ref var cached = ref GetAtcEntry(page, mask, instruction);
         uint descriptor, descriptorAddress; bool upperWriteProtected;
         try
         {
