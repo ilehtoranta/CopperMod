@@ -427,16 +427,23 @@ namespace Copper68k
             var transfer = fault.MovesFunctionCode is byte alternate
                 ? (uint)MovesTransferAttributes(alternate)
                 : ((sr & M68kCpuState.Supervisor) != 0 ? 4u : 0u) | (instruction ? 2u : 1u);
-            var size = fault.OperandByteCount == 1 ? 0u : fault.OperandByteCount == 2 ? 1u : 2u;
-            if (fault.ByteCount == 16)
+            var size = fault.OperandByteCount switch
             {
-                size = 3;
+                1 => 0u,
+                2 => 1u,
+                8 or 16 => 3u, // Double precision or MOVE16.
+                _ => 2u
+            };
+            if (fault.ByteCount == 16)
                 transfer |= 8; // TT=1 identifies MOVE16.
-            }
+
             var faultAddress = instruction ? pc : fault.OperandAddress;
+            // An aligned double uses two physical longwords but is one aligned operand.
+            bool misalignedFragment = faultAddress != fault.LogicalAddress &&
+                (fault.OperandByteCount != 8 || (faultAddress & 7) != 0);
             // With IO set, MA distinguishes a demanded extension word from
             // the opcode. The address and restart PC both identify the opcode.
-            bool ma = instruction ? fault.InstructionExtension : faultAddress != fault.LogicalAddress;
+            bool ma = instruction ? fault.InstructionExtension : misalignedFragment;
             var access = readModifyWrite ? 3u : fault.Write ? 1u : 2u;
             var fslw = fault.FaultReason | (instruction ? 0x8000u : 0u) | (ma ? 0x08000000u : 0u) |
                 (fault.Locked ? 0x02000000u : 0u) |

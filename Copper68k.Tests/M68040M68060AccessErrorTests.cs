@@ -448,6 +448,85 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal(bits, stored);
     }
 
+    [Theory]
+    [InlineData(false, false, 0x2000u, 0x2000u, 4, 0x01650020u, true)]
+    [InlineData(false, false, 0x2000u, 0x2004u, 4, 0x01650020u, true)]
+    [InlineData(true,  false, 0x2000u, 0x2000u, 4, 0x00e50010u, true)]
+    [InlineData(true,  false, 0x2000u, 0x2004u, 4, 0x00e50010u, true)]
+    [InlineData(false, false, 0x2ffcu, 0x3000u, 4, 0x09650020u, true)]
+    [InlineData(true,  false, 0x2ffcu, 0x3000u, 4, 0x08e50010u, true)]
+    [InlineData(false, false, 0x2ffeu, 0x3000u, 2, 0x09650020u, true)]
+    [InlineData(true,  false, 0x2ffeu, 0x3000u, 2, 0x08e50010u, true)]
+    [InlineData(false, true,  0x2ffcu, 0x3000u, 0, 0x09650400u, true)]
+    [InlineData(true,  true,  0x2ffcu, 0x3000u, 0, 0x08e50400u, true)]
+    [InlineData(false, true,  0x3000u, 0x3000u, 0, 0x01650400u, true)]
+    [InlineData(true,  true,  0x3000u, 0x3000u, 0, 0x00e50400u, true)]
+    [InlineData(false, false, 0x2000u, 0x2004u, 4, 0x01650020u, false)]
+    [InlineData(true,  false, 0x2000u, 0x2004u, 4, 0x00e50010u, false)]
+    public void Mc68060FmoveDoubleFaultReportsOriginalOperandAndRetries(
+        bool write, bool missingPage, uint address, uint faultAddress, int faultWidth, uint expectedStatus, bool autoUpdate)
+    {
+        const ulong bits = 0x3ff8_1234_5678_9abc;
+        var value = ExtF80Math.FromBinary64Bits(bits).Value;
+        var initialAddress = write && autoUpdate ? address + 8 : address;
+        ushort opcode = autoUpdate ? (write ? (ushort)0xf220 : (ushort)0xf218) : (ushort)0xf210;
+        var bus = NewBus(opcode, write ? (ushort)0x7400 : (ushort)0x5400);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        for (uint offset = 0; offset < 8; offset++)
+            bus.Initialize(Physical(address + offset), write ? 0u : ValueByte(offset), 1);
+        var kind = write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead;
+        if (missingPage)
+            bus.Initialize(0x440c, 0, 4);
+        else
+            bus.Arm(Physical(faultAddress), kind);
+
+        using var cpu = Create(bus, M68kCpuModel.M68060, true);
+        cpu.State.A[0] = initialAddress;
+        var fpu = cpu.State.M68040Fpu;
+        fpu.Fpiar = 0x1920;
+        fpu.Fpsr = 0x08000408;
+        fpu.FP[0] = write ? value : ExtF80.PositiveZero;
+
+        cpu.ExecuteInstruction();
+
+        if (missingPage)
+            Assert.Empty(bus.Rejected);
+        else
+        {
+            var rejected = Assert.Single(bus.Rejected);
+            Assert.Equal((Physical(faultAddress), faultWidth, kind), (rejected.Address, rejected.Width, rejected.Kind));
+        }
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(address, bus.Peek(frame + 8, 4));
+        Assert.Equal(expectedStatus, bus.Peek(frame + 12, 4));
+        Assert.Equal(initialAddress, cpu.State.A[0]);
+        Assert.Equal(0x1920u, fpu.Fpiar);
+        Assert.Equal(0x08000408u, fpu.Fpsr);
+        Assert.Equal(write ? value : ExtF80.PositiveZero, fpu.FP[0]);
+
+        if (missingPage)
+        {
+            bus.Initialize(0x440c, 0xb001, 4);
+            cpu.State.M68040Mmu.Flush();
+        }
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        Assert.Equal(!write && autoUpdate ? address + 8 : address, cpu.State.A[0]);
+        Assert.Equal(0x1000u, fpu.Fpiar);
+        Assert.Equal(value, fpu.FP[0]);
+        for (uint offset = 0; offset < 8; offset++)
+            Assert.Equal(ValueByte(offset), bus.Peek(Physical(address + offset), 1));
+
+        static uint Physical(uint logical) => logical + (logical < 0x3000 ? 0x7000u : 0x8000u);
+        static uint ValueByte(uint offset) => (byte)(bits >> (int)((7 - offset) * 8));
+    }
+
     [Fact]
     public void FmoveWithPendingOverflowRetriesAfterSecondPageTranslationFault()
     {

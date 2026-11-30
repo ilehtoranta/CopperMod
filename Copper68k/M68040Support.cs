@@ -1709,6 +1709,9 @@ namespace Copper68k
         internal void MarkReadOnlyOperand()
             => Fault = Fault with { ReadOnlyOperand = true };
 
+        internal void CaptureDoublePrecisionOperand(uint address)
+            => Fault = Fault with { SplitOperand = (address, 8) };
+
         internal void CaptureIntegerWriteSource(uint source)
             => Fault = Fault with { IntegerWriteSource = source };
 
@@ -3999,9 +4002,13 @@ namespace Copper68k
             {
                 return ReadFpuMemoryOperand(opcode, format, address);
             }
-            catch (M68040MmuFaultException) when (mode is 3 or 4)
+            catch (M68040MmuFaultException ex) when (mode is 3 or 4 ||
+                format == 5 && _profile.Model == M68kAcceleratorModel.M68060)
             {
-                WriteGeneralRegister(true, register, originalAddressRegister);
+                if (mode is 3 or 4)
+                    WriteGeneralRegister(true, register, originalAddressRegister);
+                if (format == 5 && _profile.Model == M68kAcceleratorModel.M68060)
+                    ex.CaptureDoublePrecisionOperand(address);
                 throw;
             }
         }
@@ -4156,8 +4163,16 @@ namespace Copper68k
                     var vector = ApplyFpuDestinationExceptions(value, converted.Flags, format);
                     if (M68040FpuHelpers.ShouldCommitDestination(format, vector))
                     {
-                        WriteLong(address, (uint)(converted.Value >> 32));
-                        WriteFpuLongword(address, (uint)converted.Value, vector, command, source, offset: 4);
+                        try
+                        {
+                            WriteLong(address, (uint)(converted.Value >> 32));
+                            WriteFpuLongword(address, (uint)converted.Value, vector, command, source, offset: 4);
+                        }
+                        catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68060)
+                        {
+                            ex.CaptureDoublePrecisionOperand(address);
+                            throw;
+                        }
                     }
 
                     return vector;
