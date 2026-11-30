@@ -306,6 +306,13 @@ public sealed class SyntheticM68040NestedWritebackFaultTests(ITestOutputHelper o
         e.ControlChecks["exception sequence"] = (s => s.ExceptionSequence, sequence);
         var originalD = (uint[])e.D.Clone(); var originalA = (uint[])e.A.Clone();
         var stores = new List<(uint Address, int Width, uint Value)>(); var faulted = false; var steps = 0; var faults = 0;
+        var expectedBusStores = new List<(uint Address, int Width, uint Value)>();
+        var operandStore = (Address: addresses[faultSlot - 1], Width: width, Value: values[faultSlot - 1]);
+        var fragments = SyntheticM68040WritebackProgram.OperandWriteTransfers(operandStore);
+        uint rejectedByte = operandStore.Address + (uint)faultByte;
+        int rejectedIndex = Array.FindIndex(fragments, f => unchecked(rejectedByte - f.Address) < (uint)f.Width);
+        if (rejectedIndex < 0) throw new InvalidOperationException("Rejected byte is outside the store");
+        var rejectedTransfer = fragments[rejectedIndex];
         bus.Accesses.Clear();
         while (e.Pc != Next)
         {
@@ -337,10 +344,16 @@ public sealed class SyntheticM68040NestedWritebackFaultTests(ITestOutputHelper o
                         var at = nested + 44 + ((addresses[faultSlot - 1] + (uint)b) & 3);
                         e.Memory[at] = (byte)(values[faultSlot - 1] >> (8 * (width - 1 - b))); e.MemoryMasks[at] = 255;
                     }
-                    bus.Arm(addresses[faultSlot - 1] + (uint)faultByte, M68kBusAccessKind.CpuDataWrite);
+                    foreach (var fragment in fragments.AsSpan(0, rejectedIndex))
+                    {
+                        e.Write(fragment.Address, fragment.Value, fragment.Width, m.Model);
+                        expectedBusStores.Add(fragment);
+                    }
+                    bus.Arm(rejectedByte, M68kBusAccessKind.CpuDataWrite);
                     Execute("nested fault entry");
-                    if (bus.Rejected.Count != faults || bus.Rejected[^1].Address != addresses[faultSlot - 1] ||
-                        bus.Rejected[^1].Width != width) throw new InvalidOperationException("Wrong handler-store rejection count/address/width");
+                    if (bus.Rejected.Count != faults || bus.Rejected[^1].Address != rejectedTransfer.Address ||
+                        bus.Rejected[^1].Width != rejectedTransfer.Width)
+                        throw new InvalidOperationException("Wrong handler-store rejection count/address/width");
                     for (uint b = 8; b < 60; b++) e.Memory[nested + b] = bus.Peek(nested + b);
                     e.MemoryMasks.Clear();
                     ushort[] ns = [wbStatus, 0, 0]; uint[] na = [addresses[faultSlot - 1], 0, 0];
@@ -360,6 +373,8 @@ public sealed class SyntheticM68040NestedWritebackFaultTests(ITestOutputHelper o
                             continue; // Explicit nested service returns after the faulted MOVES.
                         }
                         program.Expect(ni, m, e, nested, ns, na, nd, nestedD, nestedA, (uint)fc, stacks, nestedStores);
+                        if (ni.Operation.StartsWith("store-"))
+                            expectedBusStores.AddRange(SyntheticM68040WritebackProgram.OperandWriteTransfers(nestedStores[^1]));
                         if (ni.Operation == "return")
                         { stacks[handlerBank] = nested + 60; M68040StackFixture.SetStacks(e, stacks, savedSr); e.Pc = resume; returned = true; }
                         Execute("nested " + ni.Operation);
@@ -375,6 +390,8 @@ public sealed class SyntheticM68040NestedWritebackFaultTests(ITestOutputHelper o
             else
             {
                 program.Expect(i, m, e, frame, statuses, addresses, data, originalD, originalA, 7, stacks, stores);
+                if (i.Operation.StartsWith("store-"))
+                    expectedBusStores.AddRange(SyntheticM68040WritebackProgram.OperandWriteTransfers(stores[^1]));
                 if (i.Operation == "return")
                 { stacks[handlerBank] = frame + 60; M68040StackFixture.SetStacks(e, stacks, sr); e.Pc = Next; }
                 Execute("outer " + i.Operation);
@@ -382,9 +399,12 @@ public sealed class SyntheticM68040NestedWritebackFaultTests(ITestOutputHelper o
         }
         if (!faulted || faults != faultDepth || !stores.SequenceEqual(addresses.Select((a, n) => (a, widths[n], values[n]))))
             throw new InvalidOperationException("WB1/WB2/WB3 completion order differs");
-        var operandWrites = bus.Accesses.Where(a => a.Write && addresses.Contains(a.Address))
+        var operandBytes = addresses.SelectMany((address, n) =>
+            Enumerable.Range(0, widths[n]).Select(offset => address + (uint)offset)).ToHashSet();
+        var operandWrites = bus.Accesses.Where(a => a.Write && operandBytes.Contains(a.Address))
             .Select(a => (a.Address, a.Width, a.Value));
-        if (!operandWrites.SequenceEqual(stores)) throw new InvalidOperationException("A handler store was repeated or omitted");
+        if (!operandWrites.SequenceEqual(expectedBusStores))
+            throw new InvalidOperationException("Handler store fragments differed in count, address, width, or value");
         e.Pc = Next + 2; e.D[7] = 0x55; e.Sr &= 0xfff0; Execute("following MOVEQ");
 
         void Execute(string stage)

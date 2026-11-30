@@ -103,6 +103,7 @@ public sealed class SyntheticM68040WritebackTests(ITestOutputHelper output)
         var sequence = m.Core.State.ExceptionSequence;
         var originalD = (uint[])e.D.Clone(); var originalA = (uint[])e.A.Clone(); var originalDfc = m.Core.State.DestinationFunctionCode;
         var stores = new List<(uint Address, int Width, uint Value)>();
+        var operandTransfers = new List<(uint Address, int Width, uint Value)>();
         M68040StackFixture.SetStacks(e, stacks, e.Sr);
         e.ControlChecks["SFC"] = (s => s.SourceFunctionCode, m.Core.State.SourceFunctionCode);
         e.ControlChecks["DFC"] = (s => s.DestinationFunctionCode, originalDfc);
@@ -112,7 +113,7 @@ public sealed class SyntheticM68040WritebackTests(ITestOutputHelper output)
         e.ControlChecks["no handler exception"] = (s => s.ExceptionSequence, sequence);
         e.ControlChecks["writeback order/width/value"] = (_ => m.Bus.Accesses
             .Where(a => a.Write && a.Address is >= 0x4200 and < 0x4254)
-            .Select(a => (a.Address, a.Width, a.Value)).SequenceEqual(stores) ? 0u : 1u, 0);
+            .Select(a => (a.Address, a.Width, a.Value)).SequenceEqual(operandTransfers) ? 0u : 1u, 0);
         for (var slot = 1; slot <= 3; slot++)
             if ((mask & (1 << (slot - 1))) == 0)
                 for (var n = 0; n < 8; n++) e.ForbiddenOperandReads.Add(frame + (uint)SyntheticM68040WritebackProgram.AddressOffset(slot) + (uint)n);
@@ -125,6 +126,8 @@ public sealed class SyntheticM68040WritebackTests(ITestOutputHelper output)
                 if (++steps > 120) throw new InvalidOperationException("Handler did not terminate");
                 var instruction = program.Instructions.Single(i => i.Pc == e.Pc);
                 program.Expect(instruction, m, e, frame, statuses, addresses, encoded, originalD, originalA, originalDfc, stacks, stores);
+                if (instruction.Operation.StartsWith("store-"))
+                    operandTransfers.AddRange(SyntheticM68040WritebackProgram.OperandWriteTransfers(stores[^1]));
                 if (instruction.Operation == "return")
                 { stacks[handlerBank] = frame + 60; M68040StackFixture.SetStacks(e, stacks, savedSr); e.Pc = Target; }
                 failure = Execute(m, e, batch);

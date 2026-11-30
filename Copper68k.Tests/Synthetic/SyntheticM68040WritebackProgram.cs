@@ -134,6 +134,16 @@ internal sealed class SyntheticM68040WritebackProgram
             default: throw new InvalidOperationException(i.Operation);
         }
     }
+    // MC68040UM 7.3: misaligned noncacheable longs use aligned fragments.
+    internal static (uint Address, int Width, uint Value)[] OperandWriteTransfers(
+        (uint Address, int Width, uint Value) store)
+    {
+        var (address, width, value) = store;
+        if (width != 4 || (address & 3) == 0) return [store];
+        if ((address & 1) == 0) return [(address, 2, value >> 16), (address + 2, 2, value & 0xffff)];
+        return [(address, 1, value >> 24), (address + 1, 2, (value >> 8) & 0xffff), (address + 3, 1, value & 0xff)];
+    }
+
     private static void Flags(ArchitecturalExpectation e, uint value, int width)
     {
         var mask = width == 1 ? 0xffu : width == 2 ? 0xffffu : uint.MaxValue;
