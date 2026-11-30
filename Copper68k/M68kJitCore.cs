@@ -1400,7 +1400,7 @@ namespace Copper68k
                 _instructionFrequency.Enabled ||
                 boundary is not IM68kPureCpuTraceBatchBoundary batchBoundary)
             {
-                return TryExecuteV2BusAccessTraceBatch(trace, maxInstructions, targetCycle, boundary, out _);
+                return TryExecuteV2BusAccessTraceBatch(trace, maxInstructions, targetCycle, boundary, out _, out _);
             }
 
             var previousCycle = State.Cycles;
@@ -1429,7 +1429,8 @@ namespace Copper68k
                 maxInstructions,
                 batchTargetCycle,
                 boundary,
-                out var outOfBlockHandoffTrace);
+                out var outOfBlockHandoffTrace,
+                out var handoffFetchFault);
             if (executed == 0)
             {
                 _counters.SideExits++;
@@ -1441,8 +1442,9 @@ namespace Copper68k
             }
 
             batchBoundary.AfterPureCpuTraceBatch(previousCycle, State.Cycles, executed);
-            _counters.DirectIlInstructions += executed;
-            _counters.DirectCpuIlInstructions += executed;
+            int compiledInstructions = executed - (handoffFetchFault ? 1 : 0);
+            _counters.DirectIlInstructions += compiledInstructions;
+            _counters.DirectCpuIlInstructions += compiledInstructions;
             _counters.PureTraceBatchExecutions++;
             _counters.PureTraceBatchInstructions += executed;
             _counters.PureTraceBatchBoundaryCallsSaved += Math.Max(0, executed - 1);
@@ -1461,11 +1463,17 @@ namespace Copper68k
                     maxInstructions - executed,
                     targetCycle,
                     boundary,
-                    out var handoffBlockReason);
+                    out var handoffBlockReason,
+                    out var busFetchFault);
                 if (handoffExecuted is int handoffCount && handoffCount > 0)
                 {
-                    _counters.V2TraceHandoffExecutions++;
-                    _counters.V2TraceHandoffInstructions += handoffCount;
+                    int compiledHandoffInstructions = handoffCount - (busFetchFault ? 1 : 0);
+                    if (compiledHandoffInstructions > 0)
+                    {
+                        _counters.V2TraceHandoffExecutions++;
+                        _counters.V2TraceHandoffInstructions += compiledHandoffInstructions;
+                    }
+
                     return executed + handoffCount;
                 }
 
@@ -1482,9 +1490,11 @@ namespace Copper68k
             int maxInstructions,
             long batchTargetCycle,
             IM68kInstructionBoundary boundary,
-            out TraceEntry outOfBlockHandoffTrace)
+            out TraceEntry outOfBlockHandoffTrace,
+            out bool handoffFetchFault)
         {
             outOfBlockHandoffTrace = TraceEntry.Empty;
+            handoffFetchFault = false;
             var totalExecuted = 0;
             var remaining = maxInstructions;
             var current = trace;
@@ -1495,6 +1505,14 @@ namespace Copper68k
                 !State.Stopped &&
                 current.V2Compiled != null)
             {
+                if (pendingHandoff && TryGetCompiledFetchFault(current.Root, out var fetchFault))
+                {
+                    ClearPendingV2OutOfBlockBranch();
+                    DeliverM68040CompiledMmuFault(fetchFault, current.Root);
+                    handoffFetchFault = true;
+                    return totalExecuted + 1;
+                }
+
                 if (totalExecuted != 0)
                 {
                     _counters.TraceHits++;
@@ -2131,9 +2149,11 @@ namespace Copper68k
             int maxInstructions,
             long? targetCycle,
             IM68kInstructionBoundary boundary,
-            out string unavailableReason)
+            out string unavailableReason,
+            out bool fetchFault)
         {
             unavailableReason = string.Empty;
+            fetchFault = false;
             if (trace.V2Compiled == null)
             {
                 unavailableReason = "no-v2";
@@ -2189,9 +2209,10 @@ namespace Copper68k
                 return null;
             }
 
-            if (State.Cycles < batchTargetCycle && TryGetCompiledFetchFault(trace.Root, out var fetchFault))
+            if (State.Cycles < batchTargetCycle && TryGetCompiledFetchFault(trace.Root, out var entryFault))
             {
-                DeliverM68040CompiledMmuFault(fetchFault, trace.Root);
+                fetchFault = true;
+                DeliverM68040CompiledMmuFault(entryFault, trace.Root);
                 batchBoundary.AfterBusAccessTraceBatch(previousCycle, State.Cycles, 1);
                 return 1;
             }
@@ -2204,7 +2225,8 @@ namespace Copper68k
                 batchTargetCycle,
                 batchBoundary,
                 out var directCpuInstructions,
-                out var directMemoryInstructions);
+                out var directMemoryInstructions,
+                out fetchFault);
             if (executed == 0)
             {
                 _counters.SideExits++;
@@ -2215,7 +2237,7 @@ namespace Copper68k
             }
 
             batchBoundary.AfterBusAccessTraceBatch(previousCycle, State.Cycles, executed);
-            _counters.DirectIlInstructions += executed;
+            _counters.DirectIlInstructions += executed - (fetchFault ? 1 : 0);
             _counters.DirectCpuIlInstructions += directCpuInstructions;
             _counters.DirectMemoryIlInstructions += directMemoryInstructions;
             _counters.V2BusAccessBatchExecutions++;
@@ -2244,8 +2266,10 @@ namespace Copper68k
             long batchTargetCycle,
             IM68kBusAccessTraceBatchBoundary boundary,
             out int directCpuInstructions,
-            out int directMemoryInstructions)
+            out int directMemoryInstructions,
+            out bool handoffFetchFault)
         {
+            handoffFetchFault = false;
             var totalExecuted = 0;
             var remaining = maxInstructions;
             var current = trace;
@@ -2259,6 +2283,14 @@ namespace Copper68k
                 current.V2Compiled != null &&
                 current.M68000V2Pipeline != M68000V2PipelineMode.Preserve)
             {
+                if (pendingHandoff && TryGetCompiledFetchFault(current.Root, out var fetchFault))
+                {
+                    ClearPendingV2OutOfBlockBranch();
+                    DeliverM68040CompiledMmuFault(fetchFault, current.Root);
+                    handoffFetchFault = true;
+                    return totalExecuted + 1;
+                }
+
                 if (totalExecuted != 0)
                 {
                     _counters.TraceHits++;

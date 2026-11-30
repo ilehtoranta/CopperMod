@@ -799,6 +799,91 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void V2HandoffRaisesFetchFaultBeforeTheTargetLongMove(bool sourceReadsMemory, bool targetReadsMemory)
+    {
+        const uint source = 0x2000;
+        const uint target = 0x5000;
+        const uint stack = 0x4700;
+        const uint sourceData = 0x4200, targetData = 0x4300;
+        const uint targetValue = 0x12345678;
+        const uint sourceValue = 1;
+        var memory = new FaultBus();
+        memory.Initialize(source, sourceReadsMemory ? 0x2010u : 0x7001u, 2); // MOVE.L (A0),D0 or MOVEQ #1,D0
+        memory.Initialize(source + 2, 0x60002ffc, 4); // BRA.W $5000
+        memory.Initialize(target, targetReadsMemory ? 0x2211u : 0x2202u, 2); // MOVE.L (A1),D1 or MOVE.L D2,D1
+        memory.Initialize(target + 2, 0x60fc, 2); // BRA.S $5000
+        memory.Initialize(sourceData, sourceValue, 4);
+        memory.Initialize(targetData, targetValue, 4);
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(Handler, 0x4e73, 2); // RTE
+        var bus = new ImmutableCodeBus(memory, source + 6);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: true);
+        cpu.Reset(target, stack);
+        SetRegisters();
+        for (int n = 0; n < 150; n++)
+            Assert.Equal(2, cpu.ExecuteInstructions(2, cpu.State.Cycles + 1000, new Boundary()));
+        for (int n = 0; n < 150; n++)
+        {
+            cpu.ResetForBenchmark(source, stack); // Retain the compiled traces.
+            SetRegisters();
+            Assert.Equal(4, cpu.ExecuteInstructions(4, cpu.State.Cycles + 1000, new Boundary()));
+            Assert.Equal(targetValue, cpu.State.D[1]);
+        }
+        Assert.True(cpu.Counters.V2TraceHandoffExecutions > 0);
+
+        cpu.ResetForBenchmark(source, stack);
+        SetRegisters();
+        memory.Accesses.Clear();
+        memory.Arm(target, M68kBusAccessKind.CpuInstructionFetch);
+        Assert.Equal(2, cpu.ExecuteInstructions(2, cpu.State.Cycles + 1000, new Boundary()));
+        Assert.Equal(target, cpu.State.ProgramCounter);
+        Assert.Empty(memory.Rejected);
+
+        cpu.ResetForBenchmark(source, stack);
+        SetRegisters();
+        memory.Accesses.Clear();
+        var sequence = cpu.State.ExceptionSequence;
+        var boundary = new Boundary(() => cpu.State.ExceptionSequence == sequence, singleBatch: true);
+        Assert.Equal(3, cpu.ExecuteInstructions(4, cpu.State.Cycles + 1000, boundary));
+        Assert.Equal(3, boundary.Instructions);
+        Assert.Equal(sourceReadsMemory ? 3 : targetReadsMemory ? 1 : 0, boundary.BusBatchInstructions);
+        Assert.Equal(sourceReadsMemory ? 0 : targetReadsMemory ? 2 : 3, boundary.PureBatchInstructions);
+        Assert.Equal(0, cpu.Counters.FallbackInstructions);
+        Assert.Equal(2, cpu.Counters.DirectIlInstructions);
+        Assert.Equal(sourceValue, cpu.State.D[0]);
+        Assert.Equal(0u, cpu.State.D[1]);
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(stack - 60, frame);
+        Assert.Equal(target, memory.Peek(frame + 2, 4));
+        Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
+        Assert.Equal(0x0146u, memory.Peek(frame + 12, 2));
+        Assert.Equal(target, memory.Peek(frame + 20, 4));
+        var rejected = Assert.Single(memory.Rejected);
+        Assert.Equal((target, 2, M68kBusAccessKind.CpuInstructionFetch), (rejected.Address, rejected.Width, rejected.Kind));
+        Assert.DoesNotContain(memory.Accesses, access => access.Address == targetData);
+        Assert.Equal(sourceReadsMemory ? 1 : 0, memory.Accesses.Count(access => access.Address == sourceData));
+
+        Execute(cpu); // RTE
+        Assert.Equal(target, cpu.State.ProgramCounter);
+        Execute(cpu);
+        Assert.Equal(target + 2, cpu.State.ProgramCounter);
+        Assert.Equal(targetValue, cpu.State.D[1]);
+
+        void SetRegisters()
+        {
+            cpu.State.CacheControlRegister = 0x8000;
+            cpu.State.A[0] = sourceData;
+            cpu.State.A[1] = targetData;
+            cpu.State.D[2] = targetValue;
+        }
+    }
+
+    [Theory]
     [InlineData("interpreter", false, 4)]
     [InlineData("interpreter", true, 4)]
     [InlineData("classic", false, 4)]
