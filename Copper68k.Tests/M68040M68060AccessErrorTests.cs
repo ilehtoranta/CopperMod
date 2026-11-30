@@ -3694,6 +3694,142 @@ public sealed class M68040M68060AccessErrorTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void M68060DataAtcNoAllocateMissWalksAgainOnNextLongword(bool write)
+    {
+        const uint descriptor = 0x4408;
+        ushort opcode = write ? (ushort)0x2080 : (ushort)0x2010; // MOVE.L D0,(A0) or (A0),D0
+        var bus = NewBus(opcode, opcode);
+        bus.Initialize(0x9000, 0x12345678, 4);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        using var cpu = Create(bus, M68kCpuModel.M68060, true);
+        PlaceExceptionDataInTransparentRegion(cpu, bus);
+        cpu.State.M68040Mmu.TranslationControl |= 0x2000; // TC.NAD
+        cpu.State.A[0] = 0x2000;
+        cpu.State.D[0] = 0x89abcdef;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+        Assert.Equal(write ? 0x9019u : 0x9009u, bus.Peek(descriptor, 4));
+        Assert.Equal(write ? 0x89abcdefu : 0x12345678u, bus.Peek(0x9000, 4));
+        bus.Accesses.Clear();
+        bus.Arm(descriptor, M68kBusAccessKind.CpuDataRead);
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        var rejected = Assert.Single(bus.Rejected);
+        Assert.Equal((descriptor, 4), (rejected.Address, rejected.Width));
+        Assert.DoesNotContain(bus.Accesses, a => a.Address == 0x9000);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x1002u, bus.Peek(frame + 2, 4));
+        AssertTableSearchFaultFrame(M68kCpuModel.M68060, bus, frame, write);
+
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+    }
+
+    [Fact]
+    public void M68060DataAtcNoAllocateKeepsExistingEntryAndLetsFirstWriteSetModified()
+    {
+        var bus = NewBus(0x2210, 0x2411); // MOVE.L (A0),D1; MOVE.L (A1),D2
+        bus.Initialize(0x1004, 0x22102080, 4); // MOVE.L (A0),D1; MOVE.L D0,(A0)
+        bus.Initialize(0x1008, 0x20804e71, 4); // MOVE.L D0,(A0); NOP
+        bus.Initialize(0x4204, 0x4602, 4); // Logical 0x42000 collides with 0x2000 in the emulator ATC.
+        bus.Initialize(0x4608, 0xb001, 4);
+        bus.Initialize(0x9000, 0x12345678, 4);
+        bus.Initialize(0xb000, 0x76543210, 4);
+        using var cpu = Create(bus, M68kCpuModel.M68060, true);
+        cpu.State.A[0] = 0x2000;
+        cpu.State.A[1] = 0x42000;
+        cpu.State.D[0] = 0x89abcdef;
+
+        cpu.ExecuteInstruction(); // Warm the first translation through a read.
+        cpu.State.M68040Mmu.TranslationControl |= 0x2000;
+        cpu.ExecuteInstruction(); // A colliding miss still accesses memory.
+        Assert.Equal(0x76543210u, cpu.State.D[2]);
+        Assert.Equal(0xb009u, bus.Peek(0x4608, 4));
+        bus.Accesses.Clear();
+        cpu.ExecuteInstruction(); // The first translation is still cached.
+        Assert.Equal(0x12345678u, cpu.State.D[1]);
+        Assert.DoesNotContain(bus.Accesses, a => a.Address == 0x4408);
+        bus.Accesses.Clear();
+        cpu.ExecuteInstruction(); // Updating M on the existing entry walks the tables.
+        Assert.Single(bus.Accesses.Where(a => a.Address == 0x4408 && !a.Write));
+        Assert.Equal(0x9019u, bus.Peek(0x4408, 4));
+        Assert.Equal(0x89abcdefu, bus.Peek(0x9000, 4));
+        bus.Accesses.Clear();
+        cpu.ExecuteInstruction();
+        Assert.DoesNotContain(bus.Accesses, a => a.Address == 0x4408);
+        Assert.Equal(0x100au, cpu.State.ProgramCounter);
+    }
+
+    [Theory]
+    [InlineData(0x1000, M68kBusAccessKind.CpuInstructionFetch)]
+    [InlineData(0x2000, M68kBusAccessKind.CpuDataRead)]
+    public void M68060AtcNoAllocateKeepsInstructionAndDataPoliciesIndependent(
+        uint control, M68kBusAccessKind frozenKind)
+    {
+        var bus = NewBus(0x4e71, 0x4e71);
+        bus.Initialize(0x9000, 0x12345678, 4);
+        var state = new M68kCpuState();
+        state.StatusRegister = M68kCpuState.Supervisor;
+        state.M68040Mmu.SupervisorRootPointer = 0x4000;
+        state.M68040Mmu.TranslationControl = 0x8000 | control;
+        var logical = new M68040LogicalBus(bus, state, M68kAcceleratorModel.M68060);
+        long cycle = 0;
+
+        Assert.Equal(0x1234, logical.ReadWord(0x2000, ref cycle, M68kBusAccessKind.CpuInstructionFetch));
+        Assert.Equal(0x12345678u, logical.ReadLong(0x2000, ref cycle, M68kBusAccessKind.CpuDataRead));
+        Assert.Equal(0x9009u, bus.Peek(0x4408, 4));
+        bus.Accesses.Clear();
+
+        Assert.Equal(0x5678, logical.ReadWord(0x2002, ref cycle, M68kBusAccessKind.CpuInstructionFetch));
+        Assert.Equal(frozenKind == M68kBusAccessKind.CpuInstructionFetch ? 1 : 0,
+            bus.Accesses.Count(a => a.Address == 0x4408));
+        bus.Accesses.Clear();
+        Assert.Equal(0x12345678u, logical.ReadLong(0x2000, ref cycle, M68kBusAccessKind.CpuDataRead));
+        Assert.Equal(frozenKind == M68kBusAccessKind.CpuDataRead ? 1 : 0,
+            bus.Accesses.Count(a => a.Address == 0x4408));
+    }
+
+    [Theory]
+    [InlineData(false, 0xb041u, true)]
+    [InlineData(false, 0xb061u, false)]
+    [InlineData(true, 0xb041u, true)]
+    [InlineData(true, 0xb061u, false)]
+    public void M68060LongwordWriteFaultKeepsEffectiveCacheModeWithAtcNoAllocate(
+        bool noAllocate, uint descriptor, bool precise)
+    {
+        var bus = NewBus(0x22d8, 0x4e71); // MOVE.L (A0)+,(A1)+
+        bus.Initialize(0x9000, 0x12345678, 4);
+        bus.Initialize(0x440c, descriptor, 4);
+        using var cpu = Create(bus, M68kCpuModel.M68060, true);
+        PlaceExceptionDataInTransparentRegion(cpu, bus);
+        cpu.State.M68040Mmu.TranslationControl |= noAllocate ? 0x2000u : 0;
+        cpu.State.CacheControlRegister = 0x20000000; // CACR.ESB
+        cpu.State.A[0] = 0x2000;
+        cpu.State.A[1] = 0x3000;
+        bus.Arm(0xb000, M68kBusAccessKind.CpuDataWrite);
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Equal(precise ? 0x2000u : 0x2004u, cpu.State.A[0]);
+        Assert.Equal(precise ? 0x3000u : 0x3004u, cpu.State.A[1]);
+        Assert.Equal(precise ? 0x1000u : 0x1002u, bus.Peek(cpu.State.A[7] + 2, 4));
+        Assert.Equal(descriptor | 0x18, bus.Peek(0x440c, 4));
+        Assert.Single(bus.Accesses.Where(a => a.Address == 0x440c && !a.Write));
+        Assert.Single(bus.Rejected);
+    }
+
     private static void PlaceExceptionDataInTransparentRegion(IM68kCore cpu, FaultBus bus)
     {
         const uint vectors = 0x01000000;

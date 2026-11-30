@@ -92,19 +92,28 @@ internal sealed class M68040MmuState
     public bool TryTranslate(uint address, M68kBusAccessKind kind, bool write, bool supervisor,
         Func<uint, uint> read, out uint physical, out M68040MmuFault fault, Action<uint, uint>? store = null,
         bool isM68060 = false, bool probe = false)
+        => TryTranslate(address, kind, write, supervisor, read, out physical, out _, out fault, store, isM68060, probe);
+
+    public bool TryTranslate(uint address, M68kBusAccessKind kind, bool write, bool supervisor,
+        Func<uint, uint> read, out uint physical, out uint attributes, out M68040MmuFault fault,
+        Action<uint, uint>? store, bool isM68060, bool probe = false)
     {
-        physical = address; fault = default;
+        physical = address;
+        attributes = 0;
+        fault = default;
         if (BypassTranslation) return true;
         if (TryTransparent(address, kind, supervisor, out var transparent))
         {
             if (write && (transparent & 4) != 0)
                 return Fail(address, kind, write, 4, out fault, 0x100 | M68040MmuFault.TransparentTranslationHit);
+            attributes = transparent;
             return true;
         }
         if (!Enabled)
         {
             if (isM68060 && write && (_tc & DefaultWriteProtect) != 0)
                 return Fail(address, kind, write, 4, out fault, 0x100);
+            attributes = (uint)DefaultDataCacheMode << 5;
             return true;
         }
         var mask = OffsetMask;
@@ -112,7 +121,8 @@ internal sealed class M68040MmuState
         var instruction = kind == M68kBusAccessKind.CpuInstructionFetch;
         var key = GetAtcKey(page, instruction, supervisor);
         ref var cached = ref GetAtcEntry(page, mask, instruction);
-        if (cached.Valid && cached.Key == key)
+        bool hit = cached.Valid && cached.Key == key;
+        if (hit)
         {
             if (!supervisor && (cached.Descriptor & 0x80) != 0)
                 return Fail(address, kind, write, 0x80, out fault, 0x200);
@@ -122,6 +132,7 @@ internal sealed class M68040MmuState
             if (!write || (cached.Descriptor & 0x10) != 0)
             {
                 physical = (cached.Descriptor & ~mask) | (address & mask);
+                attributes = cached.Descriptor;
                 return true;
             }
         }
@@ -172,10 +183,14 @@ internal sealed class M68040MmuState
             if (writeProtected && !probe) return Fail(address, kind, write, 4, out fault, 0x100);
             // A debugger/compiler peek must not install an ATC entry: the real
             // access still has to perform timed table reads and U/M writes.
-            if (store is not null)
+            // TC.NAI/NAD freeze allocation on a miss. An existing hit can
+            // still update its translation and M bit on the first write.
+            uint noAllocate = instruction ? 0x1000u : 0x2000u;
+            if (store is not null && (hit || !isM68060 || (_tc & noAllocate) == 0))
                 cached = new Entry { Key = key, Descriptor = descriptor,
                     UpperWriteProtected = upperWriteProtected, Valid = true };
             physical = (descriptor & ~mask) | (address & mask);
+            attributes = descriptor;
             return true;
         }
         catch (Exception ex) when (ex is M68kEmulationException or IndexOutOfRangeException or ArgumentOutOfRangeException)
@@ -219,21 +234,7 @@ internal sealed class M68040MmuState
 
     private static bool Fail(uint address, M68kBusAccessKind kind, bool write, uint status, out M68040MmuFault fault, uint reason = 0x100)
     { fault = new(address, kind, write, status, FaultReason: reason); return false; }
-    internal uint? GetM68060DataCacheMode(uint address, bool supervisor)
-    {
-        if (TryTransparent(address, M68kBusAccessKind.CpuDataWrite, supervisor, out var attributes))
-            return (attributes >> 5) & 3;
-        if (!Enabled)
-            return (_tc >> 8) & 3; // TCR.DCO for an untranslated data access.
-
-        // A completed page translation installed this data ATC entry. Fault
-        // delivery must not repeat the table walk or its bus accesses.
-        var mask = OffsetMask;
-        var page = address & ~mask;
-        var key = ((ulong)page << 2) | (supervisor ? 1ul : 0ul);
-        ref var entry = ref _atc[(page >> (mask == 0xFFF ? 12 : 13)) & 63];
-        return entry.Valid && entry.Key == key ? (entry.Descriptor >> 5) & 3 : null;
-    }
+    internal byte DefaultDataCacheMode => (byte)((_tc >> 8) & 3); // MC68060 TCR.DCO.
 
     internal bool TryTransparent(uint address, M68kBusAccessKind kind, bool supervisor, out uint attributes)
     {

@@ -1667,7 +1667,8 @@ namespace Copper68k
         bool ReadOnlyOperand = false,
         bool PendingLongwordWriteback = false,
         (uint Address, uint Value)? FollowingLockedLongword = null,
-        bool? TransferSupervisor = null)
+        bool? TransferSupervisor = null,
+        byte? DataCacheMode = null)
     {
         internal const uint TransparentTranslationHit = 0x04; // MC68060 FSLW TTR.
         internal uint OperandAddress => SplitOperand?.Address ?? LogicalAddress;
@@ -2327,6 +2328,7 @@ namespace Copper68k
                 supervisor,
                 _readPhysicalLong,
                 out var physical,
+                out var attributes,
                 out var fault,
                 _timedTranslation ? _writePhysicalLong : null,
                 isM68060: !IsM68040))
@@ -2334,7 +2336,8 @@ namespace Copper68k
                 if (!IsPhysicalAddressMapped(physical, byteCount, accessKind))
                 {
                     bool transparent = _mmu.TryTransparent(address, translationKind, supervisor, out _);
-                    return ThrowPhysicalAddressFault(address, accessKind, write, byteCount, writeValue, supervisor, transparent);
+                    return ThrowPhysicalAddressFault(address, accessKind, write, byteCount, writeValue,
+                        supervisor, transparent, (byte)((attributes >> 5) & 3));
                 }
 
                 return physical;
@@ -2362,11 +2365,16 @@ namespace Copper68k
             int byteCount,
             uint? writeValue,
             bool? supervisor = null,
-            bool transparent = false)
+            bool transparent = false,
+            byte? dataCacheMode = null)
         {
             var fault = CreatePhysicalAddressFault(address, accessKind, write,
                 supervisor ?? ((_state.StatusRegister & M68kCpuState.Supervisor) != 0), transparent) with
-                { ByteCount = byteCount, WriteValue = writeValue };
+            {
+                ByteCount = byteCount,
+                WriteValue = writeValue,
+                DataCacheMode = !IsM68040 && write ? dataCacheMode ?? _mmu.DefaultDataCacheMode : null
+            };
             // The existing integer fallback writes predecrement longs as two
             // descending words. Preserve its transfers, while describing the
             // original operand in the 040 fault rather than one bus fragment.
