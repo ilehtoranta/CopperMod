@@ -89,7 +89,7 @@ internal sealed class M68040MmuState
 
     public bool TryTranslate(uint address, M68kBusAccessKind kind, bool write, bool supervisor,
         Func<uint, uint> read, out uint physical, out M68040MmuFault fault, Action<uint, uint>? store = null,
-        bool isM68060 = false)
+        bool isM68060 = false, bool probe = false)
     {
         physical = address; fault = default;
         if (BypassTranslation) return true;
@@ -107,6 +107,8 @@ internal sealed class M68040MmuState
         ref var cached = ref GetAtcEntry(page, mask, instruction);
         if (cached.Valid && cached.Key == key)
         {
+            if (!supervisor && (cached.Descriptor & 0x80) != 0)
+                return Fail(address, kind, write, 0x80, out fault, 0x200);
             if (write && (cached.UpperWriteProtected || (cached.Descriptor & 4) != 0))
                 return Fail(address, kind, write, 4, out fault, 0x100);
 
@@ -141,8 +143,10 @@ internal sealed class M68040MmuState
                 if ((descriptor & 3) == 2) return Fail(address, kind, write, 0, out fault, 0x800);
             }
             if ((descriptor & 1) == 0) return Fail(address, kind, write, 0, out fault, 0x400);
-            if (!supervisor && (descriptor & 0x80) != 0) return Fail(address, kind, write, 0x80, out fault, 0x200);
-            bool writeProtected = write && (upperWriteProtected || (descriptor & 4) != 0);
+            bool supervisorViolation = !supervisor && (descriptor & 0x80) != 0;
+            if (supervisorViolation && !probe)
+                return Fail(address, kind, write, 0x80, out fault, 0x200);
+            bool writeProtected = write && (supervisorViolation || upperWriteProtected || (descriptor & 4) != 0);
             if (store is not null && (!writeProtected || !isM68060))
             {
                 const uint used = 8;
@@ -158,7 +162,7 @@ internal sealed class M68040MmuState
                     descriptor |= required;
                 }
             }
-            if (writeProtected) return Fail(address, kind, write, 4, out fault, 0x100);
+            if (writeProtected && !probe) return Fail(address, kind, write, 4, out fault, 0x100);
             // A debugger/compiler peek must not install an ATC entry: the real
             // access still has to perform timed table reads and U/M writes.
             if (store is not null)
@@ -173,7 +177,8 @@ internal sealed class M68040MmuState
         }
     }
 
-    public void Probe(uint address, M68kBusAccessKind kind, bool write, bool supervisor, Func<uint, uint> read, Action<uint, uint>? store = null)
+    public void Probe(uint address, M68kBusAccessKind kind, bool write, bool supervisor,
+        Func<uint, uint> read, Action<uint, uint> store)
     {
         // PTEST explicitly replaces the matching ATC entry.
         var key = ((ulong)(address & ~OffsetMask) << 2) |
@@ -181,15 +186,28 @@ internal sealed class M68040MmuState
         Generation++;
         for (var i = 0; i < _atc.Length; i++)
             if (_atc[i].Valid && _atc[i].Key == key) _atc[i].Valid = false;
-        if (TryTranslate(address, kind, write, supervisor, read, out var physical, out var fault, store))
+        if (TryTransparent(address, kind, supervisor, out _))
         {
-            var transparent = TryTransparent(address, kind, supervisor, out var attributes);
-            var instruction = kind == M68kBusAccessKind.CpuInstructionFetch;
-            var entry = _atc[((address >> (OffsetMask == 0xFFF ? 12 : 13)) & 63) + (instruction ? 64 : 0)];
-            Status = transparent ? 2u : (physical & ~OffsetMask) | 1u |
-                (entry.Descriptor & 0x7F4) | (entry.UpperWriteProtected ? 4u : 0u);
+            Status = 3; // T | R
+            return;
         }
-        else Status = fault.Status;
+
+        // Without translation there is no descriptor result to report.
+        Status = 0;
+        if (!Enabled || BypassTranslation)
+            return;
+
+        if (TryTranslate(address, kind, write, supervisor, read, out var physical, out var fault, store, probe: true))
+        {
+            var mask = OffsetMask;
+            var entry = GetAtcEntry(address & ~mask, mask, kind == M68kBusAccessKind.CpuInstructionFetch);
+            Status = (physical & ~mask) | 1u | (entry.Descriptor & 0x7F4) |
+                (entry.UpperWriteProtected ? 4u : 0u);
+        }
+        else if (fault.FaultReason == 0x80)
+        {
+            Status = 0x800; // B only on a table search transfer error.
+        }
     }
 
     private static bool Fail(uint address, M68kBusAccessKind kind, bool write, uint status, out M68040MmuFault fault, uint reason = 0x100)

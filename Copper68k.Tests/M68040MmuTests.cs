@@ -171,9 +171,9 @@ public sealed class M68040MmuTests
 
 			Assert.Equal(CodeBase + 2, cpu.State.ProgramCounter);
 			Assert.Equal(-1, cpu.State.LastExceptionVector);
-			Assert.Single(bus.Accesses.Where(a => a.Address == descriptor && !a.Write && a.Width == 4));
+			Assert.Equal(2, bus.Accesses.Count(a => a.Address == descriptor && !a.Write && a.Width == 4));
 			Assert.DoesNotContain(bus.Accesses, a => a.Address == 0x80009000);
-			Assert.Equal(read ? 0x7005u : 4u, mmu.Status);
+			Assert.Equal(0x7005u, mmu.Status);
 			Assert.True(mmu.TryTranslate(0x80009000, otherKind, false, supervisor, a => bus.Peek(a, 4), out var otherSpace, out _));
 			Assert.Equal(supervisor ? 0x6000u : 0x5000u, otherSpace); // unselected I/D entry remains cached
 			cpu.ExecuteInstruction();
