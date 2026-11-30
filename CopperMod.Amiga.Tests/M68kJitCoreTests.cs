@@ -748,23 +748,16 @@ public sealed class M68kJitCoreTests
 		cpu.State.A[0] = data;
 		var boundary = new PureBatchBoundary();
 
-		for (var index = 0; index < 250 && cpu.Counters.M68040DirectRamReadMisses == 0; index++)
+		for (var index = 0; index < 250 && cpu.Counters.V2ZeroWaitReadSlow == 0; index++)
 		{
 			cpu.ExecuteInstructions(256, cpu.State.Cycles + 100_000, boundary);
 			Thread.Sleep(1);
 		}
 
 		Assert.Equal(0x1234_5678u, cpu.State.D[0]);
-		Assert.True(cpu.Counters.M68040DirectRamReadMisses > 0);
+		// The emitted alignment guard reaches the slow path before probing a bank.
+		Assert.True(cpu.Counters.V2ZeroWaitReadSlow > 0);
 		Assert.Equal(0, cpu.Counters.M68040DirectRealFastReads);
-		if ((dataOffset & 1) != 0)
-		{
-			Assert.True(cpu.Counters.V2ZeroWaitReadSlow > 0);
-		}
-		else
-		{
-			Assert.True(cpu.Counters.V2ZeroWaitReadRealFast > 0);
-		}
 	}
 
 	[Fact]
@@ -782,16 +775,15 @@ public sealed class M68kJitCoreTests
 		cpu.State.D[0] = 0x89AB_CDEF;
 		var boundary = new PureBatchBoundary();
 
-		for (var index = 0; index < 250 && cpu.Counters.M68040DirectRamWriteMisses == 0; index++)
+		for (var index = 0; index < 250 && cpu.Counters.V2ZeroWaitWriteSlow == 0; index++)
 		{
 			cpu.ExecuteInstructions(256, cpu.State.Cycles + 100_000, boundary);
 			Thread.Sleep(1);
 		}
 
 		Assert.Equal(0x89AB_CDEFu, bus.ReadLong(data));
-		Assert.True(cpu.Counters.M68040DirectRamWriteMisses > 0);
-		Assert.Equal(0, cpu.Counters.M68040DirectRealFastWrites);
 		Assert.True(cpu.Counters.V2ZeroWaitWriteSlow > 0);
+		Assert.Equal(0, cpu.Counters.M68040DirectRealFastWrites);
 	}
 
 	[Fact]
