@@ -1477,7 +1477,9 @@ public sealed class M68040M68060AccessErrorTests
         {
             Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
             uint[] payload = [bus.Peek(frame + 44, 4), bus.Peek(frame + 48, 4), bus.Peek(frame + 52, 4), bus.Peek(frame + 56, 4)];
-            Assert.Equal(0x68u, bus.Peek(frame + 12, 2) & 0x78);
+            Assert.Equal(0x006du, bus.Peek(frame + 12, 2));
+            Assert.Equal(0x3000u, bus.Peek(frame + 20, 4));
+            Assert.Equal(0x3000u, bus.Peek(frame + 40, 4));
             Assert.Equal(values, payload);
             Assert.Equal(0x2010u, cpu.State.A[0]);
             Assert.Equal(0x3010u, cpu.State.A[1]);
@@ -1492,6 +1494,74 @@ public sealed class M68040M68060AccessErrorTests
             Assert.Equal(0x3000u, cpu.State.A[1]);
             Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
         }
+    }
+
+    [Theory]
+    [InlineData(false, false, 8u)]
+    [InlineData(false, false, 4u)]
+    [InlineData(true, false, 12u)]
+    [InlineData(true, false, 0u)]
+    [InlineData(true, true, 0u)]
+    public void Mc68040Move16SourceFaultDescribesTheReadLineAndRestarts(
+        bool paged, bool translationFault, uint faultOffset)
+    {
+        const uint source = 0x2008;
+        const uint destination = 0x3004;
+        uint sourcePhysical = paged ? 0x9000u : 0x2000u;
+        uint destinationPhysical = paged ? 0xb000u : 0x3000u;
+        uint[] values = [0x10203040, 0x50607080, 0x90a0b0c0, 0xd0e0f001];
+        var bus = NewBus(0xf620, 0x9000); // MOVE16 (A0)+,(A1)+
+        bus.Initialize(0x6000, 0x4e73, 2);
+        for (uint i = 0; i < values.Length; i++)
+            bus.Initialize(sourcePhysical + i * 4, values[i], 4);
+        using var cpu = Create(bus, M68kCpuModel.M68040, paged);
+        cpu.State.A[0] = source;
+        cpu.State.A[1] = destination;
+        if (translationFault)
+            bus.Initialize(0x4408, 0, 4);
+        else
+            bus.Arm(sourcePhysical + faultOffset, M68kBusAccessKind.CpuDataRead);
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Equal(source, cpu.State.A[0]);
+        Assert.Equal(destination, cpu.State.A[1]);
+        Assert.DoesNotContain(bus.Accesses, a => a.Write && unchecked(a.Address - destinationPhysical) < 16);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(translationFault ? 0x056du : 0x016du, bus.Peek(frame + 12, 2));
+        Assert.Equal(0u, bus.Peek(frame + 14, 4));
+        Assert.Equal(0u, bus.Peek(frame + 18, 2));
+        Assert.Equal(0x2000u, bus.Peek(frame + 20, 4));
+
+        uint[] readOrder = [8, 12, 0, 4];
+        var completedReads = bus.Accesses
+            .Where(a => a.Kind == M68kBusAccessKind.CpuDataRead && unchecked(a.Address - sourcePhysical) < 16)
+            .Select(a => a.Address - sourcePhysical);
+        if (translationFault)
+        {
+            Assert.Empty(bus.Rejected);
+            Assert.Empty(completedReads);
+            bus.Initialize(0x4408, 0x9001, 4);
+            cpu.State.M68040Mmu.Flush();
+        }
+        else
+        {
+            var rejected = Assert.Single(bus.Rejected);
+            Assert.Equal((sourcePhysical + faultOffset, 4), (rejected.Address, rejected.Width));
+            Assert.Equal(readOrder.TakeWhile(offset => offset != faultOffset), completedReads);
+        }
+
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction(); // Retry MOVE16.
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        Assert.Equal(source + 16, cpu.State.A[0]);
+        Assert.Equal(destination + 16, cpu.State.A[1]);
+        Assert.Equal(values, Enumerable.Range(0, 4).Select(i => bus.Peek(destinationPhysical + (uint)i * 4, 4)));
     }
 
     [Theory]
@@ -2580,6 +2650,7 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal(0x046du, bus.Peek(frame + 12, 2));
         Assert.Equal(0xedu, bus.Peek(frame + 16, 2));
         Assert.Equal(0u, bus.Peek(frame + 18, 2));
+        Assert.Equal(0x3000u, bus.Peek(frame + 20, 4));
         Assert.Equal(0x3000u, bus.Peek(frame + 32, 4));
         uint[] saved = [bus.Peek(frame + 44, 4), bus.Peek(frame + 48, 4), bus.Peek(frame + 52, 4), bus.Peek(frame + 56, 4)];
         Assert.Equal(values, saved);

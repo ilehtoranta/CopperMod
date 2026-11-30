@@ -66,10 +66,10 @@ internal partial class M68kAdvancedTimingInterpreter
                 WriteLong(destinationBase + (uint)slot * 4, line[slot]);
             }
         }
-        catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68060)
+        catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68060 || !ex.Fault.Write)
         {
-            // The 060 frame describes the aligned line even when a later beat
-            // fails. The instruction is restarted with its original registers.
+            // The frame describes the line operand. The individual bus beat
+            // is still observable at the bus. Restart with the original registers.
             throw new M68040MmuFaultException(ex.Fault with
             { LogicalAddress = ex.Fault.Write ? destinationBase : sourceBase, ByteCount = 16 });
         }
@@ -84,7 +84,11 @@ internal partial class M68kAdvancedTimingInterpreter
                 if (other >= 0 && other != register) WriteGeneralRegister(true, other, unchecked(State.A[other] + 16));
             }
             throw new M68040MmuFaultException(ex.Fault with
-            { Move16WriteData = new(line[0], line[1], line[2], line[3]) });
+            {
+                LogicalAddress = destinationBase,
+                ByteCount = 16,
+                Move16WriteData = new(line[0], line[1], line[2], line[3])
+            });
         }
         if (form == 4 || form < 2) WriteGeneralRegister(true, register, unchecked(State.A[register] + 16));
         if (other >= 0 && other != register) WriteGeneralRegister(true, other, unchecked(State.A[other] + 16));

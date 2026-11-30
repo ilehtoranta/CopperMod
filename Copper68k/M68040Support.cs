@@ -2699,7 +2699,7 @@ namespace Copper68k
                 State.LastInstructionProgramCounter == ExecutionBoundaryProgramCounter)
                 fault = fault with { StackedProgramCounter = ExecutionBoundaryProgramCounter };
             else if (!State.M68040Mmu.Enabled && !fault.Write &&
-                fault.AccessKind == M68kBusAccessKind.CpuDataRead && fault.ByteCount is 1 or 2 or 4 &&
+                fault.AccessKind == M68kBusAccessKind.CpuDataRead && fault.ByteCount is 1 or 2 or 4 or 16 &&
                 State.ExceptionSequence == ExecutionBoundaryExceptionSequence &&
                 State.LastInstructionProgramCounter == ExecutionBoundaryProgramCounter)
                 fault = fault with { StackedProgramCounter = ExecutionBoundaryProgramCounter, UnbufferedOperandRead = true };
@@ -4645,7 +4645,7 @@ namespace Copper68k
                         ? MovesTransferAttributes(alternate)
                         : ((sr & M68kCpuState.Supervisor) != 0 ? 4 : 0) |
                             (fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch ? 2 : 1);
-                    var size = fault.OperandByteCount == 1 ? 0x20 : fault.OperandByteCount == 2 ? 0x40 : 0;
+                    var size = AccessSizeAndType(fault.OperandByteCount);
                     PushWord((ushort)((fault.TranslationFault ? 0x400 : 0) |
                         (fault.MisalignedPageFault ? 0x800 : 0) |
                         (movem ? 0x1000 : 0) |
@@ -4690,9 +4690,9 @@ namespace Copper68k
             // can complete the write without another read of the source.
             var line = fault.Move16WriteData!.Value;
             var pageFault = fault.TranslationFault;
-            var lineAddress = fault.LogicalAddress & ~15u;
+            var lineAddress = fault.LogicalAddress;
             var savedSr = State.StatusRegister;
-            var transfer = 0x60 | 8 | ((savedSr & M68kCpuState.Supervisor) != 0 ? 5 : 1);
+            var transfer = AccessSizeAndType(fault.OperandByteCount) | ((savedSr & M68kCpuState.Supervisor) != 0 ? 5 : 1);
             var trace = !pageFault && (savedSr & 0x8000) != 0; // MOVE16 does not change flow.
             State.RecordException(VectorBusError, stackedPc, savedSr);
             State.StatusRegister = (ushort)((savedSr | M68kCpuState.Supervisor) & ~0xc000);
@@ -4775,7 +4775,7 @@ namespace Copper68k
                 // the other alternate spaces retain TM and use special TT=2.
                 modifier = MovesTransferAttributes(fc);
             }
-            var size = fault.OperandByteCount == 1 ? 0x20 : fault.OperandByteCount == 2 ? 0x40 : 0;
+            var size = AccessSizeAndType(fault.OperandByteCount);
             PushWord((ushort)(0x0100 | size | modifier | (fault.MovemEffectiveAddress.HasValue ? 0x1000 : 0)));
             PushLong(fault.MovemEffectiveAddress ?? 0);
             PushWord(0x7008);
@@ -4786,6 +4786,15 @@ namespace Copper68k
 
         protected static int MovesTransferAttributes(byte fc)
             => (fc & 3) is 0 or 3 ? 0x10 | fc : (fc & 4) | 1;
+
+        private static int AccessSizeAndType(int bytes) => bytes switch
+        {
+            1 => 0x20,
+            2 => 0x40,
+            // MOVE16 reports the line size and TT=1 (MC68040UM Table 5-2).
+            16 => 0x68,
+            _ => 0
+        };
 
         private void EnterAccessErrorHandler()
         {

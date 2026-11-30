@@ -1483,8 +1483,8 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Equal(writes.Take(write ? faultBeat : 0),
             memory.Accesses.Where(access => access.Write && access.Address is >= 0x6200 and < 0x6210)
                 .Select(access => access.Address));
-        Assert.Equal(faultAddress, memory.Peek(frame + 20, 4));
-        Assert.Equal(write ? 0x006du : 0x0105u, memory.Peek(frame + 12, 2));
+        Assert.Equal(write ? 0x6200u : 0x4200u, memory.Peek(frame + 20, 4));
+        Assert.Equal(write ? 0x006du : 0x016du, memory.Peek(frame + 12, 2));
         Assert.Equal(write ? 0x4219u : 0x4209u, cpu.State.A[0]);
         Assert.Equal(write ? 0x621du : 0x620du, cpu.State.A[1]);
         Assert.Equal(write ? 0x2006u : 0x2002u, memory.Peek(frame + 2, 4));

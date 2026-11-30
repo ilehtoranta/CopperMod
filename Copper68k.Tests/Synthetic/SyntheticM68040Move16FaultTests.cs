@@ -3,12 +3,10 @@ using Xunit.Abstractions;
 
 namespace Copper68k.Tests.Synthetic;
 
-// MC68040UM 8.4.6/8.4.6.7: format 7; normal read or MOVE16 write
-// write transfer attributes. WB1 V is deliberately unqualified: 8.4.6.3
-// contradicts example 4 and Table 8-6. Read TT also remains unqualified:
-// example 1 specifies TT=0, while Table 5-2 and the software reference
-// describe MOVE16 TT=1. Following-PC/address updates qualify the synchronous
-// execution policy. Physical pipeline/timing remain unqualified.
+// MC68040UM 8.4.6/8.4.6.7: format 7. The line operand address and TT=1
+// follow WinUAE for both directions and match the transfer type in Table 5-2.
+// WB1 V remains unqualified: 8.4.6.3 contradicts example 4 and Table 8-6.
+// Following-PC/address updates qualify the synchronous execution policy.
 public sealed class SyntheticM68040Move16FaultTests(ITestOutputHelper output)
 {
     // Longword slots on the external bus, indexed by effective address bits 3:2.
@@ -113,14 +111,13 @@ public sealed class SyntheticM68040Move16FaultTests(ITestOutputHelper output)
             var format = m.PeekPhysical(s.A[7] + 6, 2);
             if (s.A[7] != frame || format != 0x7008)
                 throw new InvalidOperationException($"format 7 required: SP={s.A[7]:X8}, frame={format:X4}");
-            if (m.PeekPhysical(frame, 2) != e.Sr || m.PeekPhysical(frame + 20, 4) != bus.Rejected[0].Address)
-                throw new InvalidOperationException("Saved SR or logical fault address differs");
-            // Size/MA, read TT and WB1 V remain explicitly excluded. Write
-            // TT=1 and both normal supervisor data TM=5 are required.
-            // SFC/DFC do not select MOVE16.
-            var attributes = write ? 0x000du : 0x0105u;
-            if ((m.PeekPhysical(frame + 12, 2) & (write ? 0x011fu : 0x0107u)) != attributes)
-                throw new InvalidOperationException("MOVE16 direction/TM or write TT differ");
+            uint lineAddress = write ? 0x6200u : 0x5200u;
+            if (m.PeekPhysical(frame, 2) != e.Sr || m.PeekPhysical(frame + 20, 4) != lineAddress)
+                throw new InvalidOperationException("Saved SR or logical line address differs");
+            // SFC/DFC do not select MOVE16. The transfer is supervisor data.
+            var attributes = write ? 0x006du : 0x016du;
+            if ((m.PeekPhysical(frame + 12, 2) & 0x097f) != attributes)
+                throw new InvalidOperationException("MOVE16 direction, alignment, size or transfer type differs");
             // Reads must not modify D registers or CCR. Fault-time A-register
             // completion/PC policy remains an explicitly separate investigation.
             if (!s.D.SequenceEqual(e.D) || s.StatusRegister != (e.Sr & 0x3fff)) throw new InvalidOperationException("Fault changed data registers/flags");
@@ -133,7 +130,7 @@ public sealed class SyntheticM68040Move16FaultTests(ITestOutputHelper output)
             if (after.Any(a => a.Address >= 0x5200 && a.Address < 0x5210 || a.Address >= 0x6200 && a.Address < 0x6210))
                 throw new InvalidOperationException("Line operand access repeated during exception delivery");
             if (write)
-                CompleteLine(m, bus, e, batch, frame, bank, form, next, line, reads, completedSlots, byteIndex / 4, sequence);
+                CompleteLine(m, bus, e, batch, frame, bank, form, next, line, reads, completedSlots, sequence);
         }
         if (s.SourceFunctionCode != 2 || s.DestinationFunctionCode != 6) throw new InvalidOperationException("Instruction changed FC registers");
 
@@ -158,7 +155,7 @@ public sealed class SyntheticM68040Move16FaultTests(ITestOutputHelper output)
 
     private static void CompleteLine(SyntheticMachine m,
         SyntheticM68040AccessDoubleFaultTests.FaultBus bus, ArchitecturalExpectation e,
-        bool batch, uint frame, string bank, int form, uint next, uint[] line, int[] readSlots, int[] completedSlots, int faultSlot, uint sequence)
+        bool batch, uint frame, string bank, int form, uint next, uint[] line, int[] readSlots, int[] completedSlots, uint sequence)
     {
         var s = m.Core.State;
         if (m.PeekPhysical(frame + 2, 4) != next || s.LastExceptionStackedProgramCounter != next)
@@ -201,7 +198,7 @@ public sealed class SyntheticM68040Move16FaultTests(ITestOutputHelper output)
                 e.Write(frame - 4, originalA[1], 4, m.Model);
             }
             else if (n == 1) e.A[1] = frame;
-            else if (n == 2) { e.D[0] = 0x6200u + (uint)faultSlot * 4; MoveFlags(); }
+            else if (n == 2) { e.D[0] = 0x6200; MoveFlags(); }
             else if (n == 3) { e.D[0] &= 0xfffffff0; MoveFlags(); }
             else if (n == 4) e.A[0] = e.D[0];
             else if (n < 13)
