@@ -3,6 +3,55 @@ namespace Copper68k.Tests;
 public sealed class M68000MoveIplTests
 {
     [Theory]
+    [InlineData(0, 0x2000, 0)]
+    [InlineData(0, 0x2000, 2)]
+    [InlineData(0, 0x2002, 2)]
+    [InlineData(1, 0x2000, 2)]
+    [InlineData(1, 0x2002, 2)]
+    [InlineData(2, 0x2000, 2)]
+    [InlineData(2, 0x2002, 2)]
+    public void LongPostincrementWriteWaitDelaysTheNextDbraIteration(int dispatch, uint waitedAddress, int wait)
+    {
+        var bus = new WaitedWriteBus
+        {
+            WaitedAddress = waitedAddress,
+            WriteWait = wait,
+            PublishInstructionFetchEarly = true
+        };
+        bus.Words[0x1000] = 0x6002;
+        bus.Words[0x1004] = 0x20C2; // MOVE.L D2,(A0)+
+        bus.Words[0x1006] = 0x51C8; // DBRA D0,$1004
+        bus.Words[0x1008] = 0xFFFC;
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[0] = 0x1FFC;
+        cpu.State.D[0] = 2;
+        cpu.ExecuteInstruction();
+        cpu.ExecuteInstruction();
+        cpu.ExecuteInstruction();
+        bus.Accesses.Clear();
+
+        cpu.ExecuteInstruction();
+        cpu.ExecuteInstruction();
+        cpu.ExecuteInstruction();
+
+        var highWordWait = waitedAddress == 0x2000 ? wait : 0;
+        var firstWriteReadyWithoutWait = bus.Accesses[0].Cycle - highWordWait;
+        var timings = bus.Accesses.Select(access => (access.Address, access.Cycle - firstWriteReadyWithoutWait));
+        Assert.Equal(new (uint Address, long Cycle)[]
+        {
+            (0x2000, highWordWait),
+            (0x2002, 4 + wait),
+            (0x1008, 6 + wait),
+            (0x1004, 12 + wait),
+            (0x1006, 16 + wait),
+            (0x2004, 22 + wait),
+            (0x2006, 26 + wait),
+            (0x1008, 28 + wait)
+        }, timings);
+    }
+
+    [Theory]
     [InlineData(0, 0x2080)]
     [InlineData(1, 0x2080)]
     [InlineData(2, 0x2080)]
@@ -170,17 +219,24 @@ public sealed class M68000MoveIplTests
     {
         internal Dictionary<uint, ushort> Words { get; } = [];
         internal List<(uint Address, long Cycle)> Accesses { get; } = [];
+        internal uint? WaitedAddress { get; init; }
+        internal int WriteWait { get; init; } = 12;
+        internal bool PublishInstructionFetchEarly { get; init; }
         internal ushort WrittenValue { get; private set; }
         public int M68000BusCycleStartDelay => 2;
         public bool RequiresExactM68000PipelineFallback => true;
 
         public M68000BusAccessTiming GetM68000BusAccessTiming(
             uint address, M68kOperandSize size, M68kBusAccessKind kind, bool write, long requested, long completed)
-            => new(completed, completed + 2);
+            => new(completed, completed + (PublishesEarly(kind) ? 4 : 2));
+
+        private bool PublishesEarly(M68kBusAccessKind kind)
+            => PublishInstructionFetchEarly && kind == M68kBusAccessKind.CpuInstructionFetch;
 
         public ushort ReadWord(uint address, ref long cycle, M68kBusAccessKind kind)
         {
-            cycle += 2;
+            if (!PublishesEarly(kind))
+                cycle += 2;
             Accesses.Add((address, cycle));
             return Words.GetValueOrDefault(address);
         }
@@ -196,7 +252,9 @@ public sealed class M68000MoveIplTests
 
         public void WriteWord(uint address, ushort value, ref long cycle, M68kBusAccessKind kind)
         {
-            cycle += 14;
+            cycle += 2;
+            if (WaitedAddress is null || address == WaitedAddress)
+                cycle += WriteWait;
             Accesses.Add((address, cycle));
             WrittenValue = value;
             Words[address] = value;
@@ -205,6 +263,7 @@ public sealed class M68000MoveIplTests
         public void WriteLong(uint address, uint value, ref long cycle, M68kBusAccessKind kind)
         {
             WriteWord(address, (ushort)(value >> 16), ref cycle, kind);
+            cycle += 2;
             WriteWord(address + 2, (ushort)value, ref cycle, kind);
         }
 

@@ -8696,9 +8696,9 @@ namespace Copper68k
             State.SetFlag(M68kCpuState.Carry, false);
             if (_m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
             {
-                // The final IRC refill follows the two writes. Deferring it
-                // to a following DBcc moves it past that instruction's delay.
-                PrefetchFallthroughAfterMemoryWriteback();
+                // The final IRC refill follows the two writes. ROM can publish
+                // its value early, but MOVE retires at the physical data phase.
+                PrefetchFallthroughAfterMemoryWriteback(requireTransferRetirementEdge: true);
             }
             AddInstructionCycles(12);
         }
@@ -10045,7 +10045,9 @@ namespace Copper68k
             }
             else if (moveWritesMemory && !dest.IsRegister)
             {
-                PrefetchFallthroughAfterMemoryWriteback();
+                PrefetchFallthroughAfterMemoryWriteback(requireTransferRetirementEdge:
+                    size == M68kOperandSize.Long && srcMode == 0 && destMode == 3 &&
+                    !UsesFormatWordExceptionFrames);
             }
 
             if (destMode != 1 && deferConditionCodesUntilSuccessfulWrite)
@@ -14249,7 +14251,7 @@ namespace Copper68k
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void PrefetchFallthroughAfterMemoryWriteback()
+        private void PrefetchFallthroughAfterMemoryWriteback(bool requireTransferRetirementEdge = false)
         {
             if ((State.ProgramCounter & 1) != 0)
             {
@@ -14268,6 +14270,8 @@ namespace Copper68k
                     M68kInstructionFetchPublicationPhase.CommittedMemoryWritebackSuccessor,
                     long.MinValue,
                     CaptureInstructionFetchPublicationContext());
+                if (requireTransferRetirementEdge && _m68000BusCycleTiming is { } busTiming)
+                    readyCycle = Math.Max(readyCycle, _cpuBusCycle - busTiming.M68000BusCycleStartDelay);
                 _cpuRetireBusCycle = Math.Max(_cpuRetireBusCycle, readyCycle);
             }
 
