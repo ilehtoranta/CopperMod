@@ -122,7 +122,7 @@ internal partial class M68kAdvancedTimingInterpreter
                 try { _timedBus.TransferMoves(address, size, (byte)(State.DestinationFunctionCode & 7),
                     write: true, ReadGeneralRegister(ar, general)); }
                 catch (M68040MmuFaultException ex) when ((_profile.Model == M68kAcceleratorModel.M68040 ||
-                    !State.M68040Mmu.Enabled) && !ex.Fault.TranslationFault && !ex.Fault.SplitOperand.HasValue &&
+                    !State.M68040Mmu.Enabled) && !ex.Fault.TranslationFault &&
                     ex.Fault.Write && ex.Fault.WriteValue.HasValue &&
                     ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite)
                 {

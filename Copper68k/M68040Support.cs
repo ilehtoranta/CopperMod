@@ -1833,7 +1833,7 @@ namespace Copper68k
             }
             catch (M68040MmuFaultException ex)
             {
-                throw WithSplitOperand(ex, address, byteCount);
+                throw WithSplitOperand(ex, address, byteCount, write ? value : null);
             }
         }
 
@@ -1899,10 +1899,13 @@ namespace Copper68k
         private bool CrossesPage(uint address, uint bytes)
             => !_mmu.DirectIdentityAccessEnabled && (address & _mmu.OffsetMask) + bytes > _mmu.OffsetMask + 1;
 
-        private M68040MmuFaultException WithSplitOperand(M68040MmuFaultException ex, uint address, int byteCount)
+        private M68040MmuFaultException WithSplitOperand(M68040MmuFaultException ex, uint address, int byteCount, uint? writeValue)
             => new(ex.Fault with
             {
                 SplitOperand = (address, byteCount),
+                // A physical writeback describes the original operand. The
+                // bus rejection still identifies the individual fragment.
+                WriteValue = !ex.Fault.TranslationFault ? writeValue : ex.Fault.WriteValue,
                 MisalignedPageFault = ex.Fault.TranslationFault &&
                     ((address ^ ex.Fault.LogicalAddress) & ~_mmu.OffsetMask) != 0
             });
@@ -2569,22 +2572,23 @@ namespace Copper68k
             // A normal MOVE has one destination store. At this point its source
             // and extensions have already been consumed; latch the actual store
             // data/address rather than decoding or executing any operand again.
-            // A split operand or a failed translation cannot use this single-store policy.
+            // A failed translation still requires restarting the operand.
             var opcode = State.LastOpcode;
             var top = opcode >> 12;
             var mode = (opcode >> 6) & 7;
             var register = (opcode >> 9) & 7;
             var width = top == 1 ? 1 : top == 3 ? 2 : 4;
             var sourceMode = (opcode >> 3) & 7;
-            if (fault.TranslationFault || fault.SplitOperand.HasValue || !fault.Write || fault.WriteValue is not uint value ||
+            if (fault.TranslationFault || !fault.Write || fault.WriteValue is not uint value ||
                 fault.AccessKind != M68kBusAccessKind.CpuDataWrite || top is < 1 or > 3 ||
-                mode < 2 || mode == 7 && register > 1 || fault.ByteCount != width ||
+                mode < 2 || mode == 7 && register > 1 || fault.OperandByteCount != width ||
                 top == 1 && sourceMode == 1 || sourceMode == 7 && (opcode & 7) > 4)
                 return false;
             if (mode is 3 or 4)
             {
-                var next = mode == 4 ? fault.LogicalAddress :
-                    unchecked(fault.LogicalAddress + (uint)(width == 1 && register == 7 ? 2 : width));
+                var address = fault.OperandAddress;
+                var next = mode == 4 ? address :
+                    unchecked(address + (uint)(width == 1 && register == 7 ? 2 : width));
                 if (register == 7) State.SetActiveStackPointer(next);
                 else State.A[register] = next;
             }
@@ -4314,8 +4318,7 @@ namespace Copper68k
                 }
                 bool movem = fault.MovemEffectiveAddress.HasValue;
                 if (fault.CompletedMoveWrite || fault.CompletedMovesWrite ||
-                    (movem && fault.Write && !fault.TranslationFault &&
-                     !fault.SplitOperand.HasValue && fault.WriteValue.HasValue))
+                    (movem && fault.Write && !fault.TranslationFault && fault.WriteValue.HasValue))
                 {
                     RaiseNormalWriteAccessFault(fault, pc);
                     return;
@@ -4403,23 +4406,25 @@ namespace Copper68k
             // unqualified. MOVEM remains suspended with CM and its original EA;
             // software completes WB1 before RTE repeats operand transfers.
             var savedSr = State.StatusRegister;
-            var size = fault.ByteCount == 1 ? 0x20 : fault.ByteCount == 2 ? 0x40 : 0;
+            var bytes = fault.OperandByteCount;
+            var address = fault.OperandAddress;
+            var size = bytes == 1 ? 0x20 : bytes == 2 ? 0x40 : 0;
             var modifier = (savedSr & M68kCpuState.Supervisor) != 0 ? 5 : 1;
             if (fault.MovesFunctionCode is byte fc) modifier = MovesTransferAttributes(fc);
             // MOVE does not trigger T0; MOVES does (MC68040UM 8.2.6).
             var trace = fault.CompletedMoveWrite && (savedSr & 0x8000) != 0 ||
                 fault.CompletedMovesWrite && (savedSr & 0xc000) != 0;
             uint data = fault.WriteValue!.Value;
-            if (fault.ByteCount == 1) data = (data & 0xff) << 24;
-            else if (fault.ByteCount == 2) data = (data & 0xffff) << 16;
-            var shift = (int)(fault.LogicalAddress & 3) * 8;
+            if (bytes == 1) data = (data & 0xff) << 24;
+            else if (bytes == 2) data = (data & 0xffff) << 16;
+            var shift = (int)(address & 3) * 8;
             if (shift != 0) data = (data >> shift) | (data << (32 - shift));
             State.RecordException(VectorBusError, stackedPc, savedSr);
             State.StatusRegister = (ushort)((savedSr | M68kCpuState.Supervisor) & ~0xc000);
             for (var n = 0; n < 3; n++) PushLong(0); // Undefined push data.
-            PushLong(data); PushLong(fault.LogicalAddress);
+            PushLong(data); PushLong(address);
             for (var n = 0; n < 4; n++) PushLong(0); // No WB2/WB3 in this synchronous path.
-            PushLong(fault.LogicalAddress);
+            PushLong(address);
             PushWord((ushort)(0x80 | size | modifier)); PushWord(0); PushWord(0);
             PushWord((ushort)((trace ? 0x2000 : fault.MovemEffectiveAddress.HasValue ? 0x1000 : 0) | size | modifier));
             PushLong(fault.MovemEffectiveAddress ?? (trace ? State.LastInstructionProgramCounter : 0));
