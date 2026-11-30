@@ -222,6 +222,80 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(M68kCpuModel.M68040, 0x4e5e, false)]
+    [InlineData(M68kCpuModel.M68040, 0x4e5e, true)]
+    [InlineData(M68kCpuModel.M68040, 0x4e77, false)]
+    [InlineData(M68kCpuModel.M68040, 0x4e77, true)]
+    [InlineData(M68kCpuModel.M68060, 0x4e5e, false)]
+    [InlineData(M68kCpuModel.M68060, 0x4e5e, true)]
+    [InlineData(M68kCpuModel.M68060, 0x4e77, false)]
+    [InlineData(M68kCpuModel.M68060, 0x4e77, true)]
+    public void SplitUnlinkAndRtrReadFaultRestartsWithOriginalStack(M68kCpuModel model, ushort opcode, bool pageFault)
+    {
+        const uint operandAddress = 0x2ffe;
+        const uint returnTarget = 0x6100;
+        const ushort originalCcr = 0x15;
+        const ushort restoredCcr = 0x1b;
+        bool unlink = opcode == 0x4e5e;
+        uint initialStack = unlink ? 0x2000u : operandAddress - 2;
+        var bus = NewBus(opcode, 0x4e71); // UNLK A6 or RTR
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bus.Initialize(returnTarget, 0x4e71, 2);
+        bus.Initialize(0x9ffc, 0xa700u | restoredCcr, 2);
+        bus.Initialize(0x9ffe, unlink ? 0x1234u : returnTarget >> 16, 2);
+        bus.Initialize(0xb000, unlink ? 0x5678u : returnTarget & 0xffff, 2);
+        if (pageFault)
+            bus.Initialize(0x440c, 0, 4);
+        else
+            bus.Arm(0xb000, M68kBusAccessKind.CpuDataRead);
+
+        using var cpu = Create(bus, model, true);
+        cpu.State.M68040Mmu.UserRootPointer = cpu.State.M68040Mmu.SupervisorRootPointer;
+        cpu.State.M68040Mmu.InstructionTransparentTranslation0 = 0xc000;
+        cpu.State.SetUserStackPointer(initialStack);
+        cpu.State.StatusRegister = originalCcr;
+        cpu.State.A[6] = operandAddress;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Equal(initialStack, cpu.State.UserStackPointer);
+        Assert.Equal(operandAddress, cpu.State.A[6]);
+        Assert.Equal(pageFault ? 0 : 1, bus.Rejected.Count);
+        uint frame = cpu.State.A[7];
+        Assert.Equal((uint)originalCcr, bus.Peek(frame, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        bool is040 = model == M68kCpuModel.M68040;
+        Assert.Equal(is040 ? 0x7008u : 0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(operandAddress, bus.Peek(frame + (is040 ? 20u : 8u), 4));
+        var acceptedReads = new List<(uint Address, int Width)>();
+        if (!unlink)
+            acceptedReads.Add((0x9ffc, 2)); // RTR reads the CCR before the PC.
+        acceptedReads.Add((0x9ffe, 2));
+        if (is040)
+            acceptedReads.Add((0x9ffe, 2)); // The 040 repeats the first page fragment.
+        Assert.Equal(acceptedReads,
+            bus.Accesses.Where(access => !access.Write && access.Kind == M68kBusAccessKind.CpuDataRead &&
+                access.Address is >= 0x9ffc and <= 0xb000).Select(access => (access.Address, access.Width)));
+
+        if (pageFault)
+        {
+            bus.Initialize(0x440c, 0xb001, 4);
+            cpu.State.M68040Mmu.Flush();
+        }
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        Assert.Equal(initialStack, cpu.State.A[7]);
+        Assert.Equal(originalCcr, cpu.State.StatusRegister);
+        cpu.ExecuteInstruction();
+        Assert.Equal(unlink ? 0x1002u : returnTarget, cpu.State.ProgramCounter);
+        Assert.Equal(operandAddress + 4, cpu.State.A[7]);
+        Assert.Equal(unlink ? 0x12345678u : operandAddress, cpu.State.A[6]);
+        Assert.Equal(unlink ? originalCcr : restoredCcr, cpu.State.StatusRegister);
+    }
+
+    [Theory]
     [InlineData(1, 0x9000u, 0x01u)]
     [InlineData(5, 0x9000u, 0x05u)]
     [InlineData(3, 0x2000u, 0x13u)]

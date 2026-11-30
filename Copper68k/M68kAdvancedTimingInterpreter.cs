@@ -9038,8 +9038,9 @@ namespace Copper68k
             BeginInstruction(opcode);
             _ = FetchWord();
             var register = opcode & 7;
-            State.SetActiveStackPointer(State.A[register]);
-            var restoredRegister = PullLong();
+            var frame = State.A[register];
+            var restoredRegister = ReadLong(frame);
+            State.SetActiveStackPointer(frame + 4);
             WriteGeneralRegister(true, register, restoredRegister);
             CompleteTiming(M68kInstructionTimingKey.LinkLong);
         }

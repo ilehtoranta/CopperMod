@@ -165,7 +165,10 @@ internal partial class M68kAdvancedTimingInterpreter
             }
             else
             {
-                var ccr = ReadWord(State.A[7]); State.SetActiveStackPointer(State.A[7] + 2); var pc = PullLong();
+                var stack = State.A[7];
+                var ccr = ReadWord(stack);
+                var pc = ReadLong(stack + 2);
+                State.SetActiveStackPointer(stack + 6);
                 State.StatusRegister = (ushort)((State.StatusRegister & 0xffe0) | (ccr & 31));
                 State.ProgramCounter = pc;
             }
