@@ -12889,13 +12889,23 @@ namespace Copper68k
         private void DecodeMovem(ushort opcode)
         {
             var size = (opcode & 0x0040) == 0 ? M68kOperandSize.Word : M68kOperandSize.Long;
-            var registerMask = FetchWord();
             var directionMemoryToRegisters = (opcode & 0x0400) != 0;
             var mode = (opcode >> 3) & 7;
             var reg = opcode & 7;
+            var m68000LongPredecrementStore = !directionMemoryToRegisters && mode == 4 &&
+                size == M68kOperandSize.Long && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
+            var registerMask = m68000LongPredecrementStore
+                ? (ushort)FetchImmediateWithoutPrefetchTopUp(M68kOperandSize.Word)
+                : FetchWord();
 
             if (!directionMemoryToRegisters && mode == 4)
             {
+                if (m68000LongPredecrementStore)
+                {
+                    // Consuming the mask fetches the next opcode. IRC is refilled
+                    // only after the transfers, even when DMA delays them.
+                    PrefetchNextOpcodeBeforeMoveMemoryWriteback();
+                }
                 var address = State.A[reg];
                 var calculatedAddress = address;
                 _dataAccessStackedProgramCounter = State.ProgramCounter + 2;
@@ -12921,7 +12931,15 @@ namespace Copper68k
 
                 SetAddressRegister(reg, address);
                 AddInstructionCycles(8 + CountBits(registerMask) * predecrementTransferCycles);
-                CommitMovemRetirementPrefetchIfRequestPhaseStarted();
+                if (m68000LongPredecrementStore)
+                {
+                    CommitRequiredSequentialFinalPrefetch(
+                        sampleIplBeforeFetch: true, requireTransferRetirementEdge: true);
+                }
+                else
+                {
+                    CommitMovemRetirementPrefetchIfRequestPhaseStarted();
+                }
                 return;
             }
 
