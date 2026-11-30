@@ -4,6 +4,42 @@ using Copper68k;
 namespace Copper68k.Tests;
 public sealed class M68kInterpreterCoreBehaviorTests
 {
+	[Theory]
+	[InlineData(false, (int)M68kOpcodePlanDispatch.KindTable)]
+	[InlineData(true, (int)M68kOpcodePlanDispatch.KindTable)]
+	[InlineData(true, (int)M68kOpcodePlanDispatch.PackedPlan)]
+	public void PostincrementWordEorPrefetchesTheOldSuccessorUnderContention(bool enableOpcodePlan, int dispatch)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedWordReadAddress = 0x1008,
+			DelayedWordReadCycles = 2,
+			DelayedInstructionFetchAddress = 0x1008,
+			DelayedInstructionFetchCycles = 4
+		};
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0xB158, 0x4E71, 0x4E71));
+		using var cpu = CreateCycleParityCpu(bus, enableOpcodePlan, (M68kOpcodePlanDispatch)dispatch);
+		cpu.State.A[0] = 0x1008;
+		cpu.State.D[0] = 0x3E00;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		var elapsed = cpu.ExecuteInstruction();
+
+		Assert.Collection(bus.CpuBusPhases,
+			phase => Assert.Equal(M68kBusAccessKind.CpuDataRead, phase.AccessKind),
+			phase => Assert.Equal(M68kBusAccessKind.CpuInstructionFetch, phase.AccessKind),
+			phase => Assert.True(phase.IsWrite));
+		Assert.All(bus.CpuBusPhases, phase => Assert.Equal(0x1008u, phase.Address));
+		Assert.Equal(bus.CpuBusPhases[1].CompletedCycle, bus.CpuBusPhases[2].RequestedCycle);
+		Assert.Equal(18, elapsed);
+		Assert.Equal(0x7071, ReadWord(bus.Memory, 0x1008));
+		Assert.Equal(0x100Au, cpu.State.A[0]);
+		cpu.ExecuteInstruction();
+		cpu.ExecuteInstruction();
+		Assert.Equal(0x3E00u, cpu.State.D[0]);
+	}
+
 	[Fact]
 	public void MoveqAddqAndDbraUseDocumentedControlFlow()
 	{

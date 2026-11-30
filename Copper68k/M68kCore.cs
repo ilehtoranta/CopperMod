@@ -12390,6 +12390,12 @@ namespace Copper68k
                     if (opmode >= 4)
                     {
                         result = eaValue ^ regValue;
+                        if (mode == 3 && operandSize == M68kOperandSize.Word &&
+                            _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
+                        {
+                            // The MC68000 refills between the postincrement read and write.
+                            CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
+                        }
                         CompletePredecrementLongDestinationBeforeWrite();
                         eaOperand.Write(result, readModifyWrite: true);
                         SetLogicFlags(result, operandSize);
