@@ -12954,28 +12954,19 @@ namespace Copper68k
             int sourceRegister,
             int destinationRegister)
         {
+            var sourcePhysical = State.A[sourceRegister] & ~15u;
+            var destinationPhysical = State.A[destinationRegister] & ~15u;
+            // A bulk copy is only eligible for identity-mapped direct RAM.
+            // A map without stable range information must observe each burst
+            // beat in order, including accepted reads before a failed write.
             if (_cpuModel != M68kJitCpuModel.M68040 ||
-                _m68040Move16CopyStrategy == M68040Move16CopyStrategy.Fallback)
-            {
-                _counters.M68040Move16Fallbacks++;
-                ExecuteCompiledM68040Fallback(instructionPc);
-                return false;
-            }
-
-            var sourceAddress = State.A[sourceRegister] & 0xFFFF_FFF0u;
-            var destinationAddress = State.A[destinationRegister] & 0xFFFF_FFF0u;
-            var sourcePhysical = TranslateM68040MemoryAddress(
-                sourceAddress,
-                M68kBusAccessKind.CpuDataRead,
-                write: false,
-                byteCount: 16);
-            var destinationPhysical = TranslateM68040MemoryAddress(
-                destinationAddress,
-                M68kBusAccessKind.CpuDataWrite,
-                write: true,
-                byteCount: 16);
-            if (!TryResolveM68040DirectRam(sourcePhysical, 16, out var sourceMemory, out var sourceOffset, out var sourceKind) ||
-                !TryResolveM68040DirectRam(destinationPhysical, 16, out var destinationMemory, out var destinationOffset, out var destinationKind))
+                _m68040Move16CopyStrategy == M68040Move16CopyStrategy.Fallback ||
+                !State.M68040Mmu.DirectIdentityAccessEnabled ||
+                _physicalAddressMap is not (null or IM68kStablePhysicalAddressMap or IM68kFixedPhysicalAddressMap) ||
+                !TryResolveM68040DirectRam(sourcePhysical, 16, out var sourceMemory, out var sourceOffset, out var sourceKind) ||
+                !TryResolveM68040DirectRam(destinationPhysical, 16, out var destinationMemory, out var destinationOffset, out var destinationKind) ||
+                !IsM68040PhysicalAddressMapped(sourcePhysical, 16, M68kBusAccessKind.CpuDataRead) ||
+                !IsM68040PhysicalAddressMapped(destinationPhysical, 16, M68kBusAccessKind.CpuDataWrite))
             {
                 _counters.M68040Move16Fallbacks++;
                 ExecuteCompiledM68040Fallback(instructionPc);
