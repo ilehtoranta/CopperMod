@@ -745,6 +745,120 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     }
 
     [Theory]
+    [InlineData("interpreter", false, false)]
+    [InlineData("interpreter", false, true)]
+    [InlineData("interpreter", true, true)]
+    [InlineData("classic", false, false)]
+    [InlineData("classic", true, false)]
+    [InlineData("v2", false, false)]
+    [InlineData("v2", true, false)]
+    public void FmoveWritebackContinuesThePendingFloatingPointException(string engine, bool integer, bool traced)
+    {
+        const uint destination = 0x4200;
+        const uint initialStack = 0x4700;
+        const uint instructionPc = 0x2002;
+        const uint nextPc = 0x2006;
+        const uint fpHandler = 0x9040;
+        var vector = integer ? 52 : 53;
+        ushort command = integer ? (ushort)0x6000 : (ushort)0x6400;
+        uint stored = integer ? 0x7fffffffu : 0x7f800000u;
+        var memory = new FaultBus();
+        memory.Initialize(0x2000, 0x72ff, 2); // MOVEQ #-1,D1
+        memory.Initialize(instructionPc, 0xf2200000u | command, 4); // FMOVE FP0,-(A0)
+        memory.Initialize(nextPc, 0x60f8, 2);
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize((uint)vector * 4, fpHandler, 4);
+        memory.Initialize(Handler, 0x226f0028, 4); // MOVEA.L 40(A7),A1
+        memory.Initialize(Handler + 4, 0x22af002c, 4); // MOVE.L 44(A7),(A1)
+        memory.Initialize(Handler + 8, 0x426f0012, 4); // CLR.W 18(A7)
+        memory.Initialize(Handler + 12, 0x4e73, 2); // RTE
+        memory.Initialize(fpHandler, 0x4e73, 2);
+        var bus = new ImmutableCodeBus(memory, 0x2008);
+        using var cpu = engine == "interpreter"
+            ? M68kCoreFactory.Default.Create(M68kCpuModel.M68040, bus)
+            : M68kJitCore.CreateM68040ForTesting(bus, enableV2: engine == "v2");
+        cpu.Reset(engine == "interpreter" ? instructionPc : 0x2000, initialStack);
+        if (cpu is M68kJitCore warm)
+        {
+            warm.State.CacheControlRegister = 0x8000;
+            warm.State.M68040Fpu.FP[0] = ExtF80Math.FromInt32(1);
+            for (int n = 0; n < 150; n++)
+            {
+                warm.State.A[0] = destination + 4;
+                warm.ExecuteInstructions(3, warm.State.Cycles + 1000, new Boundary());
+            }
+            warm.ResetForBenchmark(0x2000, initialStack);
+        }
+
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.A[0] = destination + 4;
+        if (traced)
+            cpu.State.StatusRegister |= 0x8000;
+        var fpu = cpu.State.M68040Fpu;
+        fpu.FP[0] = integer ? ExtF80.FromBits(0x401e, 0x8000000000000000) : ExtF80.FromBits(0x7ffe, ulong.MaxValue);
+        memory.Initialize(destination, 0, 4);
+        memory.Accesses.Clear();
+        memory.Arm(destination, M68kBusAccessKind.CpuDataWrite);
+        var sequence = cpu.State.ExceptionSequence;
+        if (cpu is M68kJitCore jit)
+        {
+            var v2Hits = jit.Counters.V2TraceHits;
+            var fallbacks = jit.Counters.FallbackInstructions;
+            var boundary = new Boundary(() => cpu.State.ExceptionSequence == sequence);
+            Assert.Equal(2, jit.ExecuteInstructions(2, jit.State.Cycles + 1000, boundary));
+            Assert.Equal(2, boundary.Instructions);
+            Assert.Equal(fallbacks, jit.Counters.FallbackInstructions);
+            Assert.Equal(engine == "v2", jit.Counters.V2TraceHits > v2Hits);
+        }
+        else
+        {
+            cpu.ExecuteInstruction();
+        }
+
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Single(memory.Rejected);
+        uint accessFrame = cpu.State.A[7];
+        Assert.Equal(initialStack - 60, accessFrame);
+        Assert.Equal(0x7008u, memory.Peek(accessFrame + 6, 2));
+        Assert.Equal(nextPc, memory.Peek(accessFrame + 2, 4));
+        Assert.Equal(destination, memory.Peek(accessFrame + 8, 4));
+        Assert.Equal(0x8005u, memory.Peek(accessFrame + 12, 2)); // CP takes priority over CT.
+        Assert.Equal(0x85u, memory.Peek(accessFrame + 18, 2));
+        Assert.Equal(destination, memory.Peek(accessFrame + 20, 4));
+        Assert.Equal(destination, memory.Peek(accessFrame + 40, 4));
+        Assert.Equal(stored, memory.Peek(accessFrame + 44, 4));
+        Assert.Equal(traced ? 0x8000u : 0u, memory.Peek(accessFrame, 2) & 0x8000);
+        Assert.Equal(0u, memory.Peek(destination, 4));
+        Assert.Equal(destination, cpu.State.A[0]);
+        Assert.Equal(instructionPc, fpu.Fpiar);
+        Assert.Equal(command, fpu.StateFrameCommand);
+        Assert.Equal(destination, fpu.StateFrameEffectiveAddress);
+        Assert.Equal(vector, cpu.State.M68040PendingFpuExceptions.Find(3, nextPc)?.Vector);
+
+        for (int n = 0; n < 3; n++)
+            Execute(cpu); // Guest repairs WB1 and clears its valid bit.
+        Assert.Equal(stored, memory.Peek(destination, 4));
+        Assert.Equal(0u, memory.Peek(accessFrame + 18, 2));
+        fpu.Fpsr = 0; // Handler activity cannot change the pending vector.
+        Execute(cpu); // RTE converts the real format-7 frame to format 3.
+        Assert.Equal(vector, cpu.State.LastExceptionVector);
+        Assert.Equal(fpHandler, cpu.State.ProgramCounter);
+        uint fpFrame = cpu.State.A[7];
+        Assert.Equal(initialStack - 12, fpFrame);
+        Assert.Equal((uint)(0x3000 | vector * 4), memory.Peek(fpFrame + 6, 2));
+        Assert.Equal(nextPc, memory.Peek(fpFrame + 2, 4));
+        Assert.Equal(destination, memory.Peek(fpFrame + 8, 4));
+        Assert.Null(cpu.State.M68040PendingFpuExceptions.Find(3, nextPc));
+
+        Execute(cpu); // Return from the floating-point handler.
+        Assert.Equal(nextPc, cpu.State.ProgramCounter);
+        Assert.Equal(initialStack, cpu.State.A[7]);
+        Assert.Equal(destination, cpu.State.A[0]);
+        Assert.Single(memory.Accesses.Where(access => access.Write && access.Address == destination));
+    }
+
+    [Theory]
     [InlineData(false, 0)] [InlineData(false, 1)] [InlineData(false, 2)] [InlineData(false, 3)]
     [InlineData(true, 0)] [InlineData(true, 1)] [InlineData(true, 2)] [InlineData(true, 3)]
     public void WarmMove16FaultKeepsBurstOrderAndWritebackData(bool write, int faultBeat)

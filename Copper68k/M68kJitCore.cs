@@ -12269,7 +12269,7 @@ namespace Copper68k
                     int moveException;
                     try
                     {
-                        moveException = WriteM68040FpuEa(destination, quickValue, sourceValue, out effectiveAddress);
+                        moveException = WriteM68040FpuEa(destination, registerMask, sourceValue, out effectiveAddress);
                     }
                     catch (M68040MmuFaultException ex) when (!ex.Fault.CompletedNormalWrite)
                     {
@@ -12597,10 +12597,12 @@ namespace Copper68k
 
         private int WriteM68040FpuEa(
             M68kDecodedEa ea,
-            int format,
+            ushort command,
             ExtF80 value,
             out uint effectiveAddress)
         {
+            var format = (command >> 10) & 7;
+            var source = value;
             if (M68040FpuHelpers.IsUnsupportedDataType(value))
             {
                 effectiveAddress = ea.Kind == M68kJitEaKind.DataRegister
@@ -12648,7 +12650,7 @@ namespace Copper68k
                                 format,
                                 converted.Value,
                                 converted.Flags),
-                            vector);
+                            vector, command, source);
                     }
                     return vector;
                 }
@@ -12658,7 +12660,7 @@ namespace Copper68k
                     var vector = ApplyM68040FpuDestinationExceptions(value, converted.Flags, format);
                     if (M68040FpuHelpers.ShouldCommitDestination(format, vector))
                     {
-                        WriteM68040FpuLongword(address, converted.Value, vector);
+                        WriteM68040FpuLongword(address, converted.Value, vector, command, source);
                     }
                     return vector;
                 }
@@ -12732,16 +12734,15 @@ namespace Copper68k
             }
         }
 
-        private void WriteM68040FpuLongword(uint address, uint value, int pendingVector)
+        private void WriteM68040FpuLongword(uint address, uint value, int pendingVector, ushort command, ExtF80 source)
         {
             try
             {
                 WriteLong(address, value);
             }
-            catch (M68040MmuFaultException ex) when (pendingVector == 0)
+            catch (M68040MmuFaultException ex)
             {
-                if (ex.TryCompleteNormalLongWrite(State.ProgramCounter))
-                    State.M68040Fpu.RecordMoveOut(State.LastInstructionProgramCounter);
+                ex.CompleteFaultedFpuLongWrite(State, pendingVector, command, source);
                 throw;
             }
         }

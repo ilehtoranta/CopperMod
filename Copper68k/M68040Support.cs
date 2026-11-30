@@ -1644,7 +1644,8 @@ namespace Copper68k
         bool Locked = false,
         bool InstructionExtension = false,
         uint? IntegerWriteSource = null,
-        bool CompletedFlowChange = false)
+        bool CompletedFlowChange = false,
+        int FpuPostInstructionVector = 0)
     {
         internal const uint TransparentTranslationHit = 0x04; // MC68060 FSLW TTR.
         internal uint OperandAddress => SplitOperand?.Address ?? LogicalAddress;
@@ -1697,13 +1698,19 @@ namespace Copper68k
                 StackedProgramCounter = nextPc
             };
 
-        internal bool TryCompleteNormalLongWrite(uint nextPc)
+        internal void CompleteFaultedFpuLongWrite(M68kCpuState state, int pendingVector, ushort command, ExtF80 source)
         {
             if (Fault.TranslationFault || !Fault.Write || Fault.OperandByteCount != 4 ||
                 Fault.AccessKind != M68kBusAccessKind.CpuDataWrite || !Fault.WriteValue.HasValue)
-                return false;
-            CompleteNormalWrite(nextPc);
-            return true;
+                return;
+
+            CompleteNormalWrite(state.ProgramCounter);
+            state.M68040Fpu.RecordMoveOut(state.LastInstructionProgramCounter);
+            if (pendingVector != 0)
+            {
+                state.M68040Fpu.PrepareMoveOutException(pendingVector, command, Fault.OperandAddress, source);
+                Fault = Fault with { FpuPostInstructionVector = pendingVector };
+            }
         }
 
         internal bool TryCompleteStackWrite(M68kCpuState state, uint nextPc, bool changesFlow = false)
@@ -3857,7 +3864,6 @@ namespace Copper68k
         private bool ExecuteFmoveToEa(ushort opcode, ushort extension)
         {
             var source = (extension >> 7) & 7;
-            var format = (extension >> 10) & 7;
             var fpu = State.M68040Fpu;
             var sourceValue = fpu.FP[source];
             var previousFpsr = fpu.Fpsr;
@@ -3867,7 +3873,7 @@ namespace Copper68k
             int exceptionVector;
             try
             {
-                exceptionVector = WriteFpuEa(opcode, format, sourceValue, out effectiveAddress);
+                exceptionVector = WriteFpuEa(opcode, extension, sourceValue, out effectiveAddress);
             }
             catch (M68040MmuFaultException ex) when (!ex.Fault.CompletedNormalWrite)
             {
@@ -3969,10 +3975,12 @@ namespace Copper68k
             }
         }
 
-        private int WriteFpuEa(ushort opcode, int format, ExtF80 value, out uint effectiveAddress)
+        private int WriteFpuEa(ushort opcode, ushort command, ExtF80 value, out uint effectiveAddress)
         {
             var mode = (opcode >> 3) & 7;
             var register = opcode & 7;
+            var format = (command >> 10) & 7;
+            var source = value;
             if (M68040FpuHelpers.IsUnsupportedDataType(value))
             {
                 effectiveAddress = mode == 0
@@ -4025,7 +4033,7 @@ namespace Copper68k
                                 format,
                                 converted.Value,
                                 converted.Flags),
-                            vector);
+                            vector, command, source);
                     }
                     return vector;
                 }
@@ -4035,7 +4043,7 @@ namespace Copper68k
                     var vector = ApplyFpuDestinationExceptions(value, converted.Flags, format);
                     if (M68040FpuHelpers.ShouldCommitDestination(format, vector))
                     {
-                        WriteFpuLongword(address, converted.Value, vector);
+                        WriteFpuLongword(address, converted.Value, vector, command, source);
                     }
                     return vector;
                 }
@@ -4106,16 +4114,15 @@ namespace Copper68k
             }
         }
 
-        private void WriteFpuLongword(uint address, uint value, int pendingVector)
+        private void WriteFpuLongword(uint address, uint value, int pendingVector, ushort command, ExtF80 source)
         {
             try
             {
                 WriteLong(address, value);
             }
-            catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040 && pendingVector == 0)
+            catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040)
             {
-                if (ex.TryCompleteNormalLongWrite(State.ProgramCounter))
-                    State.M68040Fpu.RecordMoveOut(State.LastInstructionProgramCounter);
+                ex.CompleteFaultedFpuLongWrite(State, pendingVector, command, source);
                 throw;
             }
         }
@@ -4599,6 +4606,11 @@ namespace Copper68k
             var traceMask = fault.CompletedFlowChange ? 0xc000 : 0x8000;
             var trace = fault.CompletedNormalWrite && (savedSr & traceMask) != 0 ||
                 fault.CompletedMovesWrite && (savedSr & 0xc000) != 0;
+            var fpuVector = fault.FpuPostInstructionVector;
+            // CP takes priority over CT. The original trace bits remain in the saved SR.
+            var continuation = fpuVector != 0 ? 0x8000 : trace ? 0x2000 : fault.MovemEffectiveAddress.HasValue ? 0x1000 : 0;
+            var effectiveAddress = fpuVector != 0 ? address :
+                fault.MovemEffectiveAddress ?? (trace ? State.LastInstructionProgramCounter : 0);
             uint data = fault.WriteValue!.Value;
             if (bytes == 1) data = (data & 0xff) << 24;
             else if (bytes == 2) data = (data & 0xffff) << 16;
@@ -4611,10 +4623,12 @@ namespace Copper68k
             for (var n = 0; n < 4; n++) PushLong(0); // No WB2/WB3 in this synchronous path.
             PushLong(address);
             PushWord((ushort)(0x80 | size | modifier)); PushWord(0); PushWord(0);
-            PushWord((ushort)((trace ? 0x2000 : fault.MovemEffectiveAddress.HasValue ? 0x1000 : 0) | size | modifier));
-            PushLong(fault.MovemEffectiveAddress ?? (trace ? State.LastInstructionProgramCounter : 0));
+            PushWord((ushort)(continuation | size | modifier));
+            PushLong(effectiveAddress);
             PushWord(0x7008); PushLong(stackedPc); PushWord(savedSr);
             EnterAccessErrorHandler();
+            if (fpuVector != 0)
+                State.M68040PendingFpuExceptions.Begin(3, fpuVector, stackedPc);
         }
 
         private void RaiseUnbufferedReadAccessFault(M68040MmuFault fault, uint instructionPc, bool instruction)

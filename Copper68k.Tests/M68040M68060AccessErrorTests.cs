@@ -362,6 +362,44 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal(bits, stored);
     }
 
+    [Fact]
+    public void FmoveWithPendingOverflowRetriesAfterSecondPageTranslationFault()
+    {
+        var bus = NewBus(0xf220, 0x6400); // FMOVE.S FP0,-(A0)
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bus.Initialize(53 * 4, 0x6100, 4);
+        bus.Initialize(0x6100, 0x4e73, 2);
+        bus.Initialize(0x440c, 0, 4);
+        bus.Initialize(0xb000, 0xbeef, 2);
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.A[0] = 0x3002;
+        cpu.State.M68040Fpu.FP[0] = ExtF80.FromBits(0x7ffe, ulong.MaxValue);
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x0c05u, bus.Peek(frame + 12, 2));
+        Assert.Equal(0u, bus.Peek(frame + 18, 2));
+        Assert.Null(cpu.State.M68040PendingFpuExceptions.Find(3));
+        Assert.Equal(0x3002u, cpu.State.A[0]);
+        Assert.Equal(0x7f80u, bus.Peek(0x9ffe, 2));
+        Assert.Equal(0xbeefu, bus.Peek(0xb000, 2));
+
+        bus.Initialize(0x440c, 0xb001, 4);
+        cpu.State.M68040Mmu.Flush();
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(53, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6100u, cpu.State.ProgramCounter);
+        Assert.Equal(0x2ffeu, cpu.State.A[0]);
+        Assert.Equal(0u, bus.Peek(0xb000, 2));
+    }
+
     [Theory]
     [InlineData(M68kCpuModel.M68040, 0x0e98, false, false)]
     [InlineData(M68kCpuModel.M68040, 0x0ea0, false, false)]
