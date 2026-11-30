@@ -12581,7 +12581,15 @@ namespace Copper68k
 
         private void CompleteMultiply(int sourceEaCycles, ushort source, bool signed)
         {
-            var multiplyCycles = GetMultiplyCoreCycles(source, signed);
+            int multiplyCycles;
+            if (typeof(TBus) == typeof(M68010AddressMaskedBus))
+            {
+                multiplyCycles = signed && (source & 0x8000) != 0 ? 42 : 40;
+            }
+            else
+            {
+                multiplyCycles = GetMultiplyCoreCycles(source, signed);
+            }
             if (_m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
             {
                 CompleteM68000PrefetchWithInternalTail(

@@ -192,6 +192,34 @@ public sealed class M68010InterpreterTests
 		Assert.Equal(m68000Bus.InstructionFetchWords, m68010Bus.InstructionFetchWords);
 	}
 
+	[Theory]
+	[InlineData(0xC0C1, 0x0000, 40)]
+	[InlineData(0xC0C1, 0xFFFF, 40)]
+	[InlineData(0xC1C1, 0x5555, 40)]
+	[InlineData(0xC1C1, 0xAAAA, 42)]
+	[InlineData(0xC0FC, 0xFFFF, 44)]
+	[InlineData(0xC1FC, 0x8000, 46)]
+	[InlineData(0xC1D0, 0x5555, 44)]
+	public void MultiplyUsesM68010Timing(ushort opcode, ushort source, long cycles)
+	{
+		var bus = new ZeroWaitCodeBus();
+		WriteWords(bus, CodeBase, opcode, source, 0x4E71);
+		bus.WriteWord(0x2000, source);
+		using var cpu = new M68010Interpreter(bus);
+		cpu.Reset(CodeBase, 0x3000);
+		cpu.State.A[0] = 0x2000;
+		cpu.State.D[0] = 0xFFFF;
+		cpu.State.D[1] = source;
+
+		cpu.ExecuteInstruction();
+
+		uint product = (opcode & 0x0100) != 0
+			? unchecked((uint)-(short)source)
+			: source * 0xFFFFu;
+		Assert.Equal(product, cpu.State.D[0]);
+		Assert.Equal(cycles, cpu.State.Cycles);
+	}
+
 	[Fact]
 	public void OddWordReadRaisesFormat8AddressErrorFrame()
 	{
