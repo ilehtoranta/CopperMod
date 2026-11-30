@@ -228,7 +228,8 @@ namespace Copper68k
             int pinnedDataRegisterMask = 0,
             int pinnedAddressRegisterMask = 0,
             int dirtyDataRegisterMask = 0,
-            int dirtyAddressRegisterMask = 0)
+            int dirtyAddressRegisterMask = 0,
+            bool deferOperandReadPostincrement = false)
         {
             var state = il.DeclareLocal(typeof(M68kCpuState));
             var dataRegisters = il.DeclareLocal(typeof(uint[]));
@@ -278,7 +279,8 @@ namespace Copper68k
                 pinnedDataRegisters,
                 pinnedAddressRegisters,
                 dirtyDataRegisterMask,
-                dirtyAddressRegisterMask & 0x7F);
+                dirtyAddressRegisterMask & 0x7F,
+                deferOperandReadPostincrement);
         }
 
         public static void EmitPinnedRegisterWriteback(ILGenerator il, TraceEmitContext context)
@@ -1734,13 +1736,8 @@ namespace Copper68k
                 return;
             }
 
-            address = il.DeclareLocal(typeof(uint));
             memory = true;
-            EmitResolveEaAddress(il, context, ea, size, applySideEffects: true);
-            il.Emit(OpCodes.Stloc, address);
-            il.Emit(OpCodes.Ldarg_0);
-            il.Emit(OpCodes.Ldloc, address);
-            il.Emit(OpCodes.Call, GetReadMemoryMethod(size));
+            address = EmitReadMemoryOperand(il, context, ea, size, applySideEffects: true, retainAddress: true);
         }
 
         private static void EmitWriteResolvedEa(
@@ -1789,11 +1786,40 @@ namespace Copper68k
                     EmitLoadUIntConstant(il, ea.Immediate & GetMask(size));
                     return;
                 default:
-                    il.Emit(OpCodes.Ldarg_0);
-                    EmitResolveEaAddress(il, context, ea, size, applySideEffects);
-                    il.Emit(OpCodes.Call, GetReadMemoryMethod(size));
+                    EmitReadMemoryOperand(il, context, ea, size, applySideEffects, retainAddress: false);
                     return;
             }
+        }
+
+        private static LocalBuilder? EmitReadMemoryOperand(
+            ILGenerator il,
+            TraceEmitContext context,
+            M68kDecodedEa ea,
+            M68kOperandSize size,
+            bool applySideEffects,
+            bool retainAddress)
+        {
+            bool deferPostincrement = context.DeferOperandReadPostincrement && applySideEffects &&
+                ea.Kind == M68kJitEaKind.AddressPostincrement;
+            var address = retainAddress || deferPostincrement ? il.DeclareLocal(typeof(uint)) : null;
+            il.Emit(OpCodes.Ldarg_0);
+            EmitResolveEaAddress(il, context, ea, size, applySideEffects && !deferPostincrement);
+            if (address != null)
+            {
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Stloc, address);
+            }
+            il.Emit(OpCodes.Call, GetReadMemoryMethod(size));
+            if (deferPostincrement)
+            {
+                var updated = il.DeclareLocal(typeof(uint));
+                il.Emit(OpCodes.Ldloc, address!);
+                EmitLoadUIntConstant(il, AddressIncrement(ea.Register, size));
+                il.Emit(OpCodes.Add);
+                il.Emit(OpCodes.Stloc, updated);
+                EmitStoreAddressRegister(il, context, ea.Register, updated);
+            }
+            return address;
         }
 
         private static void EmitStoreEaValue(
@@ -2410,7 +2436,8 @@ namespace Copper68k
                 LocalBuilder?[] pinnedDataRegisters,
                 LocalBuilder?[] pinnedAddressRegisters,
                 int dirtyDataRegisterMask,
-                int dirtyAddressRegisterMask)
+                int dirtyAddressRegisterMask,
+                bool deferOperandReadPostincrement)
             {
                 State = state;
                 DataRegisters = dataRegisters;
@@ -2419,6 +2446,7 @@ namespace Copper68k
                 PinnedAddressRegisters = pinnedAddressRegisters;
                 DirtyDataRegisterMask = dirtyDataRegisterMask;
                 DirtyAddressRegisterMask = dirtyAddressRegisterMask;
+                DeferOperandReadPostincrement = deferOperandReadPostincrement;
             }
 
             public LocalBuilder State { get; }
@@ -2434,6 +2462,7 @@ namespace Copper68k
             public int DirtyDataRegisterMask { get; }
 
             public int DirtyAddressRegisterMask { get; }
+            public bool DeferOperandReadPostincrement { get; }
         }
     }
 }

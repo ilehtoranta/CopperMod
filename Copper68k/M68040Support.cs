@@ -2560,10 +2560,9 @@ namespace Copper68k
                 return true;
             }
 
-            // The JIT has already executed the operand strobes. Construct the
-            // same frame as the interpreter without executing the MOVE again.
-            if (fault.TranslationFault || fault.ByteCount is not (1 or 2 or 4) ||
-                State.LastOpcode >> 12 is < 1 or > 3)
+            // The fault describes the completed bus attempt. Exception entry
+            // uses it directly and leaves earlier accepted operands in place.
+            if (fault.TranslationFault || fault.ByteCount is not (1 or 2 or 4))
                 return false;
 
             if (fault.AccessKind == M68kBusAccessKind.CpuDataRead && !fault.Write)

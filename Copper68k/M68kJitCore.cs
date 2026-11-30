@@ -4392,7 +4392,8 @@ namespace Copper68k
                 pinM68000Registers ? loadDataRegisters : 0,
                 pinM68000Registers ? loadAddressRegisters : 0,
                 pinM68000Registers ? dirtyDataRegisters : 0,
-                pinM68000Registers ? dirtyAddressRegisters : 0);
+                pinM68000Registers ? dirtyAddressRegisters : 0,
+                deferOperandReadPostincrement: reportM68040TransferFaults);
 
             for (var i = 0; i < instructions.Length; i++)
             {
@@ -4423,10 +4424,7 @@ namespace Copper68k
                 il.Emit(OpCodes.Call, begin);
                 il.Emit(OpCodes.Brfalse, returnLabels[i]);
 
-                if (reportM68040TransferFaults &&
-                    (instruction.Operation == M68kJitOperation.Movem ||
-                     (instruction.Operation is M68kJitOperation.Move or M68kJitOperation.Movea &&
-                      (IsV2MemoryReadEa(instruction.Source) || IsV2MemoryWriteEa(instruction.Destination)))))
+                if (reportM68040TransferFaults && (instruction.Source.IsMemory || instruction.Destination.IsMemory))
                 {
                     var success = il.DeclareLocal(typeof(bool));
                     il.BeginExceptionBlock();
@@ -6512,6 +6510,7 @@ namespace Copper68k
                 dirtyDataRegisters,
                 dirtyAddressRegisters);
             context.SetM68020BriefIndexedAddressing(useM68020BriefIndexedAddressing);
+            context.DeferOperandReadPostincrement = useM68020BriefIndexedAddressing;
             context.SetM68040TranslationChecks(m68040TranslationChecksEnabled);
             context.SetDeferredM68000CycleFloor(deferM68000CycleFloor);
             if (preserveM68000Pipeline)
@@ -6664,6 +6663,7 @@ namespace Copper68k
             context.SetM68000MemoryHelpers(useM68000MemoryHelpers);
             context.SetM68040DirectRamEnabled(m68040DirectRamEnabled);
             context.ReportM68040MemoryFaults = !useM68000MemoryHelpers;
+            context.DeferOperandReadPostincrement = !useM68000MemoryHelpers;
             context.GuardCodeWrites = guardCodeWrites;
             context.SetFpuExceptionRegisterWriteback(dirtyDataRegisters, dirtyAddressRegisters);
             context.EmitLoadState(root, returnZero, loadDataRegisters, loadAddressRegisters);
@@ -7292,13 +7292,10 @@ namespace Copper68k
 
             if (instruction.Destination.Kind != M68kJitEaKind.DataRegister)
             {
-                var address = il.DeclareLocal(typeof(uint));
                 var memoryDestination = il.DeclareLocal(typeof(uint));
                 var memorySource = il.DeclareLocal(typeof(uint));
                 var memoryResult = il.DeclareLocal(typeof(uint));
-                EmitV2ResolveMemoryWriteAddress(il, context, instruction.Destination, instruction.Size);
-                il.Emit(OpCodes.Stloc, address);
-                EmitV2ReadMemoryValueFromAddress(il, context, address, instruction.Size);
+                var address = EmitV2ReadMemoryOperand(il, context, instruction.Destination, instruction.Size);
                 il.Emit(OpCodes.Stloc, memoryDestination);
                 il.Emit(OpCodes.Ldc_I4, instruction.QuickValue);
                 il.Emit(OpCodes.Stloc, memorySource);
@@ -7353,13 +7350,10 @@ namespace Copper68k
 
             if (instruction.Variant == 1)
             {
-                var address = il.DeclareLocal(typeof(uint));
                 var memoryDestinationValue = il.DeclareLocal(typeof(uint));
                 var memorySourceValue = il.DeclareLocal(typeof(uint));
                 var memoryResult = il.DeclareLocal(typeof(uint));
-                EmitV2ResolveMemoryWriteAddress(il, context, instruction.Destination, instruction.Size);
-                il.Emit(OpCodes.Stloc, address);
-                EmitV2ReadMemoryValueFromAddress(il, context, address, instruction.Size);
+                var address = EmitV2ReadMemoryOperand(il, context, instruction.Destination, instruction.Size);
                 il.Emit(OpCodes.Stloc, memoryDestinationValue);
                 context.EmitLoadDataRegister(instruction.Register, instruction.Size);
                 il.Emit(OpCodes.Stloc, memorySourceValue);
@@ -7431,12 +7425,21 @@ namespace Copper68k
             else
             {
                 var address = il.DeclareLocal(typeof(uint));
-                var previous = il.DeclareLocal(typeof(uint));
-                EmitV2ResolveMemoryWriteAddress(il, context, instruction.Destination, instruction.Size);
+                var destination = instruction.Destination;
+                var deferPostincrement = !context.M68000MemoryHelpers && destination.Kind == M68kJitEaKind.AddressPostincrement;
+                if (deferPostincrement)
+                    context.EmitLoadAddressRegister(destination.Register);
+                else
+                    EmitV2ResolveMemoryWriteAddress(il, context, destination, instruction.Size);
                 il.Emit(OpCodes.Stloc, address);
-                EmitV2ReadMemoryValueFromAddress(il, context, address, instruction.Size);
-                il.Emit(OpCodes.Stloc, previous);
+                if (context.M68000MemoryHelpers)
+                {
+                    EmitV2ReadMemoryValueFromAddress(il, context, address, instruction.Size);
+                    il.Emit(OpCodes.Pop);
+                }
                 EmitV2StoreMemoryValue(il, context, address, value, instruction.Size);
+                if (deferPostincrement)
+                    EmitV2CommitPostincrement(il, context, destination, instruction.Size, address);
             }
 
             context.EmitSetPendingLogic(value, instruction.Size);
@@ -7522,12 +7525,9 @@ namespace Copper68k
         {
             if (instruction.Destination.Kind != M68kJitEaKind.DataRegister)
             {
-                var address = il.DeclareLocal(typeof(uint));
                 var destinationValue = il.DeclareLocal(typeof(uint));
                 var resultValue = il.DeclareLocal(typeof(uint));
-                EmitV2ResolveMemoryWriteAddress(il, context, instruction.Destination, instruction.Size);
-                il.Emit(OpCodes.Stloc, address);
-                EmitV2ReadMemoryValueFromAddress(il, context, address, instruction.Size);
+                var address = EmitV2ReadMemoryOperand(il, context, instruction.Destination, instruction.Size);
                 il.Emit(OpCodes.Stloc, destinationValue);
                 il.Emit(OpCodes.Ldloc, destinationValue);
                 EmitLoadUIntConstant(il, instruction.Source.Immediate & M68kCpuState.Mask(instruction.Size));
@@ -7558,13 +7558,10 @@ namespace Copper68k
             if (instruction.Destination.Kind != M68kJitEaKind.DataRegister &&
                 (instruction.Operation == M68kJitOperation.Eor || instruction.Variant != 0))
             {
-                var address = il.DeclareLocal(typeof(uint));
                 var destinationValue = il.DeclareLocal(typeof(uint));
                 var sourceValue = il.DeclareLocal(typeof(uint));
                 var memoryResult = il.DeclareLocal(typeof(uint));
-                EmitV2ResolveMemoryWriteAddress(il, context, instruction.Destination, instruction.Size);
-                il.Emit(OpCodes.Stloc, address);
-                EmitV2ReadMemoryValueFromAddress(il, context, address, instruction.Size);
+                var address = EmitV2ReadMemoryOperand(il, context, instruction.Destination, instruction.Size);
                 il.Emit(OpCodes.Stloc, destinationValue);
                 context.EmitLoadDataRegister(instruction.Register, instruction.Size);
                 il.Emit(OpCodes.Stloc, sourceValue);
@@ -7912,13 +7909,11 @@ namespace Copper68k
             var cycles = il.DeclareLocal(typeof(int));
             var statusNotZero = il.DefineLabel();
             var memoryTarget = instruction.Destination.Kind != M68kJitEaKind.DataRegister;
-            var address = memoryTarget ? il.DeclareLocal(typeof(uint)) : null;
+            LocalBuilder? address = null;
             context.EmitMaterializePendingFlags();
             if (memoryTarget)
             {
-                EmitV2ResolveMemoryReadAddress(il, context, instruction.Destination, instruction.Size);
-                il.Emit(OpCodes.Stloc, address!);
-                EmitV2ReadMemoryValueFromAddress(il, context, address!, instruction.Size);
+                address = EmitV2ReadMemoryOperand(il, context, instruction.Destination, instruction.Size);
             }
             else
             {
@@ -8912,12 +8907,36 @@ namespace Copper68k
                         throw new InvalidOperationException("The v2 JIT attempted to load an unsupported source operand.");
                     }
 
-                    var address = il.DeclareLocal(typeof(uint));
-                    EmitV2ResolveMemoryReadAddress(il, context, source, size);
-                    il.Emit(OpCodes.Stloc, address);
-                    EmitV2ReadMemoryValueFromAddress(il, context, address, size);
+                    EmitV2ReadMemoryOperand(il, context, source, size);
                     return;
             }
+        }
+
+        private static LocalBuilder EmitV2ReadMemoryOperand(
+            ILGenerator il, V2EmitContext context, M68kDecodedEa ea, M68kOperandSize size)
+        {
+            var address = il.DeclareLocal(typeof(uint));
+            bool deferPostincrement = context.DeferOperandReadPostincrement && ea.Kind == M68kJitEaKind.AddressPostincrement;
+            if (deferPostincrement)
+                context.EmitLoadAddressRegister(ea.Register);
+            else
+                EmitV2ResolveMemoryReadAddress(il, context, ea, size);
+            il.Emit(OpCodes.Stloc, address);
+            EmitV2ReadMemoryValueFromAddress(il, context, address, size);
+            if (deferPostincrement)
+                EmitV2CommitPostincrement(il, context, ea, size, address);
+            return address;
+        }
+
+        private static void EmitV2CommitPostincrement(
+            ILGenerator il, V2EmitContext context, M68kDecodedEa ea, M68kOperandSize size, LocalBuilder address)
+        {
+            var updated = il.DeclareLocal(typeof(uint));
+            il.Emit(OpCodes.Ldloc, address);
+            EmitLoadUIntConstant(il, AddressIncrement(ea.Register, size));
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, updated);
+            context.EmitStoreAddressRegister(ea.Register, updated);
         }
 
         private static void EmitV2ReadMemoryValueFromAddress(
@@ -13929,7 +13948,7 @@ namespace Copper68k
                 M68kJitEaKind.DataRegister => State.D[ea.Register] & M68kCpuState.Mask(size),
                 M68kJitEaKind.AddressRegister => size == M68kOperandSize.Word ? State.A[ea.Register] & 0xFFFF : State.A[ea.Register],
                 M68kJitEaKind.Immediate => ea.Immediate & M68kCpuState.Mask(size),
-                _ => ReadMemoryValue(ResolveEaAddress(ea, size, applySideEffects: true), size)
+                _ => ReadMemoryEa(ea, size, out _)
             };
         }
 
@@ -13949,9 +13968,18 @@ namespace Copper68k
                 return size == M68kOperandSize.Word ? State.A[ea.Register] & 0xFFFF : State.A[ea.Register];
             }
 
-            resolvedAddress = ResolveEaAddress(ea, size, applySideEffects: true);
             memory = true;
-            return ReadMemoryValue(resolvedAddress, size);
+            return ReadMemoryEa(ea, size, out resolvedAddress);
+        }
+
+        private uint ReadMemoryEa(M68kDecodedEa ea, M68kOperandSize size, out uint address)
+        {
+            bool deferPostincrement = _cpuModel == M68kJitCpuModel.M68040 && ea.Kind == M68kJitEaKind.AddressPostincrement;
+            address = ResolveEaAddress(ea, size, applySideEffects: !deferPostincrement);
+            var value = ReadMemoryValue(address, size);
+            if (deferPostincrement)
+                SetAddressRegister(ea.Register, unchecked(address + AddressIncrement(ea.Register, size)));
+            return value;
         }
 
         private void WriteResolvedEa(M68kDecodedEa ea, M68kOperandSize size, uint value, uint resolvedAddress, bool memory)
@@ -16759,6 +16787,7 @@ namespace Copper68k
 
             public bool M68040TranslationChecksEnabled { get; private set; }
             public bool ReportM68040MemoryFaults { get; set; }
+            public bool DeferOperandReadPostincrement { get; set; }
 
             public bool M68040DirectRamEnabled { get; private set; }
 

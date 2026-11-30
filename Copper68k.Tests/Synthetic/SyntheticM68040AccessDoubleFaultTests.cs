@@ -162,6 +162,105 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     }
 
     [Theory]
+    [InlineData(false, 0xd098, false)] [InlineData(true, 0xd098, false)] // ADD.L (A0)+,D0
+    [InlineData(false, 0xb198, false)] [InlineData(true, 0xb198, false)] // EOR.L D0,(A0)+
+    [InlineData(false, 0x2018, false)] [InlineData(true, 0x2018, false)] // MOVE.L (A0)+,D0
+    [InlineData(false, 0xb388, false)] // CMPM.L (A0)+,(A1)+, first read
+    [InlineData(false, 0xb388, true)] // CMPM.L (A0)+,(A1)+, second read
+    public void CompiledLongReadFaultKeepsFormat7AndAcceptedIncrements(bool v2, ushort opcode, bool secondOperand)
+    {
+        var memory = new FaultBus();
+        memory.Initialize(0x2000, 0x72ff, 2); // MOVEQ #-1,D1
+        memory.Initialize(0x2002, opcode, 2);
+        memory.Initialize(0x2004, 0x60fa, 2);
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(Handler, 0x4e73, 2);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(new ImmutableCodeBus(memory, 0x2006), v2);
+        cpu.Reset(0x2000, 0x4700);
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.A[0] = 0x4200;
+        cpu.State.A[1] = 0x6200;
+        for (var n = 0; n < 150; n++)
+            cpu.ExecuteInstructions(3, cpu.State.Cycles + 1000, new Boundary());
+
+        cpu.ResetForBenchmark(0x2000, 0x4700);
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.StatusRegister = (ushort)(M68kCpuState.ResetStatusRegister | 0x10);
+        cpu.State.A[0] = 0x4200;
+        cpu.State.A[1] = 0x6200;
+        cpu.State.D[0] = 0x12345678;
+        cpu.State.D[1] = 0;
+        memory.Initialize(0x4200, 0x01020304, 4);
+        memory.Accesses.Clear();
+        var sequence = cpu.State.ExceptionSequence;
+        var fallbacks = cpu.Counters.FallbackInstructions;
+        var v2Hits = cpu.Counters.V2TraceHits;
+        var boundary = new Boundary(() => cpu.State.ExceptionSequence == sequence);
+        uint faultAddress = secondOperand ? 0x6200u : 0x4200u;
+        memory.Arm(faultAddress, M68kBusAccessKind.CpuDataRead);
+
+        var executed = cpu.ExecuteInstructions(2, cpu.State.Cycles + 1000, boundary);
+
+        Assert.Equal(fallbacks, cpu.Counters.FallbackInstructions);
+        Assert.Equal(v2, cpu.Counters.V2TraceHits > v2Hits);
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Single(memory.Rejected);
+        uint frame = cpu.State.A[7];
+        Assert.True(memory.Peek(frame + 6, 2) == 0x7008 && executed == 2 && boundary.Instructions == 2 &&
+                    cpu.State.A[0] == (secondOperand ? 0x4204u : 0x4200u) && cpu.State.A[1] == 0x6200u,
+            $"frame={memory.Peek(frame + 6, 2):X4} executed={executed} callbacks={boundary.Instructions} A0={cpu.State.A[0]:X8} A1={cpu.State.A[1]:X8}");
+        Assert.Equal(uint.MaxValue, cpu.State.D[1]);
+        Assert.Equal(0x12345678u, cpu.State.D[0]);
+        Assert.Equal(0x18u, memory.Peek(frame, 2) & 0x1f);
+        Assert.Equal(0x2002u, memory.Peek(frame + 2, 4));
+        Assert.Equal(0x0105u, memory.Peek(frame + 12, 2));
+        Assert.Equal(faultAddress, memory.Peek(frame + 20, 4));
+        Assert.Equal(secondOperand ? 1 : 0, memory.Accesses.Count(access => !access.Write && access.Address == 0x4200));
+        Assert.DoesNotContain(memory.Accesses, access => access.Write && access.Address is 0x4200 or 0x6200);
+    }
+
+    [Fact]
+    public void CompiledM68040ClrLongWritesWithoutReadingItsDestination()
+    {
+        var memory = new FaultBus();
+        memory.Initialize(0x2000, 0x4298, 2); // CLR.L (A0)+
+        memory.Initialize(0x2002, 0x60fc, 2);
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(Handler, 0x4e73, 2);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(new ImmutableCodeBus(memory), enableV2: true);
+        cpu.Reset(0x2000, 0x4700);
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.A[0] = 0x4200;
+        for (var n = 0; n < 150; n++)
+            cpu.ExecuteInstructions(2, cpu.State.Cycles + 1000, new Boundary());
+
+        cpu.ResetForBenchmark(0x2000, 0x4700);
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.StatusRegister = (ushort)(M68kCpuState.ResetStatusRegister | 0x1b);
+        cpu.State.A[0] = 0x4200;
+        memory.Initialize(0x4200, 0x01020304, 4);
+        memory.Accesses.Clear();
+        memory.Arm(0x4200, M68kBusAccessKind.CpuDataRead);
+        var sequence = cpu.State.ExceptionSequence;
+        var fallbacks = cpu.Counters.FallbackInstructions;
+        var v2Hits = cpu.Counters.V2TraceHits;
+
+        Execute(cpu);
+
+        Assert.Equal(fallbacks, cpu.Counters.FallbackInstructions);
+        Assert.True(cpu.Counters.V2TraceHits > v2Hits);
+        Assert.Empty(memory.Rejected);
+        Assert.Equal(sequence, cpu.State.ExceptionSequence);
+        Assert.Equal(0x2002u, cpu.State.ProgramCounter);
+        Assert.Equal(0x4204u, cpu.State.A[0]);
+        Assert.Equal(0x14, cpu.State.StatusRegister & 0x1f);
+        var access = Assert.Single(memory.Accesses.Where(access => access.Address == 0x4200));
+        Assert.True(access.Write);
+        Assert.Equal(0u, memory.Peek(0x4200, 4));
+    }
+
+    [Theory]
     [InlineData(false, 0)] [InlineData(false, 1)] [InlineData(false, 2)] [InlineData(false, 3)]
     [InlineData(true, 0)] [InlineData(true, 1)] [InlineData(true, 2)] [InlineData(true, 3)]
     public void WarmMove16FaultKeepsBurstOrderAndWritebackData(bool write, int faultBeat)
