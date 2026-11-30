@@ -7180,7 +7180,7 @@ namespace Copper68k
             }
 
             var refillAfterAbsoluteLongWrite = M68000WordMoveRefillsAfterAbsoluteLongWrite(
-                sourceMode, destinationMode, destinationRegister, size);
+                sourceMode, sourceRegister, destinationMode, destinationRegister, size);
             var sampleIplBetweenWords =
                 PrepareMoveSourceRead(sourceMode, sourceRegister, destinationMode, size, source.Address);
             var value = ReadPlannedEaValue(in source, sampleIplBetweenWords);
@@ -8449,7 +8449,7 @@ namespace Copper68k
             }
 
             var refillAfterAbsoluteLongWrite = M68000WordMoveRefillsAfterAbsoluteLongWrite(
-                plan.SourceMode, plan.DestinationMode, plan.DestinationRegister, plan.Size);
+                plan.SourceMode, plan.SourceRegister, plan.DestinationMode, plan.DestinationRegister, plan.Size);
             var sampleIplBetweenWords =
                 PrepareMoveSourceRead(plan.SourceMode, plan.SourceRegister, plan.DestinationMode, plan.Size, source.Address);
             var value = ReadPlannedEaValue(in source, sampleIplBetweenWords);
@@ -9886,7 +9886,7 @@ namespace Copper68k
             }
 
             var refillAfterAbsoluteLongWrite = M68000WordMoveRefillsAfterAbsoluteLongWrite(
-                srcMode, destMode, destReg, size);
+                srcMode, srcReg, destMode, destReg, size);
             var sampleIplBetweenWords = PrepareMoveSourceRead(srcMode, srcReg, destMode, size, src.Address);
             if (srcMode == 3 && destMode == 0 && IsM68000TimedPostincrementMove(size))
                 SampleM68000IplAtCurrentBusPhase();
@@ -12308,9 +12308,9 @@ namespace Copper68k
 
             var timedAbsoluteLongByteAdd = line == 0xD && opmode == 4 &&
                 mode == 7 && eaReg == 1 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
-            var timedAbsoluteLongWordOr = line == 0x8 && opmode == 5 &&
+            var timedAbsoluteLongWordLogic = line is 0x8 or 0xC && opmode == 5 &&
                 mode == 7 && eaReg == 1 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
-            if (timedAbsoluteLongByteAdd || (timedAbsoluteLongWordOr && (eaOperand.Address & 1) == 0))
+            if (timedAbsoluteLongByteAdd || (timedAbsoluteLongWordLogic && (eaOperand.Address & 1) == 0))
                 SampleM68000IplAtCurrentBusPhase(immediate: true);
 
             var m68000AbsoluteLongCompare = line == 0xB && opmode is 0 or 1 &&
@@ -12342,8 +12342,9 @@ namespace Copper68k
             switch (line)
             {
                 case 0x8:
-                    result = registerToEa ? eaValue | regValue : regValue | eaValue;
-                    if (timedAbsoluteLongWordOr)
+                case 0xC:
+                    result = line == 0x8 ? eaValue | regValue : eaValue & regValue;
+                    if (timedAbsoluteLongWordLogic)
                     {
                         SetLogicFlags(result, operandSize);
                         CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
@@ -12353,7 +12354,7 @@ namespace Copper68k
 
                     if (registerToEa)
                     {
-                        if (mode == 3 && operandSize == M68kOperandSize.Word &&
+                        if (line == 0x8 && mode == 3 && operandSize == M68kOperandSize.Word &&
                             _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
                         {
                             // The MC68000 refills between a postincrement operand read and its writeback.
@@ -12396,20 +12397,6 @@ namespace Copper68k
                         _ = Subtract(regValue, eaValue, operandSize, setExtend: false, storeResult: false);
                     }
 
-                    break;
-                case 0xC:
-                    result = registerToEa ? eaValue & regValue : regValue & eaValue;
-                    if (registerToEa)
-                    {
-                        CompletePredecrementLongDestinationBeforeWrite();
-                        eaOperand.Write(result, readModifyWrite: true);
-                    }
-                    else
-                    {
-                        WriteDataRegister(reg, result, operandSize);
-                    }
-
-                    SetLogicFlags(result, operandSize);
                     break;
                 default:
                     if (registerToEa)
@@ -14416,8 +14403,9 @@ namespace Copper68k
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool M68000WordMoveRefillsAfterAbsoluteLongWrite(
-            int sourceMode, int destinationMode, int destinationRegister, M68kOperandSize size)
-            => sourceMode is 5 or 6 && destinationMode == 7 && destinationRegister == 1 &&
+            int sourceMode, int sourceRegister, int destinationMode, int destinationRegister, M68kOperandSize size)
+            => (sourceMode is 5 or 6 || (sourceMode == 7 && sourceRegister == 2)) &&
+                destinationMode == 7 && destinationRegister == 1 &&
                 size == M68kOperandSize.Word && _m68000BusCycleTiming is not null &&
                 !UsesFormatWordExceptionFrames;
 
