@@ -13775,7 +13775,7 @@ namespace Copper68k
                 }
                 catch (M68040MmuFaultException ex)
                 {
-                    ex.CompleteCallWrite(State, target);
+                    ex.TryCompleteStackWrite(State, target, changesFlow: true);
                     throw;
                 }
             }

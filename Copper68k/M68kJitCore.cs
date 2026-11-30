@@ -5550,7 +5550,7 @@ namespace Copper68k
                 M68kJitOperation.MoveToCcr or
                 M68kJitOperation.MoveToSr => !IsV2MemoryReadEa(instruction.Source),
                 M68kJitOperation.M68040Fpu => !M68040FpuHelpers.UsesBus(instruction),
-                M68kJitOperation.Jsr or M68kJitOperation.Bsr or M68kJitOperation.Rts => false,
+                M68kJitOperation.Pea or M68kJitOperation.Jsr or M68kJitOperation.Bsr or M68kJitOperation.Rts => false,
                 _ => true
             };
         }
@@ -8060,6 +8060,8 @@ namespace Copper68k
         {
             context.EmitStoreState(recordLazyWriteback: false);
             context.EmitBeginCoreInstructionCycleFloor();
+            if (context.ReportM68040MemoryFaults)
+                il.BeginExceptionBlock();
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldc_I4, (int)instruction.Source.Kind);
             il.Emit(OpCodes.Ldc_I4, instruction.Source.Register);
@@ -8067,6 +8069,8 @@ namespace Copper68k
             il.Emit(OpCodes.Ldc_I4, instruction.Source.Extension0);
             il.Emit(OpCodes.Ldc_I4, instruction.Source.Extension1);
             il.Emit(OpCodes.Call, ExecutePeaForV2BatchMethod);
+            if (context.ReportM68040MemoryFaults)
+                EmitV2MemoryFaultWriteback(il, context, flushState: false);
             context.EmitReloadState();
         }
 
@@ -13167,7 +13171,11 @@ namespace Copper68k
                 sourceExtension0,
                 sourceExtension1,
                 0);
-            PushLong(ResolveEaAddress(source, M68kOperandSize.Long, applySideEffects: false));
+            var address = ResolveEaAddress(source, M68kOperandSize.Long, applySideEffects: false);
+            if (_fallback is M68040Interpreter accelerator)
+                accelerator.PushInstructionStackLong(address, State.ProgramCounter);
+            else
+                PushLong(address);
             AddCycles(GetPeaCyclesForTiming(source));
         }
 
@@ -15058,7 +15066,7 @@ namespace Copper68k
             if (_cpuModel != M68kJitCpuModel.M68000)
             {
                 if (_fallback is M68040Interpreter accelerator)
-                    accelerator.PushCallReturnAddress(value, target);
+                    accelerator.PushInstructionStackLong(value, target, changesFlow: true);
                 else
                     PushLong(value);
                 return;

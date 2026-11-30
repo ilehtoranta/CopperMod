@@ -1691,18 +1691,23 @@ namespace Copper68k
                 StackedProgramCounter = nextPc
             };
 
-        internal void CompleteCallWrite(M68kCpuState state, uint target)
+        internal bool TryCompleteStackWrite(M68kCpuState state, uint nextPc, bool changesFlow = false)
         {
             if (!Fault.Write || Fault.AccessKind != M68kBusAccessKind.CpuDataWrite || Fault.OperandByteCount != 4)
-                return;
+                return false;
 
-            // Translation failure restarts the call with its original SP.
-            // A physical write failure leaves the return address in WB1 and
-            // resumes at the already-resolved target after guest writeback.
+            // Restart a translation fault with the original SP. A physical
+            // failure leaves the pushed value for guest writeback.
             if (Fault.TranslationFault)
+            {
                 state.SetActiveStackPointer(unchecked(Fault.OperandAddress + 4));
-            else if (Fault.WriteValue.HasValue)
-                CompleteIntegerWrite(target, changesFlow: true);
+                return false;
+            }
+
+            if (!Fault.WriteValue.HasValue)
+                return false;
+            CompleteIntegerWrite(nextPc, changesFlow);
+            return true;
         }
     }
 

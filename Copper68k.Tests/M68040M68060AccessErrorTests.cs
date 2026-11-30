@@ -176,6 +176,52 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SplitPeaAndLinkTranslationFaultRestartsWithTheirOriginalStack(bool link)
+    {
+        const uint oldFramePointer = 0x3456789a;
+        var bus = NewBus(link ? (ushort)0x4e56 : (ushort)0x4857, link ? (ushort)0xffe0 : (ushort)0x4e71);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bus.Initialize(0x9ffe, 0xabcd, 2);
+        bus.Initialize(0xb000, 0x1234, 2);
+        bus.Initialize(0x440c, 0xb005, 4);
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.M68040Mmu.UserRootPointer = cpu.State.M68040Mmu.SupervisorRootPointer;
+        cpu.State.M68040Mmu.InstructionTransparentTranslation0 = 0xc000;
+        cpu.State.SetUserStackPointer(0x3002);
+        cpu.State.StatusRegister &= unchecked((ushort)~M68kCpuState.Supervisor);
+        cpu.State.A[6] = oldFramePointer;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Empty(bus.Rejected);
+        Assert.Equal(link ? 0x3456u : 0u, bus.Peek(0x9ffe, 2));
+        Assert.Equal(0x1234u, bus.Peek(0xb000, 2));
+        Assert.Equal(0x3002u, cpu.State.UserStackPointer);
+        Assert.Equal(oldFramePointer, cpu.State.A[6]);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x0c01u, bus.Peek(frame + 12, 2));
+        Assert.Equal(0u, bus.Peek(frame + 18, 2));
+        Assert.Equal(0x2ffeu, bus.Peek(frame + 20, 4));
+
+        bus.Initialize(0x440c, 0xb001, 4);
+        cpu.State.M68040Mmu.Flush();
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        Assert.Equal(0x3002u, cpu.State.A[7]);
+        cpu.ExecuteInstruction();
+        Assert.Equal(link ? 0x1004u : 0x1002u, cpu.State.ProgramCounter);
+        Assert.Equal(link ? 0x2fdeu : 0x2ffeu, cpu.State.A[7]);
+        Assert.Equal(link ? 0x2ffeu : oldFramePointer, cpu.State.A[6]);
+        Assert.Equal(link ? 0x789au : 0x3002u, bus.Peek(0xb000, 2));
+    }
+
+    [Theory]
     [InlineData(1, 0x9000u, 0x01u)]
     [InlineData(5, 0x9000u, 0x05u)]
     [InlineData(3, 0x2000u, 0x13u)]
