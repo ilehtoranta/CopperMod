@@ -12694,6 +12694,19 @@ namespace Copper68k
             return false;
         }
 
+        private uint ReadLongExtendSource(uint address)
+        {
+            try
+            {
+                return ReadLong(address);
+            }
+            catch (M68040MmuFaultException ex) when (State.M68060StackModeEnabled)
+            {
+                ex.MarkReadOnlyOperand();
+                throw;
+            }
+        }
+
         private void DecodeAddSubX(bool add, int opmode, int mode, int destinationRegister, int sourceRegister)
         {
             var size = opmode switch
@@ -12727,7 +12740,7 @@ namespace Copper68k
                 {
                     M68kOperandSize.Byte => ReadByte(sourceAddress),
                     M68kOperandSize.Word => ReadWord(sourceAddress),
-                    _ when _useM68020BriefIndexedAddressing => ReadLong(sourceAddress),
+                    _ when _useM68020BriefIndexedAddressing => ReadLongExtendSource(sourceAddress),
                     _ => ReadLongDescending(sourceAddress)
                 };
                 if (size == M68kOperandSize.Long)

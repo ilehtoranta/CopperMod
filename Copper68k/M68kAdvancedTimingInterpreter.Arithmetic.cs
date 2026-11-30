@@ -99,7 +99,7 @@ internal partial class M68kAdvancedTimingInterpreter
         var sourceReg = opcode & 7; var destinationReg = (opcode >> 9) & 7;
         var sourceAddress = unchecked(State.A[sourceReg] - M68kIntegerSemantics.AddressIncrement(sourceReg, size));
         WriteGeneralRegister(true, sourceReg, sourceAddress);
-        var source = ReadSized(sourceAddress, size);
+        var source = size == M68kOperandSize.Long ? ReadLongReadOnlyOperand(sourceAddress) : ReadSized(sourceAddress, size);
         var destinationAddress = unchecked(State.A[destinationReg] - M68kIntegerSemantics.AddressIncrement(destinationReg, size));
         WriteGeneralRegister(true, destinationReg, destinationAddress);
         var destination = ReadSized(destinationAddress, size);

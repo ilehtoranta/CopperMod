@@ -1663,7 +1663,8 @@ namespace Copper68k
         bool InstructionExtension = false,
         uint? IntegerWriteSource = null,
         bool CompletedFlowChange = false,
-        (int Vector, uint EffectiveAddress)? FpuPostInstructionException = null)
+        (int Vector, uint EffectiveAddress)? FpuPostInstructionException = null,
+        bool ReadOnlyOperand = false)
     {
         internal const uint TransparentTranslationHit = 0x04; // MC68060 FSLW TTR.
         internal uint OperandAddress => SplitOperand?.Address ?? LogicalAddress;
@@ -1704,6 +1705,9 @@ namespace Copper68k
 
         public M68040MmuFault Fault { get; private set; }
         internal int CompiledInstructionsBeforeFault { get; set; } = -1;
+
+        internal void MarkReadOnlyOperand()
+            => Fault = Fault with { ReadOnlyOperand = true };
 
         internal void CaptureIntegerWriteSource(uint source)
             => Fault = Fault with { IntegerWriteSource = source };

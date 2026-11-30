@@ -392,8 +392,33 @@ namespace Copper68k
             DiscardInstructionPrefetch(); CompleteTiming(M68kInstructionTimingKey.LineFException);
         }
 
+        private bool IsLongwordReadModifyWriteFault(M68040MmuFault fault)
+        {
+            if (fault.OperandByteCount != 4 || fault.ReadOnlyOperand ||
+                fault.AccessKind is not (M68kBusAccessKind.CpuDataRead or M68kBusAccessKind.CpuDataWrite) ||
+                State.ExceptionSequence != ExecutionBoundaryExceptionSequence ||
+                State.LastInstructionProgramCounter != ExecutionBoundaryProgramCounter)
+                return false;
+
+            var opcode = State.LastOpcode;
+            if ((opcode & 0x00c0) != 0x0080)
+                return false;
+
+            var mode = (opcode >> 3) & 7;
+            if (mode == 1)
+                return (opcode & 0xf1f8) is 0x9188 or 0xd188; // SUBX/ADDX with memory operands.
+            if (mode == 0 || (mode == 7 && (opcode & 7) > 1))
+                return false;
+
+            return (opcode & 0xf100) is 0x8100 or 0x9100 or 0xb100 or 0xc100 or 0xd100 ||
+                (opcode & 0xf000) == 0x5000 ||
+                (opcode & 0xff00) is 0x0000 or 0x0200 or 0x0400 or 0x0600 or 0x0a00 or
+                    0x4000 or 0x4400 or 0x4600;
+        }
+
         protected override void RaiseMmuFault(M68040MmuFault fault)
         {
+            var readModifyWrite = fault.Locked || IsLongwordReadModifyWriteFault(fault);
             var sr = State.StatusRegister;
             var pc = fault.StackedProgramCounter ?? State.LastInstructionProgramCounter;
             State.RecordException(2, pc, sr);
@@ -412,7 +437,7 @@ namespace Copper68k
             // With IO set, MA distinguishes a demanded extension word from
             // the opcode. The address and restart PC both identify the opcode.
             bool ma = instruction ? fault.InstructionExtension : faultAddress != fault.LogicalAddress;
-            var access = fault.Locked ? 3u : fault.Write ? 1u : 2u;
+            var access = readModifyWrite ? 3u : fault.Write ? 1u : 2u;
             var fslw = fault.FaultReason | (instruction ? 0x8000u : 0u) | (ma ? 0x08000000u : 0u) |
                 (fault.Locked ? 0x02000000u : 0u) |
                 (access << 23) | (size << 21) | (transfer << 16);

@@ -19719,8 +19719,21 @@ namespace Copper68k
             if (prefetchMoveSuccessor) PrefetchA1200MoveSuccessor();
             if (indirect == 0) return unchecked(address + index);
             // Both levels use ordinary timed data reads on the host's single bus clock.
-            var pointer = ReadLong(unchecked(address + (indirect < 4 ? index : 0u)));
+            var pointer = ReadLongReadOnlyOperand(unchecked(address + (indirect < 4 ? index : 0u)));
             return unchecked(pointer + outerDisplacement + (indirect >= 5 ? index : 0u));
+        }
+
+        private uint ReadLongReadOnlyOperand(uint address)
+        {
+            try
+            {
+                return ReadLong(address);
+            }
+            catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68060)
+            {
+                ex.MarkReadOnlyOperand();
+                throw;
+            }
         }
 
         private void CompleteIndexedMoveTiming(M68kInstructionTimingKey briefKey, ushort extension, bool memoryDestination = false, int destinationExtraCycles = 0)

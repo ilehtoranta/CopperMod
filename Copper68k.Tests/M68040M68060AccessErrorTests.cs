@@ -1464,6 +1464,115 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(0xd190, 0x4e71, false, false, 0x01c50020u)] // ADD.L D0,(A0), destination read
+    [InlineData(0xd190, 0x4e71, true,  false, 0x01c50010u)] // ADD.L D0,(A0), destination write
+    [InlineData(0xd190, 0x4e71, false, true,  0x01c50020u)]
+    [InlineData(0xd190, 0x4e71, true,  true,  0x01c50010u)]
+    [InlineData(0xd090, 0x4e71, false, true,  0x01450020u)] // ADD.L (A0),D0, source read
+    [InlineData(0x4290, 0x4e71, true,  true,  0x00c50010u)] // CLR.L (A0), write only
+    [InlineData(0x4690, 0x4e71, false, true,  0x01c50020u)] // NOT.L (A0), destination read
+    [InlineData(0x4690, 0x4e71, true,  true,  0x01c50010u)] // NOT.L (A0), destination write
+    [InlineData(0x5290, 0x4e71, false, true,  0x01c50020u)] // ADDQ.L #1,(A0)
+    [InlineData(0x0690, 0x0000, true,  true,  0x01c50010u)] // ADDI.L #1,(A0)
+    public void Mc68060LongwordFaultReportsOperandAccess(ushort opcode, ushort following,
+        bool write, bool paged, uint expectedStatus)
+    {
+        var bus = NewBus(opcode, following);
+        if (opcode == 0x0690)
+            bus.Initialize(0x1004, 0x00014e71, 4);
+        bus.Initialize(0x6000, 0x4e734e71, 4); // RTE
+        using var cpu = Create(bus, M68kCpuModel.M68060, paged);
+        cpu.State.A[0] = 0x2000;
+        cpu.State.D[0] = 1;
+        var address = paged ? 0x9000u : 0x2000u;
+        bus.Initialize(address, 0x12345678, 4);
+        var kind = write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead;
+        bus.Arm(address, kind);
+
+        cpu.ExecuteInstruction();
+
+        var rejected = Assert.Single(bus.Rejected);
+        Assert.Equal((address, 4, kind), (rejected.Address, rejected.Width, rejected.Kind));
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x12345678u, bus.Peek(address, 4));
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x2000u, bus.Peek(frame + 8, 4));
+        Assert.Equal(expectedStatus, bus.Peek(frame + 12, 4));
+
+        if (opcode == 0xd190)
+        {
+            cpu.ExecuteInstruction(); // RTE
+            Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+            cpu.ExecuteInstruction();
+            Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+            Assert.Equal(0x12345679u, bus.Peek(address, 4));
+        }
+    }
+
+    [Theory]
+    [InlineData(0xd1b0, 0x0151, false, false, 0x01450020u)] // ADD.L D0,([A0]), pointer
+    [InlineData(0xd1b0, 0x0151, true,  false, 0x01c50020u)] // ADD.L D0,([A0]), operand
+    [InlineData(0xd1b0, 0x0151, true,  true,  0x01c50010u)]
+    [InlineData(0xd388, 0x4e71, false, false, 0x01450020u)] // ADDX.L -(A0),-(A1), source
+    [InlineData(0xd388, 0x4e71, true,  false, 0x01c50020u)] // ADDX.L -(A0),-(A1), destination
+    [InlineData(0xd388, 0x4e71, true,  true,  0x01c50010u)]
+    public void Mc68060LongwordRmwDistinguishesItsDestinationFromOtherReads(
+        ushort opcode, ushort following, bool destination, bool write, uint expectedStatus)
+    {
+        var bus = NewBus(opcode, following);
+        using var cpu = Create(bus, M68kCpuModel.M68060, true);
+        cpu.State.A[0] = opcode == 0xd388 ? 0x2004u : 0x2000u;
+        cpu.State.A[1] = 0x3004;
+        bus.Initialize(0x9000, 0x3000, 4);
+        bus.Initialize(0xb000, 0x12345678, 4);
+        var kind = write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead;
+        bus.Arm(destination ? 0xb000u : 0x9000u, kind);
+
+        cpu.ExecuteInstruction();
+
+        var rejected = Assert.Single(bus.Rejected);
+        Assert.Equal((destination ? 0xb000u : 0x9000u, 4, kind),
+            (rejected.Address, rejected.Width, rejected.Kind));
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(destination ? 0x3000u : 0x2000u, bus.Peek(frame + 8, 4));
+        Assert.Equal(expectedStatus, bus.Peek(frame + 12, 4));
+    }
+
+    [Theory]
+    [InlineData(false, false, 0x09c50020u)]
+    [InlineData(true,  false, 0x09c50010u)]
+    [InlineData(false, true,  0x09c50400u)]
+    public void Mc68060SplitLongwordRmwFaultDescribesOriginalOperand(bool write, bool invalidPage, uint expectedStatus)
+    {
+        var bus = NewBus(0xd190, 0x4e71); // ADD.L D0,(A0)
+        using var cpu = Create(bus, M68kCpuModel.M68060, true);
+        cpu.State.A[0] = 0x2ffe;
+        var kind = write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead;
+        if (invalidPage)
+            bus.Initialize(0x440c, 0, 4);
+        else
+            bus.Arm(0xb000, kind);
+
+        cpu.ExecuteInstruction();
+
+        if (invalidPage)
+            Assert.Empty(bus.Rejected);
+        else
+        {
+            var rejected = Assert.Single(bus.Rejected);
+            Assert.Equal((0xb000u, 2, kind), (rejected.Address, rejected.Width, rejected.Kind));
+        }
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x2ffeu, bus.Peek(frame + 8, 4));
+        Assert.Equal(expectedStatus, bus.Peek(frame + 12, 4));
+    }
+
+    [Theory]
     [InlineData(false, false, false, 0x01450024u)]
     [InlineData(false, true, false, 0x00c50014u)]
     [InlineData(false, true, true, 0x00c50104u)]
