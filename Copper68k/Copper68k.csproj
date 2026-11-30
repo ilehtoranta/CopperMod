@@ -9,9 +9,9 @@
     <Title>Copper68k</Title>
     <Authors>Ilkka Lehtoranta</Authors>
     <Description>Reusable Motorola 68000-family CPU emulation core with cycle-aware interpreter backends and an opt-in MC68040 JIT.</Description>
-    <Version>1.5.20-dev.croatia-68010.1</Version>
-    <PackageVersion>1.5.20-dev.croatia-68010.1</PackageVersion>
-    <PackageReleaseNotes>Refine MC68000 operand reads, prefetch, IPL sampling, and internal execution timing under bus contention. Correct MC68010 word multiply timing.</PackageReleaseNotes>
+    <Version>1.5.20-dev.sib-or.1</Version>
+    <PackageVersion>1.5.20-dev.sib-or.1</PackageVersion>
+    <PackageReleaseNotes>Refine MC68000 operand reads, prefetch, IPL sampling, and internal execution timing under bus contention. Correct MC68010 word multiply timing and the MC68000 postincrement word OR refill.</PackageReleaseNotes>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ilehtoranta/CopperMod</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ilehtoranta/CopperMod.git</RepositoryUrl>
