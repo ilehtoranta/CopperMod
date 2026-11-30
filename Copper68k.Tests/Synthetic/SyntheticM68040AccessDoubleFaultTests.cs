@@ -252,7 +252,7 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void WarmM68040JitRestartsPostincrementMoveLongAfterDestinationPageFault(bool v2)
+    public void WarmM68040JitPreservesPostincrementMoveLongWritebackAfterDestinationPageFault(bool v2)
     {
         const uint stack = 0x4700;
         const uint value = 0x12345678;
@@ -260,7 +260,9 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         memory.Initialize(0x2000, 0x22d8, 2); // MOVE.L (A0)+,(A1)+
         memory.Initialize(0x2002, 0x60fc, 2); // BRA.S $2000
         memory.Initialize(8, Handler, 4);
-        memory.Initialize(Handler, 0x4e73, 2); // RTE
+        memory.Initialize(Handler, 0x246f0020, 4); // MOVEA.L 32(A7),A2
+        memory.Initialize(Handler + 4, 0x24af0024, 4); // MOVE.L 36(A7),(A2)
+        memory.Initialize(Handler + 8, 0x4e73, 2); // RTE
         memory.Initialize(0x4000, 0x4202, 4);
         memory.Initialize(0x4200, 0x4402, 4);
         memory.Initialize(0x4400, 1, 4); // Vector table
@@ -293,16 +295,19 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.True(cpu.Counters.FallbackInstructions > fallbacks);
         uint frame = cpu.State.A[7];
         Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
-        Assert.Equal(0x2000u, memory.Peek(frame + 2, 4));
+        Assert.Equal(0x2002u, memory.Peek(frame + 2, 4));
+        Assert.Equal(0x85u, memory.Peek(frame + 16, 2));
         Assert.Equal(0x6000u, memory.Peek(frame + 20, 4));
-        Assert.Equal(0x5000u, cpu.State.A[0]);
-        Assert.Equal(0x6000u, cpu.State.A[1]);
+        Assert.Equal(0x6000u, memory.Peek(frame + 32, 4));
+        Assert.Equal(value, memory.Peek(frame + 36, 4));
+        Assert.Equal(0x5004u, cpu.State.A[0]);
+        Assert.Equal(0x6004u, cpu.State.A[1]);
 
         memory.Initialize(0x4418, 0xc001, 4);
         cpu.State.M68040Mmu.Flush();
-        cpu.ExecuteInstruction(); // RTE
-        Assert.Equal(0x2000u, cpu.State.ProgramCounter);
-        cpu.ExecuteInstruction();
+        cpu.ExecuteInstruction(); // Read WB2A.
+        cpu.ExecuteInstruction(); // Complete WB2.
+        cpu.ExecuteInstruction(); // RTE.
         Assert.Equal(0x2002u, cpu.State.ProgramCounter);
         Assert.Equal(0x5004u, cpu.State.A[0]);
         Assert.Equal(0x6004u, cpu.State.A[1]);

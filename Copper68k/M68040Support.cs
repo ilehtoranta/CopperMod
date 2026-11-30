@@ -2061,9 +2061,9 @@ namespace Copper68k
             => new(ex.Fault with
             {
                 SplitOperand = (address, byteCount),
-                // A physical writeback describes the original operand. The
-                // bus rejection still identifies the individual fragment.
-                WriteValue = !ex.Fault.TranslationFault ? writeValue : ex.Fault.WriteValue,
+                // Writeback carries the original operand even if translation or
+                // the physical bus rejects an individual fragment.
+                WriteValue = writeValue,
                 MisalignedPageFault = ex.Fault.TranslationFault &&
                     ((address ^ ex.Fault.LogicalAddress) & ~_mmu.OffsetMask) != 0
             });
@@ -2283,8 +2283,18 @@ namespace Copper68k
                 return physical;
             }
 
-            throw new M68040MmuFaultException(
-                WithStackedProgramCounter(fault with { ByteCount = byteCount, TranslationFault = true }, address, accessKind));
+            fault = fault with { ByteCount = byteCount, TranslationFault = true, WriteValue = writeValue };
+            if (IsM68040 && write && accessKind == M68kBusAccessKind.CpuDataWrite &&
+                _descendingLongWrite is { } operand && unchecked(address - operand.Address) < 4)
+            {
+                fault = fault with
+                {
+                    SplitOperand = (operand.Address, 4),
+                    WriteValue = operand.Value,
+                    MisalignedPageFault = ((address ^ operand.Address) & ~_mmu.OffsetMask) != 0
+                };
+            }
+            throw new M68040MmuFaultException(WithStackedProgramCounter(fault, address, accessKind));
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -2743,12 +2753,16 @@ namespace Copper68k
             return true;
         }
 
+        protected override bool IsRestartableMoveLongWrite(M68040MmuFault fault)
+            => fault.TranslationFault && (!fault.WriteValue.HasValue || fault.OperandByteCount != 4);
+
         private bool TryCompleteFaultedIntegerWrite(M68040MmuFault fault)
         {
-            // A failed translation restarts the operand. A physical error
-            // after a single destination store leaves the actual result for WB1.
-            if (fault.TranslationFault || !fault.Write || fault.WriteValue is not uint value ||
-                fault.AccessKind != M68kBusAccessKind.CpuDataWrite)
+            // A completed single store can hand its result to the guest for
+            // writeback. For a 040 longword this also applies before translation.
+            if (!fault.Write || fault.WriteValue is not uint value ||
+                fault.AccessKind != M68kBusAccessKind.CpuDataWrite ||
+                fault.TranslationFault && (_profile.Model != M68kAcceleratorModel.M68040 || fault.OperandByteCount != 4))
                 return false;
 
             var opcode = State.LastOpcode;
@@ -2987,7 +3001,7 @@ namespace Copper68k
                 return true;
             }
             catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040 &&
-                !ex.Fault.TranslationFault && ex.Fault.Write && ex.Fault.WriteValue.HasValue &&
+                ex.Fault.Write && ex.Fault.WriteValue.HasValue &&
                 ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite && ex.Fault.OperandByteCount == 4 &&
                 ((opcode & 0xfdc0) == 0x0480 || (opcode & 0xf1f8) is 0x9188 or 0xd188))
             {
@@ -4711,11 +4725,10 @@ namespace Copper68k
 
         private void RaiseNormalWriteAccessFault(M68040MmuFault fault, uint stackedPc)
         {
-            // MC68040UM 8.4.6.5/7: physical normal write -> valid WB1, FA=WB1A,
-            // memory-aligned data. Synchronous completed integer stores
-            // resume at the following instruction; physical pipeline PCs remain
-            // unqualified. MOVEM remains suspended with CM and its original EA;
-            // software completes WB1 before RTE repeats operand transfers.
+            // MC68040UM 8.4.6.5/7: WB1 holds a physical fault's bus-aligned
+            // data. WB2 holds a page fault's register-aligned data before address
+            // translation. Completed stores resume after the guest's writeback.
+            // MOVEM retains its original EA for continuation.
             var savedSr = State.StatusRegister;
             var bytes = fault.OperandByteCount;
             var address = fault.OperandAddress;
@@ -4732,18 +4745,27 @@ namespace Copper68k
             var effectiveAddress = fault.FpuPostInstructionException?.EffectiveAddress ??
                 fault.MovemEffectiveAddress ?? (trace ? State.LastInstructionProgramCounter : 0);
             uint data = fault.WriteValue!.Value;
-            if (bytes == 1) data = (data & 0xff) << 24;
-            else if (bytes == 2) data = (data & 0xffff) << 16;
-            var shift = (int)(address & 3) * 8;
-            if (shift != 0) data = (data >> shift) | (data << (32 - shift));
+            bool pageFault = fault.TranslationFault;
+            if (!pageFault)
+            {
+                if (bytes == 1) data = (data & 0xff) << 24;
+                else if (bytes == 2) data = (data & 0xffff) << 16;
+                var shift = (int)(address & 3) * 8;
+                if (shift != 0) data = (data >> shift) | (data << (32 - shift));
+            }
             State.RecordException(VectorBusError, stackedPc, savedSr);
             State.StatusRegister = (ushort)((savedSr | M68kCpuState.Supervisor) & ~0xc000);
             for (var n = 0; n < 3; n++) PushLong(0); // Undefined push data.
-            PushLong(data); PushLong(address);
-            for (var n = 0; n < 4; n++) PushLong(0); // No WB2/WB3 in this synchronous path.
+            PushLong(pageFault ? 0 : data); PushLong(pageFault ? 0 : address); // WB1
+            PushLong(pageFault ? data : 0); PushLong(pageFault ? address : 0); // WB2
+            PushLong(0); PushLong(0); // WB3
             PushLong(address);
-            PushWord((ushort)(0x80 | size | modifier)); PushWord(0); PushWord(0);
-            PushWord((ushort)(continuation | size | modifier));
+            var writebackStatus = (ushort)(0x80 | size | modifier);
+            PushWord(pageFault ? (ushort)0 : writebackStatus);
+            PushWord(pageFault ? writebackStatus : (ushort)0);
+            PushWord(0);
+            PushWord((ushort)(continuation | size | modifier | (pageFault ? 0x400 : 0) |
+                (fault.MisalignedPageFault ? 0x800 : 0)));
             PushLong(effectiveAddress);
             PushWord(0x7008); PushLong(stackedPc); PushWord(savedSr);
             EnterAccessErrorHandler();

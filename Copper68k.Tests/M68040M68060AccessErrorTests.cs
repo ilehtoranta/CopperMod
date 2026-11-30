@@ -203,6 +203,116 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(0x3000u, false, false)]
+    [InlineData(0x3001u, true, false)]
+    [InlineData(0x3003u, false, true)]
+    [InlineData(0x2ffeu, false, false)]
+    [InlineData(0x2fffu, false, true)]
+    public void Mc68040MoveLongPageWriteFaultRetainsOperandForGuestCompletion(
+        uint destination, bool writeProtected, bool predecrement)
+    {
+        const uint value = 0x82345678;
+        var bus = NewBus(predecrement ? (ushort)0x2318 : (ushort)0x22d8, 0x7e55); // MOVE.L (A0)+,-(A1)/(A1)+; MOVEQ #$55,D7
+        InstallWb2LongHandler(bus);
+        bus.Initialize(0x9000, value, 4);
+        bus.Initialize(0x440c, writeProtected ? 0xb005u : 0, 4);
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.A[0] = 0x2000;
+        cpu.State.A[1] = predecrement ? destination + 4 : destination;
+        cpu.State.StatusRegister |= 0x17;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Empty(bus.Rejected);
+        Assert.DoesNotContain(bus.Accesses, access => access.Write && unchecked(access.Address - 0xb000) < 8);
+        Assert.Equal(0x2004u, cpu.State.A[0]);
+        Assert.Equal(predecrement ? destination : destination + 4, cpu.State.A[1]);
+        Assert.Equal(0x18, cpu.State.StatusRegister & 0x1f);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x1002u, bus.Peek(frame + 2, 4));
+        Assert.Equal(destination < 0x3000 ? 0x0c05u : 0x0405u, bus.Peek(frame + 12, 2));
+        Assert.Equal(0u, bus.Peek(frame + 14, 2)); // WB3S
+        Assert.Equal(0x85u, bus.Peek(frame + 16, 2)); // WB2S
+        Assert.Equal(0u, bus.Peek(frame + 18, 2)); // WB1S
+        Assert.Equal(destination, bus.Peek(frame + 20, 4));
+        Assert.Equal(destination, bus.Peek(frame + 32, 4));
+        Assert.Equal(value, bus.Peek(frame + 36, 4));
+
+        bus.Initialize(0x440c, 0xb001, 4);
+        cpu.State.M68040Mmu.Flush();
+        cpu.ExecuteInstruction(); // Read WB2A.
+        cpu.ExecuteInstruction(); // Write WB2D to the repaired page.
+        cpu.ExecuteInstruction(); // RTE.
+        Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction(); // Following sentinel.
+        Assert.Equal(0x55u, cpu.State.D[7]);
+        Assert.Equal(0x8000u, cpu.State.A[7]);
+        Assert.Equal(0x2004u, cpu.State.A[0]);
+        Assert.Equal(predecrement ? destination : destination + 4, cpu.State.A[1]);
+        Assert.Single(bus.Accesses.Where(access => !access.Write && access.Address == 0x9000));
+        uint restored = 0;
+        for (uint offset = 0; offset < 4; offset++)
+        {
+            uint logical = destination + offset;
+            uint physical = logical < 0x3000 ? logical + 0x7000u : logical + 0x8000u;
+            restored = (restored << 8) | bus.Peek(physical, 1);
+        }
+        Assert.Equal(value, restored);
+    }
+
+    [Theory]
+    [InlineData(0x0691)] // ADDI.L #1,(A1)
+    [InlineData(0x0699)] // ADDI.L #1,(A1)+
+    [InlineData(0x06a9)] // ADDI.L #1,0(A1)
+    [InlineData(0x0491)] // SUBI.L #1,(A1)
+    [InlineData(0x04a9)] // SUBI.L #1,0(A1)
+    public void Mc68040ImmediateArithmeticLongPageWriteFaultKeepsResultAndFlags(ushort opcode)
+    {
+        bool subtract = (opcode & 0x0200) == 0;
+        var input = subtract ? 0x80000000u : 0x7fffffffu;
+        var result = subtract ? 0x7fffffffu : 0x80000000u;
+        uint nextPc = (opcode & 0x0038) == 0x28 ? 0x1008u : 0x1006u;
+        var bus = NewBus(opcode, 0x0000);
+        bus.Initialize(0x1004, 0x00010000, 4);
+        bus.Initialize(nextPc, 0x4e71, 2);
+        InstallWb2LongHandler(bus);
+        bus.Initialize(0xb000, input, 4);
+        bus.Initialize(0x440c, 0xb005, 4);
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.A[1] = 0x3000;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Equal(input, bus.Peek(0xb000, 4));
+        uint frame = cpu.State.A[7];
+        Assert.Equal(nextPc, bus.Peek(frame + 2, 4));
+        Assert.Equal(subtract ? 2u : 0x0au, bus.Peek(frame, 2) & 0x1f); // V, and N for ADDI.
+        Assert.Equal(0x85u, bus.Peek(frame + 16, 2));
+        Assert.Equal(result, bus.Peek(frame + 36, 4));
+
+        bus.Initialize(0x440c, 0xb001, 4);
+        cpu.State.M68040Mmu.Flush();
+        for (int instruction = 0; instruction < 3; instruction++)
+            cpu.ExecuteInstruction();
+
+        Assert.Equal(nextPc, cpu.State.ProgramCounter);
+        Assert.Equal(result, bus.Peek(0xb000, 4));
+        Assert.Equal(opcode == 0x0699 ? 0x3004u : 0x3000u, cpu.State.A[1]);
+        Assert.Single(bus.Accesses.Where(access => !access.Write && access.Address == 0xb000));
+    }
+
+    private static void InstallWb2LongHandler(FaultBus bus)
+    {
+        bus.Initialize(0x6000, 0x246f0020, 4); // MOVEA.L 32(A7),A2
+        bus.Initialize(0x6004, 0x24af0024, 4); // MOVE.L 36(A7),(A2)
+        bus.Initialize(0x6008, 0x4e73, 2); // RTE
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void SplitCallReturnAddressDistinguishesBusWritebackFromTranslationRetry(bool pageFault)
@@ -1219,12 +1329,14 @@ public sealed class M68040M68060AccessErrorTests
         const uint initialMemory = 0xaabbccdd;
         bool is040 = model == M68kCpuModel.M68040;
         bool predecrement = opcode == 0x0ea0;
-        bool completeWriteback = is040 && write && !translationFault;
+        bool completeWriteback = is040 && write;
         uint operand = translationFault ? 0x2ffeu : 0x2200u;
         uint originalAddress = predecrement ? operand + 4 : operand;
         uint advancedAddress = predecrement ? operand : operand + 4;
         var bus = NewBus(opcode, write ? (ushort)0x0800 : (ushort)0x0000);
         bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        if (translationFault && completeWriteback)
+            InstallWb2LongHandler(bus);
         if (translationFault)
         {
             bus.Initialize(0x9ffe, initialMemory >> 16, 2);
@@ -1257,15 +1369,22 @@ public sealed class M68040M68060AccessErrorTests
 
         if (completeWriteback)
         {
-            Assert.Equal(0x85u, bus.Peek(frame + 18, 2));
-            Assert.Equal(operand, bus.Peek(frame + 40, 4));
-            Assert.Equal(initialD0, bus.Peek(frame + 44, 4));
-            bus.Initialize(operand, initialD0, 4); // Guest completes the recorded WB1.
+            uint slot = translationFault ? 32u : 40u;
+            Assert.Equal(0x85u, bus.Peek(frame + (translationFault ? 16u : 18u), 2));
+            Assert.Equal(operand, bus.Peek(frame + slot, 4));
+            Assert.Equal(initialD0, bus.Peek(frame + slot + 4, 4));
+            if (!translationFault)
+                bus.Initialize(operand, initialD0, 4); // Guest completes the recorded WB1.
         }
         if (translationFault)
         {
             bus.Initialize(0x440c, 0xb001, 4);
             cpu.State.M68040Mmu.Flush();
+            if (completeWriteback)
+            {
+                cpu.ExecuteInstruction(); // Read WB2A.
+                cpu.ExecuteInstruction(); // Complete WB2.
+            }
         }
 
         cpu.ExecuteInstruction(); // RTE
@@ -1971,7 +2090,7 @@ public sealed class M68040M68060AccessErrorTests
     [InlineData(M68kCpuModel.M68060, false, true,  false, false)]
     [InlineData(M68kCpuModel.M68060, true,  true,  false, false)]
     [InlineData(M68kCpuModel.M68060, false, false, false, true)]
-    public void MoveLongDestinationFaultRestartsWithOriginalAddressRegisters(M68kCpuModel model,
+    public void MoveLongDestinationFaultUsesModelSpecificContinuation(M68kCpuModel model,
         bool predecrement, bool sameRegister, bool translationFault, bool split)
     {
         const ushort initialStatus = M68kCpuState.Supervisor | M68kCpuState.Extend | M68kCpuState.Negative;
@@ -1982,7 +2101,11 @@ public sealed class M68040M68060AccessErrorTests
         uint originalA1 = predecrement ? destination + 4 : destination;
         ushort opcode = (ushort)((predecrement ? 0x2118 : 0x20d8) | (sameRegister ? 0 : 0x0200));
         var bus = NewBus(opcode, 0x4e71); // MOVE.L (A0)+,(An)+ or (A0)+,-(An)
-        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bool writeback = model == M68kCpuModel.M68040;
+        if (writeback)
+            InstallWb2LongHandler(bus);
+        else
+            bus.Initialize(0x6000, 0x4e73, 2); // RTE
         bus.Initialize(0x4408, 0x9041, 4); // Cache-inhibited precise on the 060.
         bus.Initialize(0x440c, 0xb041, 4);
         bus.Initialize(Physical(source), value, 4);
@@ -2010,13 +2133,15 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal(2, cpu.State.LastExceptionVector);
         Assert.Equal(0x6000u, cpu.State.ProgramCounter);
         uint frame = cpu.State.A[7];
-        bool is040 = model == M68kCpuModel.M68040;
-        Assert.Equal((uint)initialStatus, bus.Peek(frame, 2));
-        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
-        Assert.Equal(is040 ? 0x7008u : 0x4008u, bus.Peek(frame + 6, 2));
-        Assert.Equal(destination, bus.Peek(frame + (is040 ? 20u : 8u), 4));
-        Assert.Equal(source, cpu.State.A[0]);
-        Assert.Equal(originalA1, cpu.State.A[1]);
+        uint finalDestination = predecrement ? destination : destination + 4;
+        uint finalA0 = sameRegister ? finalDestination : source + 4;
+        uint finalA1 = sameRegister ? originalA1 : finalDestination;
+        Assert.Equal(writeback ? (uint)(initialStatus & ~M68kCpuState.Negative) : initialStatus, bus.Peek(frame, 2));
+        Assert.Equal(writeback ? 0x1002u : 0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(writeback ? 0x7008u : 0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(destination, bus.Peek(frame + (writeback ? 20u : 8u), 4));
+        Assert.Equal(writeback ? finalA0 : source, cpu.State.A[0]);
+        Assert.Equal(writeback ? finalA1 : originalA1, cpu.State.A[1]);
         Assert.Equal(1, SourceReads());
 
         if (translationFault)
@@ -2024,15 +2149,25 @@ public sealed class M68040M68060AccessErrorTests
             bus.Initialize(descriptor, page, 4);
             cpu.State.M68040Mmu.Flush();
         }
+        if (writeback)
+        {
+            Assert.Equal(0x85u, bus.Peek(frame + 16, 2));
+            Assert.Equal(destination, bus.Peek(frame + 32, 4));
+            Assert.Equal(value, bus.Peek(frame + 36, 4));
+            cpu.ExecuteInstruction(); // Read WB2A.
+            cpu.ExecuteInstruction(); // Complete WB2.
+        }
         cpu.ExecuteInstruction(); // RTE
-        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
-        cpu.ExecuteInstruction();
+        if (!writeback)
+        {
+            Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+            cpu.ExecuteInstruction(); // Restart the 060 instruction.
+        }
         Assert.Equal(0x1002u, cpu.State.ProgramCounter);
-        uint finalDestination = predecrement ? destination : destination + 4;
-        Assert.Equal(sameRegister ? finalDestination : source + 4, cpu.State.A[0]);
-        Assert.Equal(sameRegister ? originalA1 : finalDestination, cpu.State.A[1]);
+        Assert.Equal(finalA0, cpu.State.A[0]);
+        Assert.Equal(finalA1, cpu.State.A[1]);
         Assert.Equal(M68kCpuState.Supervisor | M68kCpuState.Extend, cpu.State.StatusRegister);
-        Assert.Equal(2, SourceReads());
+        Assert.Equal(writeback ? 1 : 2, SourceReads());
         uint copied = split
             ? (bus.Peek(Physical(destination), 2) << 16) | bus.Peek(Physical(faultAddress), 2)
             : bus.Peek(Physical(destination), 4);

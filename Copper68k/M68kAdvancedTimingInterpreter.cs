@@ -12529,7 +12529,7 @@ namespace Copper68k
             var address = unchecked((uint)(State.A[opcode & 7] + displacement));
             var destination = ReadLong(address);
             var result = unchecked(destination - source);
-            WriteLong(address, result);
+            WriteImmediateArithmetic(address, result, source, M68kOperandSize.Long);
             SetSubtractFlags(destination, source, result, M68kOperandSize.Long);
             CompleteTiming(M68kInstructionTimingKey.SubiLongImmediateToAddressDisplacement);
         }
@@ -12580,7 +12580,7 @@ namespace Copper68k
             var address = State.A[addressRegister];
             var destination = ReadSized(address, size);
             var result = (subtract ? unchecked(destination - source) : unchecked(destination + source)) & M68kCpuState.Mask(size);
-            WriteSized(address, result, size);
+            WriteImmediateArithmetic(address, result, source, size);
             if (subtract) SetSubtractFlags(destination, source, result, size);
             else SetAddFlags(destination, source, result, size);
             CompleteTiming(subtract ? size switch
@@ -12649,7 +12649,7 @@ namespace Copper68k
             var address = unchecked((uint)(State.A[addressRegister] + displacement));
             var destination = ReadLong(address);
             var result = destination + source;
-            WriteImmediateArithmeticLong(address, result, source);
+            WriteImmediateArithmetic(address, result, source, M68kOperandSize.Long);
             SetAddFlags(destination, source, result, M68kOperandSize.Long);
             CompleteTiming(M68kInstructionTimingKey.AddiLongImmediateToAddressDisplacement);
         }
@@ -12662,7 +12662,7 @@ namespace Copper68k
             var address = FetchLong();
             var destination = ReadLong(address);
             var result = destination + source;
-            WriteImmediateArithmeticLong(address, result, source);
+            WriteImmediateArithmetic(address, result, source, M68kOperandSize.Long);
             SetAddFlags(destination, source, result, M68kOperandSize.Long);
             CompleteTiming(M68kInstructionTimingKey.AddiLongImmediateToAbsoluteLong);
         }
@@ -14134,7 +14134,7 @@ namespace Copper68k
             var address = State.A[register];
             var destination = ReadSized(address, size);
             var result = unchecked(destination + source) & M68kCpuState.Mask(size);
-            WriteSized(address, result, size);
+            WriteImmediateArithmetic(address, result, source, size);
             WriteGeneralRegister(true, register, unchecked(address + M68kIntegerSemantics.AddressIncrement(register, size)));
             SetAddFlags(destination, source, result, size);
             CompleteTiming(size switch
@@ -16127,7 +16127,7 @@ namespace Copper68k
             var address = FetchLong();
             var destination = ReadSized(address, size);
             var result = subtract ? unchecked(destination - source) : unchecked(destination + source);
-            WriteSized(address, result, size);
+            WriteImmediateArithmetic(address, result, source, size);
             if (subtract) SetSubtractFlags(destination, source, result, size);
             else SetAddFlags(destination, source, result, size);
             CompleteTiming(subtract ? size switch

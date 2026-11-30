@@ -138,10 +138,11 @@ internal partial class M68kAdvancedTimingInterpreter
             catch (M68040MmuFaultException ex)
             {
                 if (_profile.Model == M68kAcceleratorModel.M68040 && store &&
-                    !ex.Fault.TranslationFault && ex.Fault.Write && ex.Fault.WriteValue.HasValue &&
+                    (!ex.Fault.TranslationFault || size == M68kOperandSize.Long) &&
+                    ex.Fault.Write && ex.Fault.WriteValue.HasValue &&
                     ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite)
                 {
-                    // The 040 guest completes the latched store through WB1.
+                    // The guest completes the latched store through WB1 or WB2.
                     throw new M68040MmuFaultException(ex.Fault with
                     { MovesFunctionCode = fc, CompletedMovesWrite = true });
                 }
