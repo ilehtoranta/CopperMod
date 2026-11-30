@@ -1630,7 +1630,7 @@ namespace Copper68k
         uint? MovemEffectiveAddress = null,
         byte? MovesFunctionCode = null,
         bool CompletedMovesWrite = false,
-        M68040Move16Line? CompletedMove16Line = null,
+        M68040Move16Line? Move16WriteData = null,
         uint FaultReason = 0,
         bool TranslationFault = false,
         bool MisalignedPageFault = false,
@@ -2515,8 +2515,8 @@ namespace Copper68k
             if (fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch &&
                 (_profile.Model == M68kAcceleratorModel.M68060 || !State.M68040Mmu.Enabled))
                 fault = fault with { StackedProgramCounter = ExecutionBoundaryProgramCounter };
-            else if (_profile.Model == M68kAcceleratorModel.M68040 && fault.CompletedMove16Line.HasValue &&
-                fault.Write && fault.AccessKind == M68kBusAccessKind.CpuDataWrite &&
+            else if (_profile.Model == M68kAcceleratorModel.M68040 && fault.Move16WriteData.HasValue &&
+                !fault.TranslationFault && fault.AccessKind == M68kBusAccessKind.CpuDataWrite &&
                 State.ExceptionSequence == ExecutionBoundaryExceptionSequence &&
                 State.LastInstructionProgramCounter == ExecutionBoundaryProgramCounter)
                 fault = fault with { StackedProgramCounter = State.ProgramCounter };
@@ -4287,7 +4287,7 @@ namespace Copper68k
             {
                 if (!State.M68040Mmu.Enabled && !fault.TranslationFault)
                     State.M68040Mmu.Status = fault.Status;
-                if (fault.CompletedMove16Line.HasValue)
+                if (fault.Move16WriteData.HasValue)
                 {
                     RaiseMove16WriteAccessFault(fault, pc);
                     return;
@@ -4351,21 +4351,26 @@ namespace Copper68k
             // MC68040UM 8.4.6.7 example 4: MOVE16 TT=1; all four memory-aligned
             // PD words survive for software completion. 8.4.6.3 contradicts
             // example 4 on WB1 validity; zero follows 8.4.6.3 as an unqualified
-            // convention. This synchronous policy resumes after the instruction,
-            // with its address updates retained. It is not pipeline qualification.
-            var line = fault.CompletedMove16Line!.Value;
+            // convention. For a page fault, example 5 gives the handler a
+            // pending MOVE16 in WB2 and the saved line in PD0–PD3. The handler
+            // can complete the write without another read of the source.
+            var line = fault.Move16WriteData!.Value;
+            var pageFault = fault.TranslationFault;
+            var lineAddress = fault.LogicalAddress & ~15u;
             var savedSr = State.StatusRegister;
-            var modifier = (savedSr & M68kCpuState.Supervisor) != 0 ? 5 : 1;
-            var trace = (savedSr & 0x8000) != 0; // MOVE16 does not change flow.
+            var transfer = 0x60 | 8 | ((savedSr & M68kCpuState.Supervisor) != 0 ? 5 : 1);
+            var trace = !pageFault && (savedSr & 0x8000) != 0; // MOVE16 does not change flow.
             State.RecordException(VectorBusError, stackedPc, savedSr);
             State.StatusRegister = (ushort)((savedSr | M68kCpuState.Supervisor) & ~0xc000);
             PushLong(line.Long3); PushLong(line.Long2); PushLong(line.Long1); PushLong(line.Long0);
-            PushLong(fault.LogicalAddress & 0xfffffff0);
-            for (var n = 0; n < 4; n++) PushLong(0); // No synchronous WB2/WB3.
+            PushLong(pageFault ? 0 : lineAddress);
+            PushLong(0); // WB2D is unused for MOVE16.
+            PushLong(pageFault ? lineAddress : 0);
+            PushLong(0); PushLong(0); // No pending WB3.
             PushLong(fault.LogicalAddress);
-            PushWord(0); PushWord(0); PushWord(0);
-            PushWord((ushort)((trace ? 0x2000 : 0) | 0x60 | 8 | modifier));
-            PushLong(trace ? State.LastInstructionProgramCounter : 0);
+            PushWord(0); PushWord((ushort)(pageFault ? 0x80 | transfer : 0)); PushWord(0);
+            PushWord((ushort)((pageFault ? 0x400 : trace ? 0x2000 : 0) | transfer));
+            PushLong(pageFault ? fault.LogicalAddress : trace ? State.LastInstructionProgramCounter : 0);
             PushWord(0x7008); PushLong(stackedPc); PushWord(savedSr);
             EnterAccessErrorHandler();
         }

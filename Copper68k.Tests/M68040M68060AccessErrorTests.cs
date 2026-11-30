@@ -493,6 +493,52 @@ public sealed class M68040M68060AccessErrorTests
         Assert.DoesNotContain(bus.Accesses, a => a.Address == 0x9000 || (a.Write && a.Address == 0xb000));
     }
 
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(0xb005u)]
+    public void Mc68040Move16PageWriteFaultRetainsLineForGuestWriteback(uint pageDescriptor)
+    {
+        var bus = NewBus(0xf620, 0x9000); // MOVE16 (A0)+,(A1)+
+        uint[] values = [0x10203040, 0x50607080, 0x90a0b0c0, 0xd0e0f001];
+        for (uint i = 0; i < values.Length; i++)
+            bus.Initialize(0x9000 + i * 4, values[i], 4);
+        bus.Initialize(0x440c, pageDescriptor, 4);
+        bus.Initialize(0x6000, 0x4cef000f, 4); // MOVEM.L 44(A7),D0-D3
+        bus.Initialize(0x6004, 0x002c48f9, 4); // MOVEM.L D0-D3,$3000.L
+        bus.Initialize(0x6008, 0x000f0000, 4);
+        bus.Initialize(0x600c, 0x300058af, 4); // ADDQ.L #4,2(A7)
+        bus.Initialize(0x6010, 0x00024e73, 4); // RTE
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.A[0] = 0x2004;
+        cpu.State.A[1] = 0x3008;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(4, bus.Accesses.Count(a => !a.Write && a.Address is >= 0x9000 and < 0x9010));
+        Assert.DoesNotContain(bus.Accesses, a => a.Write && a.Address is >= 0xb000 and < 0xb010);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x046du, bus.Peek(frame + 12, 2));
+        Assert.Equal(0xedu, bus.Peek(frame + 16, 2));
+        Assert.Equal(0u, bus.Peek(frame + 18, 2));
+        Assert.Equal(0x3000u, bus.Peek(frame + 32, 4));
+        uint[] saved = [bus.Peek(frame + 44, 4), bus.Peek(frame + 48, 4), bus.Peek(frame + 52, 4), bus.Peek(frame + 56, 4)];
+        Assert.Equal(values, saved);
+
+        bus.Initialize(0x440c, 0xb001, 4);
+        cpu.State.M68040Mmu.Flush();
+        for (int instruction = 0; instruction < 4; instruction++)
+            cpu.ExecuteInstruction();
+
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        Assert.Equal(0x8000u, cpu.State.A[7]);
+        Assert.Equal(4, bus.Accesses.Count(a => !a.Write && a.Address is >= 0x9000 and < 0x9010));
+        for (uint i = 0; i < values.Length; i++)
+            Assert.Equal(values[i], bus.Peek(0xb000 + i * 4, 4));
+    }
+
     private sealed class CodeFaultBus : FaultBus, IM68kCodeReader
     {
         public ushort ReadHostWord(uint address) => (ushort)Peek(address, 2);
