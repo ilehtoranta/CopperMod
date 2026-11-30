@@ -11,6 +11,81 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     private const uint Handler = 0x9020;
     private static readonly ushort[] Traces = [0, 0x8000, 0x4000]; // C000 is undefined.
 
+    [Theory]
+    [InlineData(false, 0)] [InlineData(true, 0)]
+    [InlineData(false, 1)] [InlineData(true, 1)]
+    [InlineData(false, 2)] [InlineData(true, 2)]
+    public void CompiledLongwordFaultKeepsFormat7AndRetiredInstructions(bool v2, int form)
+    {
+        bool write = form != 0;
+        bool memorySource = form == 2;
+        var memory = new FaultBus();
+        memory.Initialize(0x2000, 0x72ff, 2); // MOVEQ #-1,D1
+        memory.Initialize(0x2002, form switch
+        {
+            0 => 0x2010u, // MOVE.L (A0),D0
+            1 => 0x20c0u, // MOVE.L D0,(A0)+
+            _ => 0x20d9u, // MOVE.L (A1)+,(A0)+
+        }, 2);
+        memory.Initialize(0x2004, 0x60fa, 2);
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(Handler, 0x4e73, 2);
+        var bus = new ImmutableCodeBus(memory, loopEnd: 0x2006);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(bus, v2);
+        cpu.Reset(0x2000, 0x4700);
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.A[0] = 0x4200;
+        cpu.State.A[1] = 0x6200;
+        for (var n = 0; n < 150; n++)
+            cpu.ExecuteInstructions(3, cpu.State.Cycles + 1000, new Boundary());
+
+        cpu.ResetForBenchmark(0x2000, 0x4700);
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.A[0] = 0x4200;
+        cpu.State.A[1] = 0x6200;
+        cpu.State.D[0] = 0x12345678;
+        cpu.State.D[1] = 0;
+        cpu.State.StatusRegister = (ushort)(M68kCpuState.ResetStatusRegister | 0x10);
+        memory.Initialize(0x6200, 0x89abcdef, 4);
+        memory.Accesses.Clear();
+        var sequence = cpu.State.ExceptionSequence;
+        var fallbackInstructions = cpu.Counters.FallbackInstructions;
+        var v2Hits = cpu.Counters.V2TraceHits;
+        var sideExits = cpu.Counters.SideExits;
+        var boundary = new Boundary(() => cpu.State.ExceptionSequence == sequence);
+        memory.Arm(0x4200, write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead);
+
+        var executed = cpu.ExecuteInstructions(2, cpu.State.Cycles + 1000, boundary);
+
+        Assert.Equal(fallbackInstructions, cpu.Counters.FallbackInstructions);
+        Assert.Equal(v2, cpu.Counters.V2TraceHits > v2Hits);
+        Assert.True(cpu.Counters.SideExits > sideExits);
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Single(memory.Rejected);
+        var frame = cpu.State.A[7];
+        Assert.True(memory.Peek(frame + 6, 2) == 0x7008 && executed == 2 &&
+                    boundary.Instructions == 2 && cpu.State.D[1] == uint.MaxValue,
+            $"frame={memory.Peek(frame + 6, 2):X4} executed={executed} callbacks={boundary.Instructions} D1={cpu.State.D[1]:X8}");
+        Assert.Equal(write ? 0x2004u : 0x2002u, memory.Peek(frame + 2, 4));
+        Assert.Equal(write ? (memorySource ? 0x18u : 0x10u) : 0x18u, memory.Peek(frame, 2) & 0x1f);
+        Assert.Equal(write ? 0x0005u : 0x0105u, memory.Peek(frame + 12, 2));
+        Assert.Equal(0x4200u, memory.Peek(frame + 20, 4));
+        Assert.Equal(write ? 0x4204u : 0x4200u, cpu.State.A[0]);
+        Assert.Equal(memorySource ? 0x6204u : 0x6200u, cpu.State.A[1]);
+        Assert.Equal(memorySource ? 1 : 0, memory.Accesses.Count(a => !a.Write && a.Address == 0x6200));
+        if (write)
+        {
+            Assert.Equal(0x85u, memory.Peek(frame + 18, 2));
+            Assert.Equal(0x4200u, memory.Peek(frame + 40, 4));
+            Assert.Equal(memorySource ? 0x89abcdefu : 0x12345678u, memory.Peek(frame + 44, 4));
+        }
+        Execute(cpu);
+        Assert.Equal(write ? 0x2004u : 0x2002u, cpu.State.ProgramCounter);
+        Assert.Equal(0x4700u, cpu.State.A[7]);
+        Assert.Equal(memorySource ? 1 : 0, memory.Accesses.Count(a => !a.Write && a.Address == 0x6200));
+    }
+
     [Theory, Trait("Suite", "Synthetic")]
     [InlineData("accurate")]
     [InlineData("v1")]
@@ -60,9 +135,9 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
                 var sideExits = core is M68kJitCore j2 ? j2.Counters.SideExits : 0;
                 bus.Arm(form == "RTE" ? frame : 0x4200 + alignment,
                     write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead);
-                // Accurate physical reads and MOVE writes create format 7.
-                // Compiled operand delivery remains separately qualified here
-                // only for fatal entry, with its existing short-frame policy.
+                // Retain the original fault addresses for this matrix. The
+                // compiled MOVE cases inject faults into the top eight bytes
+                // of the format-7 frame.
                 var stackStart = frame - (form == "RTE" || engine == "accurate" ? 60u : 8u);
                 bus.Arm(stage == "vector" ? 8 + (uint)faultByte : stackStart + (uint)faultByte,
                     stage == "vector" ? M68kBusAccessKind.CpuDataRead : M68kBusAccessKind.CpuDataWrite);
@@ -278,12 +353,12 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         else core.ExecuteInstruction();
     }
 
-    private sealed class ImmutableCodeBus(FaultBus memory) : IM68kBus, IM68kJitBus, IM68kPhysicalAddressMap
+    private sealed class ImmutableCodeBus(FaultBus memory, uint loopEnd = 0x2004) : IM68kBus, IM68kJitBus, IM68kPhysicalAddressMap
     {
         public bool IsCpuPhysicalAddressMapped(uint address, int count, M68kBusAccessKind kind) => memory.IsCpuPhysicalAddressMapped(address, count, kind);
         public event Action<uint, int>? JitCodeRangeWritten { add { } remove { } }
         public bool IsJitCodeAddress(uint address, int count, M68kBusAccessKind kind) =>
-            address >= 0x1000 && address + count <= 0x1004 || address >= 0x2000 && address + count <= 0x2004 ||
+            address >= 0x1000 && address + count <= 0x1004 || address >= 0x2000 && address + count <= loopEnd ||
             address >= 0x5000 && address + count <= 0x5004 || address >= Handler && address + count <= Handler + 4;
         public bool IsJitReadOnlyCodeAddress(uint address, int count, M68kBusAccessKind kind) => IsJitCodeAddress(address, count, kind);
         public ushort ReadJitCodeWord(uint address) => (ushort)memory.Peek(address, 2);
@@ -299,13 +374,14 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         public void WriteLong(uint address, uint value, ref long cycle, M68kBusAccessKind kind) => memory.WriteLong(address, value, ref cycle, kind);
     }
 
-    private sealed class Boundary : IM68kBusAccessTraceBatchBoundary, IM68kPureCpuTraceBatchBoundary
+    private sealed class Boundary(Func<bool>? shouldContinue = null) : IM68kBusAccessTraceBatchBoundary, IM68kPureCpuTraceBatchBoundary
     {
-        public bool BeforeInstruction() => true;
-        public void AfterInstruction(long previousCycle, long currentCycle) { }
+        public int Instructions { get; private set; }
+        public bool BeforeInstruction() => shouldContinue?.Invoke() ?? true;
+        public void AfterInstruction(long previousCycle, long currentCycle) => Instructions++;
         public bool TryBeginBusAccessTraceBatch(M68kCpuState state, long target, out long batchTarget) { batchTarget = target; return true; }
-        public void AfterBusAccessTraceBatch(long previous, long current, int count) { }
+        public void AfterBusAccessTraceBatch(long previous, long current, int count) => Instructions += count;
         public bool TryBeginPureCpuTraceBatch(M68kCpuState state, long target, out long batchTarget) { batchTarget = target; return true; }
-        public void AfterPureCpuTraceBatch(long previous, long current, int count) { }
+        public void AfterPureCpuTraceBatch(long previous, long current, int count) => Instructions += count;
     }
 }

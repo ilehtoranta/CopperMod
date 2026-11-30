@@ -1324,7 +1324,19 @@ namespace Copper68k
 
             _counters.TraceHits++;
             _fallbackFetchSynchronized = false;
-            var executed = compiled(this, maxInstructions, targetCycle ?? long.MaxValue, boundary);
+            int executed;
+            try
+            {
+                executed = compiled(this, maxInstructions, targetCycle ?? long.MaxValue, boundary);
+            }
+            catch (M68040MmuFaultException ex) when (ex.CompiledInstructionsBeforeFault >= 0)
+            {
+                var previousCycle = _compiledInstructionPreviousCycle;
+                DeliverM68040CompiledMmuFault(ex.Fault, trace.Root);
+                boundary.AfterInstruction(previousCycle, State.Cycles);
+                RecordTraceInstructionKinds(trace, ex.CompiledInstructionsBeforeFault);
+                return ex.CompiledInstructionsBeforeFault + 1;
+            }
             if (executed == 0)
             {
                 _counters.SideExits++;
@@ -2272,20 +2284,30 @@ namespace Copper68k
                 }
 
                 int executed;
-                if (_directRamBus == null)
+                try
                 {
-                    executed = current.V2Compiled(this, remaining, batchTargetCycle, boundary);
-                }
-                else
-                {
-                    try
+                    if (_directRamBus == null)
                     {
                         executed = current.V2Compiled(this, remaining, batchTargetCycle, boundary);
                     }
-                    finally
+                    else
                     {
-                        FlushM68040DirectRamWork();
+                        try
+                        {
+                            executed = current.V2Compiled(this, remaining, batchTargetCycle, boundary);
+                        }
+                        finally
+                        {
+                            FlushM68040DirectRamWork();
+                        }
                     }
+                }
+                catch (M68040MmuFaultException ex) when (ex.CompiledInstructionsBeforeFault >= 0)
+                {
+                    DeliverM68040CompiledMmuFault(ex.Fault, current.Root);
+                    directMemoryInstructions += ex.CompiledInstructionsBeforeFault;
+                    // The batch boundary includes the faulting instruction once.
+                    return totalExecuted + ex.CompiledInstructionsBeforeFault + 1;
                 }
                 if (executed == 0)
                 {
@@ -2675,23 +2697,32 @@ namespace Copper68k
                 return false;
             }
 
-            var instructionPc = Normalize(State.LastInstructionProgramCounter);
-            var stackedProgramCounter = fault.StackedProgramCounter ??
-                (fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch
-                    ? fault.LogicalAddress
-                    : instructionPc);
             var previousCycle = _compiledInstructionCycleFloorActive
                 ? _compiledInstructionPreviousCycle
                 : State.Cycles;
-            State.Cycles = previousCycle;
+            DeliverM68040CompiledMmuFault(fault, Normalize(State.LastInstructionProgramCounter));
+            boundary.AfterInstruction(previousCycle, State.Cycles);
+            return true;
+        }
+
+        private void DeliverM68040CompiledMmuFault(M68040MmuFault fault, uint traceRoot)
+        {
+            var instructionPc = Normalize(State.LastInstructionProgramCounter);
+            var instructionStart = _compiledInstructionCycleFloorActive ? _compiledInstructionPreviousCycle : State.Cycles;
             _compiledInstructionCycleFloorActive = false;
             var faultStatus = ResolveM68040CompiledFaultStatus(fault);
             var bypass = State.M68040Mmu.BypassTranslation;
             State.M68040Mmu.BypassTranslation = true;
             try
             {
-                State.M68040Mmu.Status = faultStatus;
-                RaiseM68040Format0Exception(2, stackedProgramCounter, 34);
+                if (!((M68040Interpreter)_fallback).TryRaiseCompiledMoveAccessFault(fault, instructionPc))
+                {
+                    State.Cycles = instructionStart;
+                    var stackedPc = fault.StackedProgramCounter ??
+                        (fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch ? fault.LogicalAddress : instructionPc);
+                    State.M68040Mmu.Status = faultStatus;
+                    RaiseM68040Format0Exception(2, stackedPc, 34);
+                }
             }
             catch (M68040MmuFaultException)
             {
@@ -2703,10 +2734,8 @@ namespace Copper68k
                 State.M68040Mmu.BypassTranslation = bypass;
             }
 
-            boundary.AfterInstruction(previousCycle, State.Cycles);
             _counters.SideExits++;
-            RemoveTrace(instructionPc);
-            return true;
+            RemoveTrace(traceRoot);
         }
 
         private uint ResolveM68040CompiledFaultStatus(M68040MmuFault fault)
@@ -3487,14 +3516,16 @@ namespace Copper68k
                     plan.TraceInstructions,
                     emitBoundaryCalls: true,
                     guardM68000Alignment: plan.M68000MemoryHelpers,
-                    pinM68000Registers: false);
+                    pinM68000Registers: false,
+                    reportM68040MoveFaults: !plan.M68000MemoryHelpers);
             var pureCompiled = !compileV2Only && plan.PureCpuBatchEligible
                 ? Compile(
                     plan.Root,
                     plan.TraceInstructions,
                     emitBoundaryCalls: false,
                     guardM68000Alignment: plan.M68000MemoryHelpers,
-                    pinM68000Registers: plan.M68000MemoryHelpers)
+                    pinM68000Registers: plan.M68000MemoryHelpers,
+                    reportM68040MoveFaults: false)
                 : null;
             var v2Compiled = plan.V2Trace.IsEmpty
                 ? null
@@ -4313,12 +4344,17 @@ namespace Copper68k
             }
         }
 
+        private static readonly MethodInfo SetCompiledInstructionsBeforeFaultMethod =
+            typeof(M68040MmuFaultException).GetProperty(nameof(M68040MmuFaultException.CompiledInstructionsBeforeFault),
+                BindingFlags.Instance | BindingFlags.NonPublic)!.SetMethod!;
+
         private static CompiledTrace Compile(
             uint root,
             ReadOnlySpan<M68kDecodedInstruction> instructions,
             bool emitBoundaryCalls,
             bool guardM68000Alignment,
-            bool pinM68000Registers)
+            bool pinM68000Registers,
+            bool reportM68040MoveFaults)
         {
             var method = new DynamicMethod(
                 (emitBoundaryCalls ? "M68kTrace_" : "M68kPureTrace_") + root.ToString("X6"),
@@ -4387,7 +4423,24 @@ namespace Copper68k
                 il.Emit(OpCodes.Call, begin);
                 il.Emit(OpCodes.Brfalse, returnLabels[i]);
 
-                _ = M68kOperationEmitter.Emit(il, instruction, emitContext, completedInstructionExitLabels[i]);
+                if (reportM68040MoveFaults && instruction.Operation is M68kJitOperation.Move or M68kJitOperation.Movea &&
+                    (IsV2MemoryReadEa(instruction.Source) || IsV2MemoryWriteEa(instruction.Destination)))
+                {
+                    var success = il.DeclareLocal(typeof(bool));
+                    il.BeginExceptionBlock();
+                    _ = M68kOperationEmitter.Emit(il, instruction, emitContext, completedInstructionExitLabels[i]);
+                    il.Emit(OpCodes.Stloc, success);
+                    il.BeginCatchBlock(typeof(M68040MmuFaultException));
+                    il.Emit(OpCodes.Ldc_I4, i);
+                    il.Emit(OpCodes.Call, SetCompiledInstructionsBeforeFaultMethod);
+                    il.Emit(OpCodes.Rethrow);
+                    il.EndExceptionBlock();
+                    il.Emit(OpCodes.Ldloc, success);
+                }
+                else
+                {
+                    _ = M68kOperationEmitter.Emit(il, instruction, emitContext, completedInstructionExitLabels[i]);
+                }
                 il.Emit(OpCodes.Brfalse, returnLabels[i]);
 
                 il.Emit(OpCodes.Ldarg_0);
@@ -6608,6 +6661,7 @@ namespace Copper68k
             context.SetM68040TranslationChecks(m68040TranslationChecksEnabled);
             context.SetM68000MemoryHelpers(useM68000MemoryHelpers);
             context.SetM68040DirectRamEnabled(m68040DirectRamEnabled);
+            context.ReportM68040MemoryFaults = !useM68000MemoryHelpers;
             context.GuardCodeWrites = guardCodeWrites;
             context.SetFpuExceptionRegisterWriteback(dirtyDataRegisters, dirtyAddressRegisters);
             context.EmitLoadState(root, returnZero, loadDataRegisters, loadAddressRegisters);
@@ -8973,6 +9027,12 @@ namespace Copper68k
             }
 
             context.EmitStoreInstructionContext();
+            LocalBuilder? faultableValue = null;
+            if (context.ReportM68040MemoryFaults)
+            {
+                faultableValue = il.DeclareLocal(typeof(uint));
+                il.BeginExceptionBlock();
+            }
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldloca_S, context.Cycles);
             il.Emit(OpCodes.Ldloc, address);
@@ -8984,6 +9044,12 @@ namespace Copper68k
             {
                 il.Emit(OpCodes.Ldc_I4, (int)size);
                 il.Emit(OpCodes.Call, ReadMemoryValueForV2BatchSlowRefMethod);
+            }
+            if (faultableValue != null)
+            {
+                il.Emit(OpCodes.Stloc, faultableValue);
+                EmitV2MemoryFaultWriteback(il, context);
+                il.Emit(OpCodes.Ldloc, faultableValue);
             }
             il.MarkLabel(done);
         }
@@ -9118,6 +9184,8 @@ namespace Copper68k
             }
 
             context.EmitStoreInstructionContext();
+            if (context.ReportM68040MemoryFaults)
+                il.BeginExceptionBlock();
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldloca_S, context.Cycles);
             il.Emit(OpCodes.Ldloc, address);
@@ -9131,11 +9199,26 @@ namespace Copper68k
                 il.Emit(OpCodes.Ldc_I4, (int)size);
                 il.Emit(OpCodes.Call, WriteMemoryValueForV2BatchSlowRefMethod);
             }
+            if (context.ReportM68040MemoryFaults)
+                EmitV2MemoryFaultWriteback(il, context);
             if (context.M68000MemoryHelpers)
             {
                 context.EmitMarkM68000SlowWrite();
             }
             il.MarkLabel(done);
+        }
+
+        private static void EmitV2MemoryFaultWriteback(ILGenerator il, V2EmitContext context)
+        {
+            il.BeginCatchBlock(typeof(M68040MmuFaultException));
+            // The v2 emitter counts the current instruction when it enters it.
+            il.Emit(OpCodes.Ldloc, context.Executed);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Sub);
+            il.Emit(OpCodes.Call, SetCompiledInstructionsBeforeFaultMethod);
+            context.EmitStoreState(recordLazyWriteback: false);
+            il.Emit(OpCodes.Rethrow);
+            il.EndExceptionBlock();
         }
 
         private static int GetV2MemoryByteCount(M68kOperandSize size)
@@ -14393,7 +14476,7 @@ namespace Copper68k
 
         private void WriteMemoryValueForV2Batch(uint address, uint value, M68kOperandSize size)
         {
-            address = TranslateM68040DataAddress(address, write: true, size);
+            address = TranslateM68040DataAddress(address, write: true, size, value);
             if (TryWriteM68040MaxSpeedCiaAPortA(address, value, size))
             {
                 return;
@@ -14414,7 +14497,7 @@ namespace Copper68k
 
         private void WriteMemoryValueForV2BatchSlowRef(ref long cycles, uint address, uint value, M68kOperandSize size)
         {
-            address = TranslateM68040DataAddress(address, write: true, size);
+            address = TranslateM68040DataAddress(address, write: true, size, value);
             if (TryWriteM68040MaxSpeedCiaAPortA(address, value, size))
             {
                 return;
@@ -14644,12 +14727,12 @@ namespace Copper68k
         private uint TranslateM68040DataAddress(uint address, bool write)
             => TranslateM68040DataAddress(address, write, M68kOperandSize.Byte);
 
-        private uint TranslateM68040DataAddress(uint address, bool write, M68kOperandSize size)
+        private uint TranslateM68040DataAddress(uint address, bool write, M68kOperandSize size, uint? writeValue = null)
             => TranslateM68040MemoryAddress(
                 address,
                 write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead,
                 write,
-                (int)size);
+                (int)size, writeValue);
 
         private bool CanBypassM68040DataTranslation(uint address, bool write, int statusRegister)
             => State.M68040Mmu.CanBypassTranslation(
@@ -14661,7 +14744,8 @@ namespace Copper68k
         private uint TranslateM68040MemoryAddress(uint address, M68kBusAccessKind accessKind, bool write)
             => TranslateM68040MemoryAddress(address, accessKind, write, byteCount: 1);
 
-        private uint TranslateM68040MemoryAddress(uint address, M68kBusAccessKind accessKind, bool write, int byteCount)
+        private uint TranslateM68040MemoryAddress(uint address, M68kBusAccessKind accessKind, bool write, int byteCount,
+            uint? writeValue = null)
         {
             if (_cpuModel != M68kJitCpuModel.M68040)
             {
@@ -14676,7 +14760,8 @@ namespace Copper68k
             var stackedProgramCounter = accessKind == M68kBusAccessKind.CpuInstructionFetch
                 ? address
                 : State.LastInstructionProgramCounter;
-            throw new M68040MmuFaultException(fault with { StackedProgramCounter = stackedProgramCounter });
+            throw new M68040MmuFaultException(fault with
+            { StackedProgramCounter = stackedProgramCounter, ByteCount = byteCount, WriteValue = writeValue });
         }
 
         private byte ReadByte(uint address, M68kBusAccessKind accessKind = M68kBusAccessKind.CpuDataRead)
@@ -14812,7 +14897,7 @@ namespace Copper68k
                 address,
                 M68kBusAccessKind.CpuDataWrite,
                 write: true,
-                byteCount: 2);
+                byteCount: 2, writeValue: value);
             WritePhysicalWord(address, value, M68kBusAccessKind.CpuDataWrite);
         }
 
@@ -14844,7 +14929,7 @@ namespace Copper68k
                 address,
                 M68kBusAccessKind.CpuDataWrite,
                 write: true,
-                byteCount: 4);
+                byteCount: 4, writeValue: value);
             WritePhysicalLong(address, value, M68kBusAccessKind.CpuDataWrite);
         }
 
@@ -16647,6 +16732,7 @@ namespace Copper68k
             public bool ZeroWaitProbeEnabled { get; private set; } = true;
 
             public bool M68040TranslationChecksEnabled { get; private set; }
+            public bool ReportM68040MemoryFaults { get; set; }
 
             public bool M68040DirectRamEnabled { get; private set; }
 

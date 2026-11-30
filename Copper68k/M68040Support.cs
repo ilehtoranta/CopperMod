@@ -1676,6 +1676,7 @@ namespace Copper68k
         }
 
         public M68040MmuFault Fault { get; }
+        internal int CompiledInstructionsBeforeFault { get; set; } = -1;
     }
 
     internal sealed class M68040LogicalBus : IM68kBus, IM68kCodeReader, IM68kFastMemoryBus, IM68kFunctionCodeBus
@@ -2510,6 +2511,8 @@ namespace Copper68k
 
         protected override bool TryHandleM68040ExecutionFault(M68040MmuFault fault)
         {
+            bool executingInstruction = State.ExceptionSequence == ExecutionBoundaryExceptionSequence &&
+                State.LastInstructionProgramCounter == ExecutionBoundaryProgramCounter;
             // The prefetch bus address may cover an extension or the other
             // half of an aligned long. Restart the executing instruction.
             if (fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch &&
@@ -2520,7 +2523,7 @@ namespace Copper68k
                 State.ExceptionSequence == ExecutionBoundaryExceptionSequence &&
                 State.LastInstructionProgramCounter == ExecutionBoundaryProgramCounter)
                 fault = fault with { StackedProgramCounter = State.ProgramCounter };
-            else if ((_profile.Model == M68kAcceleratorModel.M68040 || !State.M68040Mmu.Enabled) &&
+            else if (executingInstruction && (_profile.Model == M68kAcceleratorModel.M68040 || !State.M68040Mmu.Enabled) &&
                 TryCompleteFaultedMoveWrite(fault))
                 fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedMoveWrite = true };
             else if (fault.CompletedMovesWrite &&
@@ -2542,6 +2545,25 @@ namespace Copper68k
             return true;
         }
 
+        internal bool TryRaiseCompiledMoveAccessFault(M68040MmuFault fault, uint instructionPc)
+        {
+            // The JIT has already executed the operand strobes. Construct the
+            // same frame as the interpreter without executing the MOVE again.
+            if (fault.TranslationFault || fault.ByteCount is not (1 or 2 or 4) ||
+                State.LastOpcode >> 12 is < 1 or > 3)
+                return false;
+
+            if (fault.AccessKind == M68kBusAccessKind.CpuDataRead && !fault.Write)
+                fault = fault with { StackedProgramCounter = instructionPc, UnbufferedOperandRead = true };
+            else if (TryCompleteFaultedMoveWrite(fault))
+                fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedMoveWrite = true };
+            else
+                return false;
+
+            RaiseMmuFault(fault);
+            return true;
+        }
+
         private bool TryCompleteFaultedMoveWrite(M68040MmuFault fault)
         {
             // A normal MOVE has one destination store. At this point its source
@@ -2554,9 +2576,7 @@ namespace Copper68k
             var register = (opcode >> 9) & 7;
             var width = top == 1 ? 1 : top == 3 ? 2 : 4;
             var sourceMode = (opcode >> 3) & 7;
-            if (State.ExceptionSequence != ExecutionBoundaryExceptionSequence ||
-                State.LastInstructionProgramCounter != ExecutionBoundaryProgramCounter ||
-                fault.TranslationFault || fault.SplitOperand.HasValue || !fault.Write || fault.WriteValue is not uint value ||
+            if (fault.TranslationFault || fault.SplitOperand.HasValue || !fault.Write || fault.WriteValue is not uint value ||
                 fault.AccessKind != M68kBusAccessKind.CpuDataWrite || top is < 1 or > 3 ||
                 mode < 2 || mode == 7 && register > 1 || fault.ByteCount != width ||
                 top == 1 && sourceMode == 1 || sourceMode == 7 && (opcode & 7) > 4)
