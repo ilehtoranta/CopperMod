@@ -2112,12 +2112,7 @@ namespace Copper68k
             {
                 if (!IsPhysicalAddressMapped(physical, byteCount, accessKind))
                 {
-                    throw new M68040MmuFaultException(
-                        WithStackedProgramCounter(
-                            CreatePhysicalAddressFault(address, accessKind, write, supervisor) with
-                            { ByteCount = byteCount, WriteValue = writeValue },
-                            address,
-                            accessKind));
+                    return ThrowPhysicalAddressFault(address, accessKind, write, byteCount, writeValue, supervisor);
                 }
 
                 return physical;
@@ -2133,10 +2128,12 @@ namespace Copper68k
             M68kBusAccessKind accessKind,
             bool write,
             int byteCount,
-            uint? writeValue)
+            uint? writeValue,
+            bool? supervisor = null)
         {
-            var supervisor = (_state.StatusRegister & M68kCpuState.Supervisor) != 0;
-            var fault = CreatePhysicalAddressFault(address, accessKind, write, supervisor) with { ByteCount = byteCount, WriteValue = writeValue };
+            var fault = CreatePhysicalAddressFault(address, accessKind, write,
+                supervisor ?? ((_state.StatusRegister & M68kCpuState.Supervisor) != 0)) with
+                { ByteCount = byteCount, WriteValue = writeValue };
             // The existing integer fallback writes predecrement longs as two
             // descending words. Preserve its transfers, while describing the
             // original operand in the 040 fault rather than one bus fragment.
@@ -2519,12 +2516,12 @@ namespace Copper68k
             else if ((_profile.Model == M68kAcceleratorModel.M68040 || !State.M68040Mmu.Enabled) &&
                 TryCompleteFaultedMoveWrite(fault))
                 fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedMoveWrite = true };
-            else if (!State.M68040Mmu.Enabled && fault.CompletedMovesWrite &&
+            else if (fault.CompletedMovesWrite &&
                 fault.Write && fault.WriteValue.HasValue && fault.AccessKind == M68kBusAccessKind.CpuDataWrite &&
                 State.ExceptionSequence == ExecutionBoundaryExceptionSequence &&
                 State.LastInstructionProgramCounter == ExecutionBoundaryProgramCounter)
                 fault = fault with { StackedProgramCounter = State.ProgramCounter };
-            else if (!State.M68040Mmu.Enabled && fault.Write && fault.MovemEffectiveAddress.HasValue &&
+            else if (fault.Write && fault.MovemEffectiveAddress.HasValue &&
                 fault.AccessKind == M68kBusAccessKind.CpuDataWrite &&
                 State.ExceptionSequence == ExecutionBoundaryExceptionSequence &&
                 State.LastInstructionProgramCounter == ExecutionBoundaryProgramCounter)
@@ -4288,12 +4285,15 @@ namespace Copper68k
                     RaiseMove16WriteAccessFault(fault, pc);
                     return;
                 }
-                if (fault.CompletedMoveWrite)
+                bool movem = fault.MovemEffectiveAddress.HasValue;
+                if (fault.CompletedMoveWrite || fault.CompletedMovesWrite ||
+                    (movem && fault.Write && !fault.TranslationFault &&
+                     !fault.SplitOperand.HasValue && fault.WriteValue.HasValue))
                 {
                     RaiseNormalWriteAccessFault(fault, pc);
                     return;
                 }
-                if (State.M68040Mmu.Enabled || fault.TranslationFault || fault.Locked)
+                if (State.M68040Mmu.Enabled || fault.TranslationFault || fault.Locked || (movem && fault.Write))
                 {
                     State.RecordException(2, pc, sr);
                     State.StatusRegister = (ushort)((sr | M68kCpuState.Supervisor) & ~M68kCpuState.Trace);
@@ -4307,8 +4307,9 @@ namespace Copper68k
                     var size = fault.OperandByteCount == 1 ? 0x20 : fault.OperandByteCount == 2 ? 0x40 : 0;
                     PushWord((ushort)((fault.TranslationFault ? 0x400 : 0) |
                         (fault.MisalignedPageFault ? 0x800 : 0) |
+                        (movem ? 0x1000 : 0) |
                         (fault.Locked ? 0x200 : !fault.Write ? 0x100 : 0) | size | fc));
-                    PushLong(fault.LogicalAddress);
+                    PushLong(fault.MovemEffectiveAddress ?? fault.LogicalAddress);
                     PushWord(0x7008); PushLong(pc); PushWord(sr);
                     State.ProgramCounter = ReadLong(State.VectorBaseRegister + 8);
                     DiscardInstructionPrefetch();
@@ -4323,9 +4324,6 @@ namespace Copper68k
                     RaiseRteValidationAccessFault(fault, stackedProgramCounter);
                 else if (!State.M68040Mmu.Enabled && fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch)
                     RaiseUnbufferedReadAccessFault(fault, stackedProgramCounter, instruction: true);
-                else if (fault.CompletedMovesWrite || (!State.M68040Mmu.Enabled && fault.Write &&
-                    fault.MovemEffectiveAddress.HasValue && fault.AccessKind == M68kBusAccessKind.CpuDataWrite))
-                    RaiseNormalWriteAccessFault(fault, stackedProgramCounter);
                 else if (fault.UnbufferedOperandRead)
                     RaiseUnbufferedReadAccessFault(fault, stackedProgramCounter, instruction: false);
                 else

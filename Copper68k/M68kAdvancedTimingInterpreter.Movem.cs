@@ -9,7 +9,7 @@ internal partial class M68kAdvancedTimingInterpreter
     {
         try { return ReadSized(address, size); }
         catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040 &&
-            !State.M68040Mmu.Enabled && !ex.Fault.Write && ex.Fault.AccessKind == M68kBusAccessKind.CpuDataRead)
+            !ex.Fault.Write && ex.Fault.AccessKind == M68kBusAccessKind.CpuDataRead)
         {
             // The address is already calculated. A base/index may have been
             // loaded before this fault; never decode or read its pointer again.
@@ -20,7 +20,7 @@ internal partial class M68kAdvancedTimingInterpreter
     {
         try { WriteSized(address, value, size); }
         catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040 &&
-            !State.M68040Mmu.Enabled && ex.Fault.Write && ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite)
+            ex.Fault.Write && ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite)
         {
             // CM belongs to a MOVEM operand fault, not address calculation or
             // exception-frame writes. Keep the EA before any store can alter

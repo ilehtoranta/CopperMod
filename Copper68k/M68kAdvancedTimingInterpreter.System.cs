@@ -53,29 +53,33 @@ internal partial class M68kAdvancedTimingInterpreter
         Span<uint> line = stackalloc uint[4];
         // Each burst starts at its own effective longword. PD0..PD3 and the
         // destination retain the canonical positions within the line.
-        for (int beat = 0; beat < 4; beat++)
-        {
-            int slot = ((int)(source >> 2) + beat) & 3;
-            line[slot] = ReadLong(sourceBase + (uint)slot * 4);
-        }
         try
         {
+            for (int beat = 0; beat < 4; beat++)
+            {
+                int slot = ((int)(source >> 2) + beat) & 3;
+                line[slot] = ReadLong(sourceBase + (uint)slot * 4);
+            }
             for (int beat = 0; beat < 4; beat++)
             {
                 int slot = ((int)(destination >> 2) + beat) & 3;
                 WriteLong(destinationBase + (uint)slot * 4, line[slot]);
             }
         }
+        catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68060)
+        {
+            // The 060 frame describes the aligned line even when a later beat
+            // fails. The instruction is restarted with its original registers.
+            throw new M68040MmuFaultException(ex.Fault with
+            { LogicalAddress = ex.Fault.Write ? destinationBase : sourceBase, ByteCount = 16 });
+        }
         catch (M68040MmuFaultException ex) when (!ex.Fault.TranslationFault && ex.Fault.Write &&
             ex.Fault.ByteCount == 4 && ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite)
         {
             // All source reads completed before the first store. Keep their
             // actual data; exception delivery must not reread or retry the line.
-            if (_profile.Model == M68kAcceleratorModel.M68040)
-            {
-                if (form == 4 || form < 2) WriteGeneralRegister(true, register, unchecked(State.A[register] + 16));
-                if (other >= 0 && other != register) WriteGeneralRegister(true, other, unchecked(State.A[other] + 16));
-            }
+            if (form == 4 || form < 2) WriteGeneralRegister(true, register, unchecked(State.A[register] + 16));
+            if (other >= 0 && other != register) WriteGeneralRegister(true, other, unchecked(State.A[other] + 16));
             throw new M68040MmuFaultException(ex.Fault with
             { CompletedMove16Line = new(line[0], line[1], line[2], line[3]) });
         }
@@ -114,7 +118,8 @@ internal partial class M68kAdvancedTimingInterpreter
             {
                 try { _timedBus.TransferMoves(address, size, (byte)(State.DestinationFunctionCode & 7),
                     write: true, ReadGeneralRegister(ar, general)); }
-                catch (M68040MmuFaultException ex) when (!State.M68040Mmu.Enabled &&
+                catch (M68040MmuFaultException ex) when ((_profile.Model == M68kAcceleratorModel.M68040 ||
+                    !State.M68040Mmu.Enabled) && !ex.Fault.TranslationFault && !ex.Fault.SplitOperand.HasValue &&
                     ex.Fault.Write && ex.Fault.WriteValue.HasValue &&
                     ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite)
                 {

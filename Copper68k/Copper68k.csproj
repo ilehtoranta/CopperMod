@@ -9,9 +9,9 @@
     <Title>Copper68k</Title>
     <Authors>Ilkka Lehtoranta</Authors>
     <Description>Reusable Motorola 68000-family CPU emulation core with cycle-aware interpreter backends and an opt-in MC68040 JIT.</Description>
-    <Version>1.5.20</Version>
-    <PackageVersion>1.5.20</PackageVersion>
-    <PackageReleaseNotes>Correct MC68040 and MC68060 access-error frames for split longwords, translated writes, MOVE16, and locked CAS operands. Refine MC68000 operand reads, prefetch, IPL sampling, and instruction timing under bus contention, and correct MC68010 word multiply timing.</PackageReleaseNotes>
+    <Version>1.5.21-dev.access-errors.2</Version>
+    <PackageVersion>1.5.21-dev.access-errors.2</PackageVersion>
+    <PackageReleaseNotes>Preserve MC68040 MOVES writebacks and MOVEM continuation with paging enabled. Report MC68060 MOVE16 bus and page faults as aligned line transfers.</PackageReleaseNotes>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ilehtoranta/CopperMod</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ilehtoranta/CopperMod.git</RepositoryUrl>

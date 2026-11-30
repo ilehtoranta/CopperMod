@@ -12851,8 +12851,8 @@ namespace Copper68k
                 else if (descending) WriteLongDescending(address, value);
                 else WriteLong(address, value);
             }
-            catch (M68040MmuFaultException ex) when (!State.M68040Mmu.Enabled &&
-                ex.Fault.Write && ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite)
+            catch (M68040MmuFaultException ex) when (ex.Fault.Write &&
+                ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite)
             {
                 // The 040 fallback shares this decoder. Preserve its existing
                 // split-store order and the original operand size/data latched
@@ -12942,8 +12942,8 @@ namespace Copper68k
                             ? M68kCpuState.SignExtend(ReadWord(current), M68kOperandSize.Word)
                             : ReadLong(current);
                     }
-                    catch (M68040MmuFaultException ex) when (!State.M68040Mmu.Enabled &&
-                        !ex.Fault.Write && ex.Fault.AccessKind == M68kBusAccessKind.CpuDataRead)
+                    catch (M68040MmuFaultException ex) when (!ex.Fault.Write &&
+                        ex.Fault.AccessKind == M68kBusAccessKind.CpuDataRead)
                     {
                         // The 040 integer fallback shares this decoder. Keep
                         // the original EA even after loading its base/index.

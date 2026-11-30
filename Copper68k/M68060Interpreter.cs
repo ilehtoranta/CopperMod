@@ -403,7 +403,7 @@ namespace Copper68k
                 ? (uint)MovesTransferAttributes(alternate)
                 : ((sr & M68kCpuState.Supervisor) != 0 ? 4u : 0u) | (instruction ? 2u : 1u);
             var size = fault.OperandByteCount == 1 ? 0u : fault.OperandByteCount == 2 ? 1u : 2u;
-            if (fault.CompletedMove16Line.HasValue)
+            if (fault.ByteCount == 16)
             {
                 size = 3;
                 transfer |= 8; // TT=1 identifies MOVE16.
