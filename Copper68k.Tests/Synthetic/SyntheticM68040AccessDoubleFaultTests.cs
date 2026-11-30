@@ -261,6 +261,149 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     }
 
     [Theory]
+    [InlineData("interpreter", 0xd198, 0x7fffffffu, 0x80000000u, 0x0a)] // ADD.L D0,(A0)+
+    [InlineData("v1", 0xd198, 0x7fffffffu, 0x80000000u, 0x0a)]
+    [InlineData("v2", 0xd198, 0x7fffffffu, 0x80000000u, 0x0a)]
+    [InlineData("interpreter", 0xb198, 1u, 0u, 0x14)] // EOR.L D0,(A0)+
+    [InlineData("v1", 0xb198, 1u, 0u, 0x14)]
+    [InlineData("v2", 0xb198, 1u, 0u, 0x14)]
+    [InlineData("interpreter", 0x4298, 0x01020304u, 0u, 0x14)] // CLR.L (A0)+
+    [InlineData("v1", 0x4298, 0x01020304u, 0u, 0x14)]
+    [InlineData("v2", 0x4298, 0x01020304u, 0u, 0x14)]
+    [InlineData("interpreter", 0x0698, 0xffffffffu, 0u, 0x15)] // ADDI.L #1,(A0)+
+    [InlineData("v1", 0x0698, 0xffffffffu, 0u, 0x15)]
+    [InlineData("interpreter", 0x04a8, 0x80000000u, 0x7fffffffu, 0x02)] // SUBI.L #1,(0,A0)
+    [InlineData("v1", 0x04a8, 0x80000000u, 0x7fffffffu, 0x02)]
+    [InlineData("interpreter", 0x4098, 0u, 0xffffffffu, 0x19)] // NEGX.L (A0)+ with X=1
+    [InlineData("v1", 0x4098, 0u, 0xffffffffu, 0x19)]
+    public void LongIntegerBusWriteFaultKeepsResultFlagsAndContinuation(
+        string engine, ushort opcode, uint initial, uint result, uint ccr)
+    {
+        const uint instructionPc = 0x2002;
+        const uint destination = 0x4200;
+        var memory = new FaultBus();
+        memory.Initialize(0x2000, 0x72ff, 2); // MOVEQ #-1,D1
+        memory.Initialize(instructionPc, opcode, 2);
+        uint nextPc = instructionPc + 2;
+        if (opcode is 0x0698 or 0x04a8)
+        {
+            memory.Initialize(nextPc, 1, 4);
+            nextPc += 4;
+            if (opcode == 0x04a8)
+            {
+                memory.Initialize(nextPc, 0, 2);
+                nextPc += 2;
+            }
+        }
+        memory.Initialize(nextPc, 0x6000u | ((0x2000u - nextPc - 2) & 0xff), 2);
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(Handler, 0x4e73, 2);
+        var bus = new ImmutableCodeBus(memory, nextPc + 2);
+        using var cpu = engine == "interpreter"
+            ? M68kCoreFactory.Default.Create(M68kCpuModel.M68040, bus)
+            : M68kJitCore.CreateM68040ForTesting(bus, enableV2: engine == "v2");
+        if (cpu is M68kJitCore warm)
+        {
+            warm.Reset(0x2000, 0x4700);
+            warm.State.CacheControlRegister = 0x8000;
+            warm.State.A[0] = destination;
+            for (var n = 0; n < 150; n++)
+                warm.ExecuteInstructions(3, warm.State.Cycles + 1000, new Boundary());
+            warm.ResetForBenchmark(0x2000, 0x4700);
+        }
+        else
+            cpu.Reset(0x2000, 0x4700);
+
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.StatusRegister = (ushort)(M68kCpuState.ResetStatusRegister | 0x10);
+        cpu.State.A[0] = destination;
+        cpu.State.D[0] = 1;
+        memory.Initialize(destination, initial, 4);
+        memory.Accesses.Clear();
+        var sequence = cpu.State.ExceptionSequence;
+        var boundary = new Boundary(() => cpu.State.ExceptionSequence == sequence);
+        memory.Arm(destination, M68kBusAccessKind.CpuDataWrite);
+
+        if (cpu is M68kJitCore jit)
+        {
+            var fallbacks = jit.Counters.FallbackInstructions;
+            var v2Hits = jit.Counters.V2TraceHits;
+            int executed = jit.ExecuteInstructions(2, jit.State.Cycles + 1000, boundary);
+            Assert.Equal(fallbacks, jit.Counters.FallbackInstructions);
+            Assert.Equal(engine == "v2", jit.Counters.V2TraceHits > v2Hits);
+            Assert.Equal(2, executed);
+            Assert.Equal(2, boundary.Instructions);
+        }
+        else
+        {
+            Execute(cpu);
+            Execute(cpu);
+        }
+
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Single(memory.Rejected);
+        Assert.Equal(initial, memory.Peek(destination, 4));
+        Assert.Equal(opcode == 0x4298 ? 0 : 1,
+            memory.Accesses.Count(access => !access.Write && access.Address == destination));
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
+        Assert.Equal(nextPc, memory.Peek(frame + 2, 4));
+        Assert.Equal(ccr, memory.Peek(frame, 2) & 0x1f);
+        Assert.Equal(0x0005u, memory.Peek(frame + 12, 2));
+        Assert.Equal(0x0085u, memory.Peek(frame + 18, 2));
+        Assert.Equal(destination, memory.Peek(frame + 20, 4));
+        Assert.Equal(destination, memory.Peek(frame + 40, 4));
+        Assert.Equal(result, memory.Peek(frame + 44, 4));
+        Assert.Equal(opcode == 0x04a8 ? destination : destination + 4, cpu.State.A[0]);
+
+        memory.Initialize(destination, result, 4); // Guest handler completes WB1.
+        Execute(cpu);
+        Assert.Equal(nextPc, cpu.State.ProgramCounter);
+        Assert.Equal(0x4700u, cpu.State.A[7]);
+        Assert.Equal(ccr, (uint)(cpu.State.StatusRegister & 0x1f));
+        Assert.Equal(result, memory.Peek(destination, 4));
+        Assert.Equal(opcode == 0x4298 ? 0 : 1,
+            memory.Accesses.Count(access => !access.Write && access.Address == destination));
+    }
+
+    [Theory]
+    [InlineData(0xd189, 0xfffffffeu, 0x15u)] // ADDX.L -(A1),-(A0)
+    [InlineData(0x9189, 2u, 0x04u)] // SUBX.L -(A1),-(A0)
+    public void ExtendLongWriteFaultRetainsStickyFlagsAndBothAcceptedReads(ushort opcode, uint destination, uint ccr)
+    {
+        var memory = new FaultBus();
+        memory.Initialize(0x2000, opcode, 2);
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(Handler, 0x4e73, 2);
+        memory.Initialize(0x4200, destination, 4);
+        memory.Initialize(0x6200, 1, 4);
+        using var cpu = M68kCoreFactory.Default.Create(M68kCpuModel.M68040, new ImmutableCodeBus(memory));
+        cpu.Reset(0x2000, 0x4700);
+        cpu.State.StatusRegister |= 0x14; // Incoming X and sticky Z.
+        cpu.State.A[0] = 0x4204;
+        cpu.State.A[1] = 0x6204;
+        memory.Arm(0x4200, M68kBusAccessKind.CpuDataWrite);
+
+        Execute(cpu);
+
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        Assert.Single(memory.Rejected);
+        Assert.Equal(0x4200u, cpu.State.A[0]);
+        Assert.Equal(0x6200u, cpu.State.A[1]);
+        Assert.Equal(new uint[] { 0x6200, 0x4200 }, memory.Accesses
+            .Where(access => !access.Write && access.Address is 0x4200 or 0x6200).Select(access => access.Address));
+        var frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
+        Assert.Equal(0x2002u, memory.Peek(frame + 2, 4));
+        Assert.Equal(ccr, memory.Peek(frame, 2) & 0x1f);
+        Assert.Equal(0x85u, memory.Peek(frame + 18, 2));
+        Assert.Equal(0x4200u, memory.Peek(frame + 20, 4));
+        Assert.Equal(0x4200u, memory.Peek(frame + 40, 4));
+        Assert.Equal(0u, memory.Peek(frame + 44, 4));
+    }
+
+    [Theory]
     [InlineData(false, 0)] [InlineData(false, 1)] [InlineData(false, 2)] [InlineData(false, 3)]
     [InlineData(true, 0)] [InlineData(true, 1)] [InlineData(true, 2)] [InlineData(true, 3)]
     public void WarmMove16FaultKeepsBurstOrderAndWritebackData(bool write, int faultBeat)

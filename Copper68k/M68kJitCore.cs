@@ -4347,6 +4347,9 @@ namespace Copper68k
         private static readonly MethodInfo SetCompiledInstructionsBeforeFaultMethod =
             typeof(M68040MmuFaultException).GetProperty(nameof(M68040MmuFaultException.CompiledInstructionsBeforeFault),
                 BindingFlags.Instance | BindingFlags.NonPublic)!.SetMethod!;
+        private static readonly MethodInfo CaptureIntegerWriteSourceMethod =
+            typeof(M68040MmuFaultException).GetMethod(nameof(M68040MmuFaultException.CaptureIntegerWriteSource),
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
 
         private static CompiledTrace Compile(
             uint root,
@@ -4431,6 +4434,13 @@ namespace Copper68k
                     _ = M68kOperationEmitter.Emit(il, instruction, emitContext, completedInstructionExitLabels[i]);
                     il.Emit(OpCodes.Stloc, success);
                     il.BeginCatchBlock(typeof(M68040MmuFaultException));
+                    if (instruction.Size == M68kOperandSize.Long && instruction.Destination.IsMemory &&
+                        instruction.Operation is M68kJitOperation.Addi or M68kJitOperation.Subi)
+                    {
+                        il.Emit(OpCodes.Dup);
+                        EmitLoadUIntConstant(il, instruction.Source.Immediate);
+                        il.Emit(OpCodes.Call, CaptureIntegerWriteSourceMethod);
+                    }
                     il.Emit(OpCodes.Ldc_I4, i);
                     il.Emit(OpCodes.Call, SetCompiledInstructionsBeforeFaultMethod);
                     il.Emit(OpCodes.Rethrow);

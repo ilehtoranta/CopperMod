@@ -12605,7 +12605,7 @@ namespace Copper68k
             var address = unchecked((uint)(State.A[addressRegister] + displacement));
             var destination = ReadLong(address);
             var result = destination + source;
-            WriteLong(address, result);
+            WriteImmediateArithmeticLong(address, result, source);
             SetAddFlags(destination, source, result, M68kOperandSize.Long);
             CompleteTiming(M68kInstructionTimingKey.AddiLongImmediateToAddressDisplacement);
         }
@@ -12618,7 +12618,7 @@ namespace Copper68k
             var address = FetchLong();
             var destination = ReadLong(address);
             var result = destination + source;
-            WriteLong(address, result);
+            WriteImmediateArithmeticLong(address, result, source);
             SetAddFlags(destination, source, result, M68kOperandSize.Long);
             CompleteTiming(M68kInstructionTimingKey.AddiLongImmediateToAbsoluteLong);
         }

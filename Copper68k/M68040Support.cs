@@ -1625,7 +1625,7 @@ namespace Copper68k
         int ByteCount = 0,
         bool RteFrameValidation = false,
         uint? WriteValue = null,
-        bool CompletedMoveWrite = false,
+        bool CompletedIntegerWrite = false,
         bool UnbufferedOperandRead = false,
         uint? MovemEffectiveAddress = null,
         byte? MovesFunctionCode = null,
@@ -1636,7 +1636,8 @@ namespace Copper68k
         bool MisalignedPageFault = false,
         (uint Address, int ByteCount)? SplitOperand = null,
         bool Locked = false,
-        bool InstructionExtension = false)
+        bool InstructionExtension = false,
+        uint? IntegerWriteSource = null)
     {
         internal const uint TransparentTranslationHit = 0x04; // MC68060 FSLW TTR.
         internal uint OperandAddress => SplitOperand?.Address ?? LogicalAddress;
@@ -1675,8 +1676,14 @@ namespace Copper68k
             Fault = fault;
         }
 
-        public M68040MmuFault Fault { get; }
+        public M68040MmuFault Fault { get; private set; }
         internal int CompiledInstructionsBeforeFault { get; set; } = -1;
+
+        internal void CaptureIntegerWriteSource(uint source)
+            => Fault = Fault with { IntegerWriteSource = source };
+
+        internal void CompleteIntegerWrite(uint nextPc)
+            => Fault = Fault with { CompletedIntegerWrite = true, StackedProgramCounter = nextPc };
     }
 
     internal sealed class M68040LogicalBus : IM68kBus, IM68kCodeReader, IM68kFastMemoryBus, IM68kFunctionCodeBus
@@ -2527,8 +2534,8 @@ namespace Copper68k
                 State.LastInstructionProgramCounter == ExecutionBoundaryProgramCounter)
                 fault = fault with { StackedProgramCounter = State.ProgramCounter };
             else if (executingInstruction && (_profile.Model == M68kAcceleratorModel.M68040 || !State.M68040Mmu.Enabled) &&
-                TryCompleteFaultedMoveWrite(fault))
-                fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedMoveWrite = true };
+                TryCompleteFaultedIntegerWrite(fault))
+                fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedIntegerWrite = true };
             else if (fault.CompletedMovesWrite &&
                 fault.Write && fault.WriteValue.HasValue && fault.AccessKind == M68kBusAccessKind.CpuDataWrite &&
                 State.ExceptionSequence == ExecutionBoundaryExceptionSequence &&
@@ -2567,8 +2574,8 @@ namespace Copper68k
 
             if (fault.AccessKind == M68kBusAccessKind.CpuDataRead && !fault.Write)
                 fault = fault with { StackedProgramCounter = instructionPc, UnbufferedOperandRead = true };
-            else if (TryCompleteFaultedMoveWrite(fault))
-                fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedMoveWrite = true };
+            else if (TryCompleteFaultedIntegerWrite(fault))
+                fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedIntegerWrite = true };
             else
                 return false;
 
@@ -2576,36 +2583,101 @@ namespace Copper68k
             return true;
         }
 
-        private bool TryCompleteFaultedMoveWrite(M68040MmuFault fault)
+        private bool TryCompleteFaultedIntegerWrite(M68040MmuFault fault)
         {
-            // A normal MOVE has one destination store. At this point its source
-            // and extensions have already been consumed; latch the actual store
-            // data/address rather than decoding or executing any operand again.
-            // A failed translation still requires restarting the operand.
+            // A failed translation restarts the operand. A physical error
+            // after a single destination store leaves the actual result for WB1.
+            if (fault.TranslationFault || !fault.Write || fault.WriteValue is not uint value ||
+                fault.AccessKind != M68kBusAccessKind.CpuDataWrite)
+                return false;
+
             var opcode = State.LastOpcode;
             var top = opcode >> 12;
-            var mode = (opcode >> 6) & 7;
-            var register = (opcode >> 9) & 7;
-            var width = top == 1 ? 1 : top == 3 ? 2 : 4;
-            var sourceMode = (opcode >> 3) & 7;
-            if (fault.TranslationFault || !fault.Write || fault.WriteValue is not uint value ||
-                fault.AccessKind != M68kBusAccessKind.CpuDataWrite || top is < 1 or > 3 ||
-                mode < 2 || mode == 7 && register > 1 || fault.OperandByteCount != width ||
-                top == 1 && sourceMode == 1 || sourceMode == 7 && (opcode & 7) > 4)
+            var move = top is >= 1 and <= 3;
+            var mode = (opcode >> (move ? 6 : 3)) & 7;
+            var register = move ? (opcode >> 9) & 7 : opcode & 7;
+            if (mode < 2 || mode == 7 && register > 1)
                 return false;
-            if (mode is 3 or 4)
+
+            var width = fault.OperandByteCount;
+            if (move)
             {
-                var address = fault.OperandAddress;
-                var next = mode == 4 ? address :
-                    unchecked(address + (uint)(width == 1 && register == 7 ? 2 : width));
-                if (register == 7) State.SetActiveStackPointer(next);
-                else State.A[register] = next;
+                var sourceMode = (opcode >> 3) & 7;
+                if (width != (top == 1 ? 1 : top == 3 ? 2 : 4) ||
+                    top == 1 && sourceMode == 1 || sourceMode == 7 && (opcode & 7) > 4)
+                    return false;
+                State.SetSizedLogicFlags(value, (M68kOperandSize)width);
             }
-            var mask = width == 1 ? 0xffu : width == 2 ? 0xffffu : uint.MaxValue;
-            var sign = width == 1 ? 0x80u : width == 2 ? 0x8000u : 0x80000000u;
-            value &= mask;
-            State.StatusRegister = (ushort)((State.StatusRegister & 0xfff0) |
-                (value == 0 ? 4 : 0) | ((value & sign) != 0 ? 8 : 0));
+            else if (_profile.Model != M68kAcceleratorModel.M68040 || width != 4 ||
+                !TryCompleteLongIntegerFlags(opcode, value, fault.IntegerWriteSource))
+                return false;
+
+            CompleteIntegerWriteAddress(fault.OperandAddress, width, mode, register);
+            return true;
+        }
+
+        private void CompleteIntegerWriteAddress(uint address, int width, int mode, int register)
+        {
+            if (mode is not (3 or 4)) return;
+            var next = mode == 4 ? address :
+                unchecked(address + (uint)(width == 1 && register == 7 ? 2 : width));
+            if (register == 7) State.SetActiveStackPointer(next);
+            else State.A[register] = next;
+        }
+
+        private bool TryCompleteLongIntegerFlags(ushort opcode, uint value, uint? immediate)
+        {
+            const M68kOperandSize size = M68kOperandSize.Long;
+            int unaryOrImmediate = opcode & 0xffc0;
+            if (unaryOrImmediate == 0x4080)
+            {
+                // NEGX has already committed the sticky Z and the incoming X
+                // has been consumed by the interpreter or compiled operation.
+                return true;
+            }
+            int registerToMemory = opcode & 0xf1c0;
+            if (unaryOrImmediate is 0x0080 or 0x0280 or 0x0a80 or 0x4280 or 0x4680 ||
+                registerToMemory is 0x8180 or 0xb180 or 0xc180)
+            {
+                State.SetSizedLogicFlags(value, size);
+                return true;
+            }
+
+            uint source;
+            bool subtract;
+            if ((opcode & 0xf0c0) == 0x5080)
+            {
+                var quick = (opcode >> 9) & 7;
+                source = (uint)(quick == 0 ? 8 : quick);
+                subtract = (opcode & 0x0100) != 0;
+            }
+            else if (registerToMemory is 0x9180 or 0xd180)
+            {
+                source = State.D[(opcode >> 9) & 7];
+                subtract = registerToMemory == 0x9180;
+            }
+            else if (unaryOrImmediate is 0x0480 or 0x0680 && immediate.HasValue)
+            {
+                source = immediate.Value;
+                subtract = unaryOrImmediate == 0x0480;
+            }
+            else if (unaryOrImmediate == 0x4480)
+            {
+                source = unchecked(0u - value);
+                subtract = true;
+            }
+            else
+                return false;
+
+            // Invert the ALU operation to recover the accepted destination.
+            // The result and actual source suffice even after a split write.
+            var flags = subtract
+                ? M68kIntegerSemantics.CalculateSubtractFlags(unchecked(value + source), source, value, size)
+                : M68kIntegerSemantics.CalculateAddFlags(unchecked(value - source), source, value, size);
+            State.SetNegativeZero(value, size);
+            State.SetFlag(M68kCpuState.Overflow, flags.Overflow);
+            State.SetFlag(M68kCpuState.Carry, flags.Carry);
+            State.SetFlag(M68kCpuState.Extend, flags.Carry);
             return true;
         }
 
@@ -2749,6 +2821,18 @@ namespace Copper68k
 
                 State.EnableM68020StackMode();
                 return true;
+            }
+            catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040 &&
+                !ex.Fault.TranslationFault && ex.Fault.Write && ex.Fault.WriteValue.HasValue &&
+                ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite && ex.Fault.OperandByteCount == 4 &&
+                ((opcode & 0xfdc0) == 0x0480 || (opcode & 0xf1f8) is 0x9188 or 0xd188))
+            {
+                // The scalar arithmetic decoder committed CCR before issuing
+                // the store. ADDX/SUBX also committed both predecrements.
+                if ((opcode & 0xfdc0) == 0x0480)
+                    CompleteIntegerWriteAddress(ex.Fault.OperandAddress, 4, (opcode >> 3) & 7, opcode & 7);
+                ex.CompleteIntegerWrite(State.ProgramCounter);
+                throw;
             }
             catch (UnsupportedM68kOpcodeException ex)
             {
@@ -4326,7 +4410,7 @@ namespace Copper68k
                     return;
                 }
                 bool movem = fault.MovemEffectiveAddress.HasValue;
-                if (fault.CompletedMoveWrite || fault.CompletedMovesWrite ||
+                if (fault.CompletedIntegerWrite || fault.CompletedMovesWrite ||
                     (movem && fault.Write && !fault.TranslationFault && fault.WriteValue.HasValue))
                 {
                     RaiseNormalWriteAccessFault(fault, pc);
@@ -4410,7 +4494,7 @@ namespace Copper68k
         private void RaiseNormalWriteAccessFault(M68040MmuFault fault, uint stackedPc)
         {
             // MC68040UM 8.4.6.5/7: physical normal write -> valid WB1, FA=WB1A,
-            // memory-aligned data. Synchronous completed MOVE/MOVES stores
+            // memory-aligned data. Synchronous completed integer stores
             // resume at the following instruction; physical pipeline PCs remain
             // unqualified. MOVEM remains suspended with CM and its original EA;
             // software completes WB1 before RTE repeats operand transfers.
@@ -4420,8 +4504,8 @@ namespace Copper68k
             var size = bytes == 1 ? 0x20 : bytes == 2 ? 0x40 : 0;
             var modifier = (savedSr & M68kCpuState.Supervisor) != 0 ? 5 : 1;
             if (fault.MovesFunctionCode is byte fc) modifier = MovesTransferAttributes(fc);
-            // MOVE does not trigger T0; MOVES does (MC68040UM 8.2.6).
-            var trace = fault.CompletedMoveWrite && (savedSr & 0x8000) != 0 ||
+            // Ordinary integer stores do not trigger T0; MOVES does (8.2.6).
+            var trace = fault.CompletedIntegerWrite && (savedSr & 0x8000) != 0 ||
                 fault.CompletedMovesWrite && (savedSr & 0xc000) != 0;
             uint data = fault.WriteValue!.Value;
             if (bytes == 1) data = (data & 0xff) << 24;

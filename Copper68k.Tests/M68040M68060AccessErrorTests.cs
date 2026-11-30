@@ -85,6 +85,37 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SplitAddLongBusFaultRetainsCompletedFlagsAndFullWriteback(bool firstPage)
+    {
+        var bus = NewBus(0xd198, 0x4e71); // ADD.L D0,(A0)+
+        bus.Initialize(0x9ffe, 0x7fff, 2);
+        bus.Initialize(0xb000, 0xffff, 2);
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.D[0] = 1;
+        cpu.State.A[0] = 0x2ffe;
+        bus.Arm(firstPage ? 0x9ffeu : 0xb000u, M68kBusAccessKind.CpuDataWrite);
+
+        cpu.ExecuteInstruction();
+
+        Assert.Single(bus.Rejected);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(firstPage ? 0x7fffu : 0x8000u, bus.Peek(0x9ffe, 2));
+        Assert.Equal(0xffffu, bus.Peek(0xb000, 2));
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x1002u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x0au, bus.Peek(frame, 2) & 0x1f);
+        Assert.Equal(0x0005u, bus.Peek(frame + 12, 2));
+        Assert.Equal(0x85u, bus.Peek(frame + 18, 2));
+        Assert.Equal(0x2ffeu, bus.Peek(frame + 20, 4));
+        Assert.Equal(0x2ffeu, bus.Peek(frame + 40, 4));
+        Assert.Equal(0x00008000u, bus.Peek(frame + 44, 4));
+        Assert.Equal(0x3002u, cpu.State.A[0]);
+    }
+
+    [Theory]
     [InlineData(1, 0x9000u, 0x01u)]
     [InlineData(5, 0x9000u, 0x05u)]
     [InlineData(3, 0x2000u, 0x13u)]

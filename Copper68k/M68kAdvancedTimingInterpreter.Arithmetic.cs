@@ -61,10 +61,25 @@ internal partial class M68kAdvancedTimingInterpreter
             if (address || quick && mode == 1) WriteGeneralRegister(true, address ? dr : reg, result);
             else if (!store) WriteDataRegisterSized(dr, result, size);
             else if (mode == 0) WriteDataRegisterSized(reg, result, size);
+            else if (immediate && size == M68kOperandSize.Long) WriteImmediateArithmeticLong(operandAddress, result, source);
             else WriteSized(operandAddress, result, size);
         }
         CompleteGeneralArithmeticTiming(mode, reg, store && mode >= 2 && !compare);
         return true;
+    }
+
+    private void WriteImmediateArithmeticLong(uint address, uint result, uint source)
+    {
+        try
+        {
+            WriteLong(address, result);
+        }
+        catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040 &&
+            !ex.Fault.TranslationFault && ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite)
+        {
+            ex.CaptureIntegerWriteSource(source);
+            throw;
+        }
     }
 
     private void CompleteGeneralArithmeticTiming(int mode, int reg, bool readModifyWrite)
