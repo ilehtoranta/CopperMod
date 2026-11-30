@@ -8523,6 +8523,12 @@ namespace Copper68k
                 plan.SourceMode,
                 plan.DestinationMode,
                 plan.DestinationRegister);
+            if (plan.Size == M68kOperandSize.Byte && plan.SourceMode == 4 && plan.DestinationMode == 4 &&
+                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
+            {
+                PrefetchFallthroughAfterMoveSourceRead();
+            }
+
             var destination = moveWritesMemory
                 ? ResolvePlannedEaWithoutPrefetchTopUp(
                     plan.DestinationMode,
@@ -9950,6 +9956,12 @@ namespace Copper68k
             var deferConditionCodesUntilSuccessfulWrite = size == M68kOperandSize.Long &&
                 ((srcMode == 7 && srcReg == 4 && destMode is 2 or 3) ||
                     (srcMode is 0 or 1 && destMode is 2 or 3));
+            if (size == M68kOperandSize.Byte && srcMode == 4 && destMode == 4 &&
+                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
+            {
+                PrefetchFallthroughAfterMoveSourceRead();
+            }
+
             var dest = moveWritesMemory
                 ? ResolveEaWithoutPrefetchTopUp(
                     destMode,
@@ -14471,13 +14483,13 @@ namespace Copper68k
         private bool PrepareMoveSourceRead(
             int sourceMode, int sourceRegister, int destinationMode, M68kOperandSize size, uint sourceAddress)
         {
-            if (sourceMode == 4 && destinationMode == 0 && size == M68kOperandSize.Long &&
-                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
+            if (sourceMode == 4 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames &&
+                (size == M68kOperandSize.Byte || (size == M68kOperandSize.Long && destinationMode == 0)))
             {
-                // The 68000 forms the decremented address before the first
-                // operand read and polls IPL between the two data words.
+                // The 68000 forms the decremented address before requesting the source.
+                // A longword move to a data register also polls IPL between the data words.
                 AddPendingInternalCycles(2);
-                return true;
+                return size == M68kOperandSize.Long;
             }
 
             var extensionWordCount = GetMoveSourcePrefetchCount(sourceMode, sourceRegister, size);
