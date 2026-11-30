@@ -4,11 +4,13 @@ public sealed class M68000ArithmeticPrefetchTests
 {
     public static TheoryData<int, ushort, int, bool> WaitedRefills => new()
     {
-        // LSR.W #1,D0, ADDA.W D0,A2, and MULU.W #2,D6.
+        // Register shifts, ADD/SUB, ADDA, and immediate MULU.
         { 0, 0xE248, 4, false }, { 1, 0xE248, 4, false }, { 2, 0xE248, 4, false },
         { 0, 0xD4C0, 4, false }, { 1, 0xD4C0, 4, false }, { 2, 0xD4C0, 4, false },
         { 0, 0x9084, 4, false }, { 1, 0x9084, 4, false }, { 2, 0x9084, 4, false },
         { 0, 0xD283, 4, false }, { 1, 0xD283, 4, false }, { 2, 0xD283, 4, false },
+        { 0, 0xD08E, 4, false }, { 1, 0xD08E, 4, false }, { 2, 0xD08E, 4, false },
+        { 0, 0x9288, 4, false }, { 1, 0x9288, 4, false }, { 2, 0x9288, 4, false },
         { 0, 0xCCFC, 36, true }, { 1, 0xCCFC, 36, true }, { 2, 0xCCFC, 36, true }
     };
 
@@ -40,6 +42,51 @@ public sealed class M68000ArithmeticPrefetchTests
         Assert.Equal(finalFetch.ReadyCycle + internalCycles, cpu.State.Cycles);
         var recognition = (IM68000InterruptRecognition)cpu;
         Assert.Equal(bus.Fetches[^2].ReadyCycle, recognition.LastInterruptSampleCycle);
+    }
+
+    [Theory]
+    [InlineData(0, 0xB1FC)]
+    [InlineData(1, 0xB1FC)]
+    [InlineData(2, 0xB1FC)]
+    [InlineData(0, 0xB5C9)]
+    [InlineData(1, 0xB5C9)]
+    [InlineData(2, 0xB5C9)]
+    [InlineData(0, 0xB5C0)]
+    [InlineData(1, 0xB5C0)]
+    [InlineData(2, 0xB5C0)]
+    public void CompareAddressLongKeepsItsTwoClocksAfterAWaitedRefill(int dispatch, ushort opcode)
+    {
+        var immediate = opcode == 0xB1FC;
+        var refill = immediate ? 0x100Cu : 0x1008u;
+        var bus = new WaitedFetchBus(refill)
+        {
+            Words =
+            {
+                [0x1000] = 0x6002,
+                [0x1004] = opcode,
+                [0x1006] = immediate ? (ushort)0x0006 : (ushort)0x66F6,
+                [0x1008] = immediate ? (ushort)0x19EC : (ushort)0x4E71,
+                [0x100A] = 0x66F6,
+                [0x100C] = 0x4E71,
+            }
+        };
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[0] = 0x619EC;
+        cpu.State.A[1] = cpu.State.A[2] = 0x619EC;
+        cpu.State.D[0] = 0x619EC;
+        cpu.ExecuteInstruction();
+        var queuedSuccessorReady = bus.Fetches[^1].ReadyCycle;
+        bus.Fetches.Clear();
+
+        cpu.ExecuteInstruction();
+
+        uint[] expectedFetches = immediate ? [0x1008, 0x100A, 0x100C] : [0x1008];
+        Assert.Equal(expectedFetches, bus.Fetches.Select(fetch => fetch.Address));
+        Assert.Equal(bus.Fetches[^1].ReadyCycle + 2, cpu.State.Cycles);
+        var sample = immediate ? bus.Fetches[^2].ReadyCycle : queuedSuccessorReady;
+        Assert.Equal(sample, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+        Assert.True(cpu.State.GetFlag(M68kCpuState.Zero));
     }
 
     [Theory]

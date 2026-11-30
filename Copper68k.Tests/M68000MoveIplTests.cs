@@ -128,6 +128,44 @@ public sealed class M68000MoveIplTests
         Assert.Equal(0x2000u, cpu.State.A[0]);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ImmediateWordToDisplacementSamplesAfterOpcodePrefetchBeforeWrite(int dispatch)
+    {
+        var bus = new WaitedWriteBus();
+        bus.Words[0x1000] = 0x6002;
+        bus.Words[0x1004] = 0x317C; // MOVE.W #$C060,($9A,A0)
+        bus.Words[0x1006] = 0xC060;
+        bus.Words[0x1008] = 0x009A;
+        bus.Words[0x100A] = 0x317C; // MOVE.W #$8040,($9C,A0)
+        bus.Words[0x100C] = 0x8040;
+        bus.Words[0x100E] = 0x009C;
+        bus.Words[0x1010] = 0x4E71;
+        bus.Words[0x1012] = 0x60FE;
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[0] = 0x2000;
+        cpu.State.StatusRegister = 0x2000;
+        cpu.ExecuteInstruction();
+        bus.Accesses.Clear();
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(new uint[] { 0x1008, 0x100A, 0x209A, 0x100C }, bus.Accesses.Select(a => a.Address));
+        Assert.Equal((ushort)0xC060, bus.Words[0x209A]);
+        var recognition = (IM68000InterruptRecognition)cpu;
+        var pinChange = bus.Accesses[2].Cycle;
+        Assert.Equal(bus.Accesses[1].Cycle, recognition.LastInterruptSampleCycle);
+        Assert.False(recognition.HasRecognizedInterrupt(3, pinChange, 0));
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal((ushort)0x8040, bus.Words[0x209C]);
+        Assert.True(recognition.HasRecognizedInterrupt(3, pinChange, 0));
+    }
+
     private sealed class WaitedWriteBus : IM68kBus, IM68000BusCycleTiming
     {
         internal Dictionary<uint, ushort> Words { get; } = [];
