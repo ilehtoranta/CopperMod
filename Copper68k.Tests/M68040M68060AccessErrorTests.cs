@@ -105,6 +105,8 @@ public sealed class M68040M68060AccessErrorTests
         uint frame = cpu.State.A[7];
         Assert.Equal(0x4008u, bus.Peek(frame + 6, 2));
         Assert.Equal(write ? 0x00c50010u : 0x01450020u, bus.Peek(frame + 12, 4));
+        if (paged)
+            Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
     }
 
     [Theory]

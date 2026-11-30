@@ -2516,7 +2516,8 @@ namespace Copper68k
                 State.ExceptionSequence == ExecutionBoundaryExceptionSequence &&
                 State.LastInstructionProgramCounter == ExecutionBoundaryProgramCounter)
                 fault = fault with { StackedProgramCounter = State.ProgramCounter };
-            else if (TryCompleteFaultedMoveWrite(fault))
+            else if ((_profile.Model == M68kAcceleratorModel.M68040 || !State.M68040Mmu.Enabled) &&
+                TryCompleteFaultedMoveWrite(fault))
                 fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedMoveWrite = true };
             else if (!State.M68040Mmu.Enabled && fault.CompletedMovesWrite &&
                 fault.Write && fault.WriteValue.HasValue && fault.AccessKind == M68kBusAccessKind.CpuDataWrite &&
