@@ -922,6 +922,72 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal(M68040FpuFrameKind.Idle, fpu.StateFrameKind);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FrestoreT0TraceWaitsForTheEntireBusyFrame(bool faultOnLastRead)
+    {
+        const uint data = 0x4200;
+        const uint frameSize = 100;
+        const uint traceHandler = 0x6100;
+        const uint restoredFpiar = 0x1890;
+        var bus = NewBus(0xf358, 0x4e71); // FRESTORE (A0)+
+        bus.Initialize(data, 0x41600000, 4);
+        bus.Initialize(data + 0x28, restoredFpiar, 4);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bus.Initialize(9 * 4, traceHandler, 4);
+        bus.Initialize(traceHandler, 0x4e73, 2);
+        if (faultOnLastRead)
+            bus.Arm(data + frameSize - 4, M68kBusAccessKind.CpuDataRead);
+        using var cpu = Create(bus, M68kCpuModel.M68040, false);
+        cpu.State.A[0] = data;
+        cpu.State.StatusRegister |= 0x4000;
+        cpu.State.M68040Fpu.RestoreStateFrame(M68040FpuFrameKind.Idle);
+        cpu.State.M68040Fpu.Fpiar = 0x12345678;
+
+        cpu.ExecuteInstruction();
+
+        if (faultOnLastRead)
+        {
+            Assert.Equal(2, cpu.State.LastExceptionVector);
+            Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+            uint accessFrame = cpu.State.A[7];
+            Assert.Equal(0x1000u, bus.Peek(accessFrame + 2, 4));
+            Assert.Equal(0x7008u, bus.Peek(accessFrame + 6, 2));
+            Assert.Equal(0x0105u, bus.Peek(accessFrame + 12, 2));
+            Assert.Equal(data + frameSize - 4, bus.Peek(accessFrame + 20, 4));
+            Assert.Equal(data, cpu.State.A[0]);
+            Assert.Equal(M68040FpuFrameKind.Idle, cpu.State.M68040Fpu.StateFrameKind);
+            Assert.Equal(0x12345678u, cpu.State.M68040Fpu.Fpiar);
+            Assert.Single(bus.Rejected);
+            Assert.Equal(24, ReadFrameWords().Count());
+
+            cpu.ExecuteInstruction(); // RTE returns to the faulting instruction.
+            Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+            Assert.Equal(0x4000u, (uint)cpu.State.StatusRegister & 0xc000);
+            bus.Accesses.Clear();
+            cpu.ExecuteInstruction();
+        }
+
+        Assert.Equal(9, cpu.State.LastExceptionVector);
+        Assert.Equal(traceHandler, cpu.State.ProgramCounter);
+        uint traceFrame = cpu.State.A[7];
+        Assert.Equal(0x1002u, bus.Peek(traceFrame + 2, 4));
+        Assert.Equal(0x2024u, bus.Peek(traceFrame + 6, 2));
+        Assert.Equal(0x1000u, bus.Peek(traceFrame + 8, 4));
+        Assert.Equal(data + frameSize, cpu.State.A[0]);
+        Assert.Equal(M68040FpuFrameKind.Busy, cpu.State.M68040Fpu.StateFrameKind);
+        Assert.Equal(restoredFpiar, cpu.State.M68040Fpu.Fpiar);
+        Assert.Equal(Enumerable.Range(0, 25).Select(word => (data + (uint)word * 4, 4)), ReadFrameWords());
+        cpu.ExecuteInstruction(); // RTE returns after the completed FRESTORE.
+        Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+        Assert.Equal(25, ReadFrameWords().Count());
+
+        IEnumerable<(uint Address, int Width)> ReadFrameWords() => bus.Accesses
+            .Where(access => !access.Write && unchecked(access.Address - data) < frameSize)
+            .Select(access => (access.Address, access.Width));
+    }
+
     [Fact]
     public void FrestoreNullHeaderReadsAcrossBothPagesBeforeClearingFpuState()
     {

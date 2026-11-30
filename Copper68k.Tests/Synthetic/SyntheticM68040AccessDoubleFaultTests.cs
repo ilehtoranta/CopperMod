@@ -1127,9 +1127,11 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void WarmFsaveTraceUsesTheInterpreterWhenT0IsSet(bool v2)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void WarmFpuFrameTraceUsesTheInterpreterWhenT0IsSet(bool v2, bool restore)
     {
         const uint root = 0x2000;
         const uint instruction = 0x2002;
@@ -1139,7 +1141,9 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         const uint traceHandler = 0x5000;
         var memory = new FaultBus();
         memory.Initialize(root, 0x72ff, 2); // MOVEQ #-1,D1
-        memory.Initialize(instruction, 0xf320, 2); // FSAVE -(A0)
+        memory.Initialize(instruction, restore ? 0xf358u : 0xf320u, 2); // FRESTORE (A0)+ or FSAVE -(A0)
+        if (restore)
+            memory.Initialize(destination, 0x41600000, 4);
         memory.Initialize(nextPc, 0x60fa, 2); // BRA.S $2000
         memory.Initialize(9 * 4, traceHandler, 4);
         memory.Initialize(traceHandler, 0x4e73, 2);
@@ -1165,19 +1169,19 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Equal(2, cpu.Counters.FallbackInstructions);
         Assert.Equal(0, cpu.Counters.TraceHits);
         Assert.Equal(uint.MaxValue, cpu.State.D[1]);
-        Assert.Equal(destination, cpu.State.A[0]);
+        Assert.Equal(restore ? destination + 100 : destination, cpu.State.A[0]);
         uint frame = cpu.State.A[7];
         Assert.Equal(nextPc, memory.Peek(frame + 2, 4));
         Assert.Equal(0x2024u, memory.Peek(frame + 6, 2));
         Assert.Equal(instruction, memory.Peek(frame + 8, 4));
-        Assert.Equal(25, memory.Accesses.Count(access => access.Write && unchecked(access.Address - destination) < 100));
+        Assert.Equal(25, memory.Accesses.Count(access => access.Write != restore && unchecked(access.Address - destination) < 100));
         Execute(cpu);
         Assert.Equal(nextPc, cpu.State.ProgramCounter);
 
         void PrepareBusyFrame()
         {
             cpu.State.CacheControlRegister = 0x8000;
-            cpu.State.A[0] = destination + 100;
+            cpu.State.A[0] = restore ? destination : destination + 100;
             cpu.State.M68040Fpu.RestoreStateFrame(M68040FpuFrameKind.Busy);
         }
     }

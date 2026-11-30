@@ -3132,7 +3132,7 @@ namespace Copper68k
                 _ = FetchWord();
                 if (!ExecuteFsave(opcode))
                 {
-                    CompleteFpuStore(M68kInstructionTimingKey.FpuSave);
+                    CompleteSerializingFpuInstruction(M68kInstructionTimingKey.FpuSave);
                 }
 
                 return true;
@@ -3144,7 +3144,7 @@ namespace Copper68k
                 _ = FetchWord();
                 if (!ExecuteFrestore(opcode))
                 {
-                    CompleteTiming(M68kInstructionTimingKey.FpuRestore);
+                    CompleteSerializingFpuInstruction(M68kInstructionTimingKey.FpuRestore);
                 }
 
                 return true;
@@ -3177,7 +3177,7 @@ namespace Copper68k
             {
                 if (!ExecuteFmovem(opcode, extension, registersToMemory: true))
                 {
-                    CompleteFpuStore(M68kInstructionTimingKey.FpuMovem);
+                    CompleteSerializingFpuInstruction(M68kInstructionTimingKey.FpuMovem);
                 }
 
                 return true;
@@ -3198,7 +3198,7 @@ namespace Copper68k
                 if (!ExecuteFmoveControl(opcode, extension, toControl: false))
                 {
                     bool wroteMemory = (opcode & 0x38) >= 0x10 && (extension & 0x1c00) != 0;
-                    CompleteFpuStore(M68kInstructionTimingKey.FpuControlMove, wroteMemory);
+                    CompleteSerializingFpuInstruction(M68kInstructionTimingKey.FpuControlMove, wroteMemory);
                 }
 
                 return true;
@@ -3564,12 +3564,12 @@ namespace Copper68k
             CompleteTiming(M68kInstructionTimingKey.Nop);
         }
 
-        private void CompleteFpuStore(M68kInstructionTimingKey timingKey, bool wroteMemory = true)
+        private void CompleteSerializingFpuInstruction(M68kInstructionTimingKey timingKey, bool traceOnFlow = true)
         {
             CompleteTiming(timingKey);
-            // A completed 040 FPU store on these paths serializes the instruction
-            // stream. Deliver T0 at the same boundary as the writeback continuation.
-            if (wroteMemory && _profile.Model == M68kAcceleratorModel.M68040 &&
+            // MC68040UM 8.2.6: serializing FPU instructions trace under T0
+            // only after the transfer and its architectural state changes.
+            if (traceOnFlow && _profile.Model == M68kAcceleratorModel.M68040 &&
                 (State.StatusRegister & 0x4000) != 0)
             {
                 RaiseFormat0Exception(9, State.ProgramCounter, M68kInstructionTimingKey.IllegalInstruction);
