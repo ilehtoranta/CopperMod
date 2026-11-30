@@ -1671,6 +1671,7 @@ namespace Copper68k
         byte? DataCacheMode = null)
     {
         internal const uint TransparentTranslationHit = 0x04; // MC68060 FSLW TTR.
+        internal const uint M68060LockedTransfer = 0x0200_0000; // MC68060 FSLW LK.
         internal uint OperandAddress => SplitOperand?.Address ?? LogicalAddress;
         internal int OperandByteCount => SplitOperand?.ByteCount ?? ByteCount;
         internal bool HasLongwordWriteValue => Write && OperandByteCount == 4 &&

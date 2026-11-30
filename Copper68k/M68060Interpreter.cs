@@ -494,7 +494,7 @@ namespace Copper68k
             bool ma = instruction ? fault.InstructionExtension : misalignedFragment;
             var access = readModifyWrite ? 3u : fault.Write ? 1u : 2u;
             var fslw = fault.FaultReason | (instruction ? 0x8000u : 0u) | (ma ? 0x08000000u : 0u) |
-                (fault.Locked ? 0x02000000u : 0u) |
+                (fault.Locked ? M68040MmuFault.M68060LockedTransfer : 0u) |
                 (access << 23) | (size << 21) | (transfer << 16);
             try
             {

@@ -137,6 +137,7 @@ internal sealed class M68040MmuState
             }
         }
 
+        bool lockedDescriptorUpdate = false;
         // The first write after a read traverses the tables to set M.
         try
         {
@@ -174,9 +175,10 @@ internal sealed class M68040MmuState
                 {
                     // MC68040UM Table 3-1 / MC68060UM Table 4-1. The locked
                     // update re-reads the longword before setting U in memory.
-                    bool reread = !write || (!isM68060 && (writeProtected || (descriptor & modified) != 0));
-                    uint current = reread ? read(descriptorAddress) : descriptor;
+                    lockedDescriptorUpdate = !write || (!isM68060 && (writeProtected || (descriptor & modified) != 0));
+                    uint current = lockedDescriptorUpdate ? read(descriptorAddress) : descriptor;
                     store(descriptorAddress, current | required);
+                    lockedDescriptorUpdate = false;
                     descriptor |= required;
                 }
             }
@@ -195,7 +197,12 @@ internal sealed class M68040MmuState
         }
         catch (Exception ex) when (ex is M68kEmulationException or IndexOutOfRangeException or ArgumentOutOfRangeException)
         {
-            return Fail(address, kind, write, 0x800, out fault, 0x80);
+            // MC68060UM 8.4.4.3 includes locked table search transfers in LK.
+            // Keep the original operation's read/write classification.
+            uint reason = 0x80;
+            if (isM68060 && lockedDescriptorUpdate)
+                reason |= M68040MmuFault.M68060LockedTransfer;
+            return Fail(address, kind, write, 0x800, out fault, reason);
         }
     }
 

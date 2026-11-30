@@ -3326,7 +3326,8 @@ public sealed class M68040M68060AccessErrorTests
         Assert.DoesNotContain(bus.Accesses, a => a.Address == 0x9000 || a.Write && a.Address == descriptor);
         uint frame = cpu.State.A[7];
         Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
-        AssertTableSearchFaultFrame(model, bus, frame, write: false);
+        AssertTableSearchFaultFrame(model, bus, frame, write: false,
+            lockedTableSearch: descriptor == 0x4408);
 
         cpu.ExecuteInstruction(); // RTE
         Assert.Equal(0x1000u, cpu.State.ProgramCounter);
@@ -3429,11 +3430,13 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
-    [InlineData(M68kCpuModel.M68040, false)]
-    [InlineData(M68kCpuModel.M68040, true)]
-    [InlineData(M68kCpuModel.M68060, false)]
-    [InlineData(M68kCpuModel.M68060, true)]
-    public void RejectedDescriptorRereadPreventsOperandRead(M68kCpuModel model, bool indirect)
+    [InlineData(M68kCpuModel.M68040, false, 2)]
+    [InlineData(M68kCpuModel.M68040, true, 2)]
+    [InlineData(M68kCpuModel.M68060, false, 1)]
+    [InlineData(M68kCpuModel.M68060, false, 2)]
+    [InlineData(M68kCpuModel.M68060, true, 1)]
+    [InlineData(M68kCpuModel.M68060, true, 2)]
+    public void RejectedDescriptorReadPreventsOperandRead(M68kCpuModel model, bool indirect, int occurrence)
     {
         const uint original = 0x9001;
         uint descriptor = indirect ? 0x4600u : 0x4408u;
@@ -3447,7 +3450,7 @@ public sealed class M68040M68060AccessErrorTests
         PlaceExceptionDataInTransparentRegion(cpu, bus);
         cpu.State.A[0] = 0x2000;
         cpu.State.D[0] = 0x89abcdef;
-        bus.Arm(descriptor, M68kBusAccessKind.CpuDataRead, occurrence: 2);
+        bus.Arm(descriptor, M68kBusAccessKind.CpuDataRead, occurrence);
 
         cpu.ExecuteInstruction();
 
@@ -3455,12 +3458,15 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal(0x6000u, cpu.State.ProgramCounter);
         Assert.Equal(0x89abcdefu, cpu.State.D[0]);
         Assert.Equal(original, bus.Peek(descriptor, 4));
-        Assert.Equal(new BusAccess(descriptor, 4, false, original, M68kBusAccessKind.CpuDataRead),
-            Assert.Single(bus.Accesses.Where(a => a.Address == descriptor)));
+        BusAccess[] expectedReads = occurrence == 2
+            ? [new BusAccess(descriptor, 4, false, original, M68kBusAccessKind.CpuDataRead)]
+            : [];
+        Assert.Equal(expectedReads, bus.Accesses.Where(a => a.Address == descriptor));
         Assert.DoesNotContain(bus.Accesses, a => a.Address == 0x9000);
         var rejected = Assert.Single(bus.Rejected);
         Assert.Equal((descriptor, 4, M68kBusAccessKind.CpuDataRead), (rejected.Address, rejected.Width, rejected.Kind));
-        AssertTableSearchFaultFrame(model, bus, cpu.State.A[7], write: false);
+        AssertTableSearchFaultFrame(model, bus, cpu.State.A[7], write: false,
+            lockedTableSearch: occurrence == 2);
 
         cpu.ExecuteInstruction(); // RTE
         Assert.Equal(0x1000u, cpu.State.ProgramCounter);
@@ -3649,6 +3655,7 @@ public sealed class M68040M68060AccessErrorTests
         uint status = bus.Peek(frame + 12, 4);
         Assert.Equal(functionCode, (status >> 16) & 7);
         Assert.Equal(0x80u, status & 0x1fff); // TWE
+        Assert.Equal(occurrence == 2 ? 0x02000000u : 0, status & 0x02000000u); // LK
 
         cpu.ExecuteInstruction(); // RTE
         Assert.Equal(0x1000u, cpu.State.ProgramCounter);
@@ -3839,7 +3846,8 @@ public sealed class M68040M68060AccessErrorTests
         bus.Initialize(vectors + 8, 0x6000, 4);
     }
 
-    private static void AssertTableSearchFaultFrame(M68kCpuModel model, FaultBus bus, uint frame, bool write)
+    private static void AssertTableSearchFaultFrame(M68kCpuModel model, FaultBus bus, uint frame, bool write,
+        bool lockedTableSearch = false)
     {
         if (model == M68kCpuModel.M68040)
         {
@@ -3851,7 +3859,8 @@ public sealed class M68040M68060AccessErrorTests
         {
             Assert.Equal(0x4008u, bus.Peek(frame + 6, 2));
             Assert.Equal(0x2000u, bus.Peek(frame + 8, 4));
-            Assert.Equal(write ? 0x00c50080u : 0x01450080u, bus.Peek(frame + 12, 4));
+            uint status = write ? 0x00c50080u : 0x01450080u;
+            Assert.Equal(status | (lockedTableSearch ? 0x02000000u : 0), bus.Peek(frame + 12, 4));
         }
     }
 
