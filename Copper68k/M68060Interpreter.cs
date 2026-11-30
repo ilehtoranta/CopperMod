@@ -392,6 +392,20 @@ namespace Copper68k
             DiscardInstructionPrefetch(); CompleteTiming(M68kInstructionTimingKey.LineFException);
         }
 
+        protected override bool IsRestartableMoveLongWrite(M68040MmuFault fault)
+        {
+            // MC68060UM 5.8: writes bypass the buffer when CACR.ESB is clear
+            // or when the effective data cache mode is cache-inhibited precise.
+            const uint enableStoreBuffer = 0x2000_0000;
+            const uint preciseCacheMode = 2;
+            if (fault.TranslationFault || (State.CacheControlRegister & enableStoreBuffer) == 0)
+                return true;
+
+            var mode = State.M68040Mmu.GetM68060DataCacheMode(fault.LogicalAddress,
+                State.GetFlag(M68kCpuState.Supervisor));
+            return mode is null or preciseCacheMode;
+        }
+
         protected override bool TryExecuteApproximateInstruction(ushort opcode)
         {
             if (!IsLongwordReadModifyWriteInstruction(opcode))

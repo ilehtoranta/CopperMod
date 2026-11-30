@@ -166,6 +166,7 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     [InlineData(false, 0xd098, false)] [InlineData(true, 0xd098, false)] // ADD.L (A0)+,D0
     [InlineData(false, 0xb198, false)] [InlineData(true, 0xb198, false)] // EOR.L D0,(A0)+
     [InlineData(false, 0x2018, false)] [InlineData(true, 0x2018, false)] // MOVE.L (A0)+,D0
+    [InlineData(false, 0x2020, false)] [InlineData(true, 0x2020, false)] // MOVE.L -(A0),D0
     [InlineData(false, 0xb388, false)] // CMPM.L (A0)+,(A1)+, first read
     [InlineData(false, 0xb388, true)] // CMPM.L (A0)+,(A1)+, second read
     [InlineData(false, 0xb188, true)] // CMPM.L (A0)+,(A0)+, second read
@@ -190,6 +191,8 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         cpu.State.StatusRegister = (ushort)(M68kCpuState.ResetStatusRegister | 0x10);
         cpu.State.A[0] = 0x4200;
         cpu.State.A[1] = 0x6200;
+        var originalA0 = opcode == 0x2020 ? 0x4204u : 0x4200u;
+        cpu.State.A[0] = originalA0;
         cpu.State.D[0] = 0x12345678;
         cpu.State.D[1] = 0;
         memory.Initialize(0x4200, 0x01020304, 4);
@@ -213,7 +216,7 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Single(memory.Rejected);
         uint frame = cpu.State.A[7];
         Assert.True(memory.Peek(frame + 6, 2) == 0x7008 && executed == 2 && boundary.Instructions == 2 &&
-                    cpu.State.A[0] == 0x4200u && cpu.State.A[1] == 0x6200u,
+                    cpu.State.A[0] == originalA0 && cpu.State.A[1] == 0x6200u,
             $"frame={memory.Peek(frame + 6, 2):X4} executed={executed} callbacks={boundary.Instructions} A0={cpu.State.A[0]:X8} A1={cpu.State.A[1]:X8}");
         Assert.Equal(uint.MaxValue, cpu.State.D[1]);
         Assert.Equal(0x12345678u, cpu.State.D[0]);
@@ -223,6 +226,16 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Equal(faultAddress, memory.Peek(frame + 20, 4));
         Assert.Equal(secondOperand ? 1 : 0, memory.Accesses.Count(access => !access.Write && access.Address == 0x4200));
         Assert.DoesNotContain(memory.Accesses, access => access.Write && access.Address is 0x4200 or 0x6200);
+
+        if (opcode == 0x2020)
+        {
+            cpu.ExecuteInstruction(); // RTE
+            Assert.Equal(0x2002u, cpu.State.ProgramCounter);
+            cpu.ExecuteInstruction();
+            Assert.Equal(0x2004u, cpu.State.ProgramCounter);
+            Assert.Equal(0x4200u, cpu.State.A[0]);
+            Assert.Equal(0x01020304u, cpu.State.D[0]);
+        }
 
         if (opcode is 0xb388 or 0xb188)
         {
@@ -234,6 +247,66 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
             Assert.Equal(sameRegister ? 0x6200u : 0x6204u, cpu.State.A[1]);
             Assert.Equal(0x14, cpu.State.StatusRegister & 0x1f);
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WarmM68040JitRestartsPostincrementMoveLongAfterDestinationPageFault(bool v2)
+    {
+        const uint stack = 0x4700;
+        const uint value = 0x12345678;
+        var memory = new FaultBus();
+        memory.Initialize(0x2000, 0x22d8, 2); // MOVE.L (A0)+,(A1)+
+        memory.Initialize(0x2002, 0x60fc, 2); // BRA.S $2000
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(Handler, 0x4e73, 2); // RTE
+        memory.Initialize(0x4000, 0x4202, 4);
+        memory.Initialize(0x4200, 0x4402, 4);
+        memory.Initialize(0x4400, 1, 4); // Vector table
+        memory.Initialize(0x4410, 0x4001, 4); // Supervisor stack
+        memory.Initialize(0x4414, 0xb001, 4); // MOVE source
+        memory.Initialize(0x4418, 0xc001, 4); // MOVE destination
+        using var cpu = M68kJitCore.CreateM68040ForTesting(new ImmutableCodeBus(memory), enableV2: v2);
+        cpu.Reset(0x2000, stack);
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.A[0] = 0x5000;
+        cpu.State.A[1] = 0x6000;
+        for (var n = 0; n < 150; n++)
+            cpu.ExecuteInstructions(2, cpu.State.Cycles + 1000, new Boundary());
+        Assert.True(cpu.Counters.TraceHits > 0);
+        Assert.Equal(v2, cpu.Counters.V2TraceHits > 0);
+        cpu.State.ProgramCounter = 0x2000;
+        cpu.State.A[0] = 0x5000;
+        cpu.State.A[1] = 0x6000;
+        memory.Initialize(0xb000, value, 4);
+        memory.Initialize(0x4418, 0, 4);
+        cpu.State.M68040Mmu.SupervisorRootPointer = 0x4000;
+        cpu.State.M68040Mmu.InstructionTransparentTranslation0 = 0xa000;
+        cpu.State.M68040Mmu.TranslationControl = 0x8000;
+        var fallbacks = cpu.Counters.FallbackInstructions;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        Assert.True(cpu.Counters.FallbackInstructions > fallbacks);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
+        Assert.Equal(0x2000u, memory.Peek(frame + 2, 4));
+        Assert.Equal(0x6000u, memory.Peek(frame + 20, 4));
+        Assert.Equal(0x5000u, cpu.State.A[0]);
+        Assert.Equal(0x6000u, cpu.State.A[1]);
+
+        memory.Initialize(0x4418, 0xc001, 4);
+        cpu.State.M68040Mmu.Flush();
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x2000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x2002u, cpu.State.ProgramCounter);
+        Assert.Equal(0x5004u, cpu.State.A[0]);
+        Assert.Equal(0x6004u, cpu.State.A[1]);
+        Assert.Equal(value, memory.Peek(0xc000, 4));
     }
 
     [Fact]

@@ -4600,6 +4600,19 @@ namespace Copper68k
                 throw new UnsupportedM68kTimingException(0, State.ProgramCounter, _profile);
             }
 
+            if ((opcode & 0xf000) == 0x2000 &&
+                _profile.Model is M68kAcceleratorModel.M68040 or M68kAcceleratorModel.M68060 &&
+                HasLongMoveAddressUpdate(opcode))
+            {
+                ExecuteLongMoveWithAddressRetry(opcode);
+                return;
+            }
+
+            ExecuteDecodedInstruction(opcode);
+        }
+
+        private void ExecuteDecodedInstruction(ushort opcode)
+        {
             if (TryExecuteM68040MovemContinuation(opcode)) return;
             if (TryExecuteModule(opcode) || TryExecuteExtendedSystem(opcode) || TryExecutePackUnpack(opcode)) return;
 

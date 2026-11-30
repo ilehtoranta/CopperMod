@@ -150,6 +150,22 @@ internal sealed class M68040MmuState
 
     private static bool Fail(uint address, M68kBusAccessKind kind, bool write, uint status, out M68040MmuFault fault, uint reason = 0x100)
     { fault = new(address, kind, write, status, FaultReason: reason); return false; }
+    internal uint? GetM68060DataCacheMode(uint address, bool supervisor)
+    {
+        if (TryTransparent(address, M68kBusAccessKind.CpuDataWrite, supervisor, out var attributes))
+            return (attributes >> 5) & 3;
+        if (!Enabled)
+            return (_tc >> 8) & 3; // TCR.DCO for an untranslated data access.
+
+        // A completed page translation installed this data ATC entry. Fault
+        // delivery must not repeat the table walk or its bus accesses.
+        var mask = OffsetMask;
+        var page = address & ~mask;
+        var key = ((ulong)page << 2) | (supervisor ? 1ul : 0ul);
+        ref var entry = ref _atc[(page >> (mask == 0xFFF ? 12 : 13)) & 63];
+        return entry.Valid && entry.Key == key ? (entry.Descriptor >> 5) & 3 : null;
+    }
+
     internal bool TryTransparent(uint address, M68kBusAccessKind kind, bool supervisor, out uint attributes)
     {
         var instruction = kind == M68kBusAccessKind.CpuInstructionFetch;

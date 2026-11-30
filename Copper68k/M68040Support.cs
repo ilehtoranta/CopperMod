@@ -2654,8 +2654,7 @@ namespace Copper68k
                 State.ExceptionSequence == ExecutionBoundaryExceptionSequence &&
                 State.LastInstructionProgramCounter == ExecutionBoundaryProgramCounter)
                 fault = fault with { StackedProgramCounter = State.ProgramCounter };
-            else if (executingInstruction && (_profile.Model == M68kAcceleratorModel.M68040 || !State.M68040Mmu.Enabled) &&
-                TryCompleteFaultedIntegerWrite(fault))
+            else if (executingInstruction && TryCompleteFaultedIntegerWrite(fault))
                 fault = fault with { StackedProgramCounter = State.ProgramCounter, CompletedNormalWrite = true };
             else if (fault.CompletedMovesWrite &&
                 fault.Write && fault.WriteValue.HasValue && fault.AccessKind == M68kBusAccessKind.CpuDataWrite &&
@@ -2731,6 +2730,9 @@ namespace Copper68k
             var width = fault.OperandByteCount;
             if (move)
             {
+                if (_profile.Model == M68kAcceleratorModel.M68060 &&
+                    (width == 4 ? IsRestartableMoveLongWrite(fault) : State.M68040Mmu.Enabled))
+                    return false;
                 var sourceMode = (opcode >> 3) & 7;
                 if (width != (top == 1 ? 1 : top == 3 ? 2 : 4) ||
                     top == 1 && sourceMode == 1 || sourceMode == 7 && (opcode & 7) > 4)

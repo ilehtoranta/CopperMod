@@ -1886,6 +1886,182 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(M68kCpuModel.M68040, false, false, true,  false)]
+    [InlineData(M68kCpuModel.M68040, true,  false, true,  false)]
+    [InlineData(M68kCpuModel.M68040, false, true,  true,  false)]
+    [InlineData(M68kCpuModel.M68040, true,  true,  true,  false)]
+    [InlineData(M68kCpuModel.M68040, false, false, true,  true)]
+    [InlineData(M68kCpuModel.M68060, false, false, true,  false)]
+    [InlineData(M68kCpuModel.M68060, true,  true,  true,  false)]
+    [InlineData(M68kCpuModel.M68060, false, false, false, false)]
+    [InlineData(M68kCpuModel.M68060, true,  false, false, false)]
+    [InlineData(M68kCpuModel.M68060, false, true,  false, false)]
+    [InlineData(M68kCpuModel.M68060, true,  true,  false, false)]
+    [InlineData(M68kCpuModel.M68060, false, false, false, true)]
+    public void MoveLongDestinationFaultRestartsWithOriginalAddressRegisters(M68kCpuModel model,
+        bool predecrement, bool sameRegister, bool translationFault, bool split)
+    {
+        const ushort initialStatus = M68kCpuState.Supervisor | M68kCpuState.Extend | M68kCpuState.Negative;
+        const uint value = 0x76543210;
+        uint source = sameRegister && !predecrement ? 0x2ffcu : 0x2000u;
+        uint destination = split ? 0x2ffeu : sameRegister && predecrement ? source : 0x3000u;
+        uint faultAddress = split ? 0x3000u : destination;
+        uint originalA1 = predecrement ? destination + 4 : destination;
+        ushort opcode = (ushort)((predecrement ? 0x2118 : 0x20d8) | (sameRegister ? 0 : 0x0200));
+        var bus = NewBus(opcode, 0x4e71); // MOVE.L (A0)+,(An)+ or (A0)+,-(An)
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bus.Initialize(0x4408, 0x9041, 4); // Cache-inhibited precise on the 060.
+        bus.Initialize(0x440c, 0xb041, 4);
+        bus.Initialize(Physical(source), value, 4);
+        var descriptor = faultAddress < 0x3000 ? 0x4408u : 0x440cu;
+        var page = faultAddress < 0x3000 ? 0x9041u : 0xb041u;
+        if (translationFault)
+            bus.Initialize(descriptor, source == destination ? page | 4 : 0u, 4);
+        else
+            bus.Arm(Physical(faultAddress), M68kBusAccessKind.CpuDataWrite);
+
+        using var cpu = Create(bus, model, true);
+        cpu.State.StatusRegister = initialStatus;
+        cpu.State.A[0] = source;
+        cpu.State.A[1] = originalA1;
+        cpu.ExecuteInstruction();
+
+        if (translationFault)
+            Assert.Empty(bus.Rejected);
+        else
+        {
+            var rejected = Assert.Single(bus.Rejected);
+            Assert.Equal((Physical(faultAddress), split ? 2 : 4, M68kBusAccessKind.CpuDataWrite),
+                (rejected.Address, rejected.Width, rejected.Kind));
+        }
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        uint frame = cpu.State.A[7];
+        bool is040 = model == M68kCpuModel.M68040;
+        Assert.Equal((uint)initialStatus, bus.Peek(frame, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(is040 ? 0x7008u : 0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(destination, bus.Peek(frame + (is040 ? 20u : 8u), 4));
+        Assert.Equal(source, cpu.State.A[0]);
+        Assert.Equal(originalA1, cpu.State.A[1]);
+        Assert.Equal(1, SourceReads());
+
+        if (translationFault)
+        {
+            bus.Initialize(descriptor, page, 4);
+            cpu.State.M68040Mmu.Flush();
+        }
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+        uint finalDestination = predecrement ? destination : destination + 4;
+        Assert.Equal(sameRegister ? finalDestination : source + 4, cpu.State.A[0]);
+        Assert.Equal(sameRegister ? originalA1 : finalDestination, cpu.State.A[1]);
+        Assert.Equal(M68kCpuState.Supervisor | M68kCpuState.Extend, cpu.State.StatusRegister);
+        Assert.Equal(2, SourceReads());
+        uint copied = split
+            ? (bus.Peek(Physical(destination), 2) << 16) | bus.Peek(Physical(faultAddress), 2)
+            : bus.Peek(Physical(destination), 4);
+        Assert.Equal(value, copied);
+
+        int SourceReads() => bus.Accesses.Count(a =>
+            a.Address == Physical(source) && a.Width == 4 && a.Kind == M68kBusAccessKind.CpuDataRead);
+
+        static uint Physical(uint logical) => logical + (logical < 0x3000 ? 0x7000u : 0x8000u);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)] // ESB clear at reset, no paging.
+    [InlineData(true,  false, false)] // ESB set, TCR.DCO selects precise.
+    [InlineData(true,  true,  false)] // ESB set, DTT selects precise.
+    [InlineData(true,  false, true)]  // ESB set, destination PTE selects precise.
+    public void Mc68060MoveLongPreciseWriteRestartsIndependentlyOfPaging(
+        bool enableStoreBuffer, bool transparent, bool paged)
+    {
+        const uint value = 0x12345678;
+        var bus = NewBus(0x22d8, 0x4e71); // MOVE.L (A0)+,(A1)+
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        using var cpu = Create(bus, M68kCpuModel.M68060, paged);
+        cpu.State.A[0] = 0x2000;
+        cpu.State.A[1] = 0x3000;
+        uint physicalSource = paged ? 0x9000u : 0x2000u;
+        uint physicalDestination = paged ? 0xb000u : 0x3000u;
+        bus.Initialize(physicalSource, value, 4);
+        if (enableStoreBuffer)
+        {
+            cpu.State.CacheControlRegister = 0x20000000;
+            if (transparent)
+                cpu.State.M68040Mmu.DataTransparentTranslation0 = 0xa040;
+            else if (paged)
+                bus.Initialize(0x440c, 0xb041, 4);
+            else
+                cpu.State.M68040Mmu.TranslationControl = 0x0200;
+        }
+        bus.Arm(physicalDestination, M68kBusAccessKind.CpuDataWrite);
+
+        cpu.ExecuteInstruction();
+
+        Assert.Single(bus.Rejected);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x3000u, bus.Peek(frame + 8, 4));
+        Assert.Equal(0x00c50010u | (transparent ? 4u : 0u), bus.Peek(frame + 12, 4));
+        Assert.Equal(0x2000u, cpu.State.A[0]);
+        Assert.Equal(0x3000u, cpu.State.A[1]);
+
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+        Assert.Equal(0x2004u, cpu.State.A[0]);
+        Assert.Equal(0x3004u, cpu.State.A[1]);
+        Assert.Equal(value, bus.Peek(physicalDestination, 4));
+    }
+
+    [Theory]
+    [InlineData(M68kCpuModel.M68040, false)]
+    [InlineData(M68kCpuModel.M68040, true)]
+    [InlineData(M68kCpuModel.M68060, false)]
+    [InlineData(M68kCpuModel.M68060, true)]
+    public void MoveLongReadFaultRestartsPredecrementSourceOrIndirectDestination(M68kCpuModel model, bool indirect)
+    {
+        const uint value = 0x76543210;
+        var bus = indirect
+            ? NewBus(0x2398, 0x0151) // MOVE.L (A0)+,([A1])
+            : NewBus(0x2020, 0x4e71); // MOVE.L -(A0),D0
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bus.Initialize(0x9000, value, 4);
+        bus.Initialize(0xb000, 0x2100, 4);
+        bus.Arm(indirect ? 0xb000u : 0x9000u, M68kBusAccessKind.CpuDataRead);
+        using var cpu = Create(bus, model, true);
+        uint originalA0 = indirect ? 0x2000u : 0x2004u;
+        cpu.State.A[0] = originalA0;
+        cpu.State.A[1] = 0x3000;
+        cpu.State.D[0] = 0x11223344;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Single(bus.Rejected);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(originalA0, cpu.State.A[0]);
+        Assert.Equal(0x11223344u, cpu.State.D[0]);
+
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(indirect ? 0x1004u : 0x1002u, cpu.State.ProgramCounter);
+        Assert.Equal(indirect ? 0x2004u : 0x2000u, cpu.State.A[0]);
+        Assert.Equal(0x3000u, cpu.State.A[1]);
+        Assert.Equal(value, indirect ? bus.Peek(0x9100, 4) : cpu.State.D[0]);
+    }
+
+    [Theory]
     [InlineData(false, false, 0x09c50020u)]
     [InlineData(true,  false, 0x09c50010u)]
     [InlineData(false, true,  0x09c50400u)]

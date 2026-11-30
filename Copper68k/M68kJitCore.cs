@@ -4433,7 +4433,7 @@ namespace Copper68k
                 pinM68000Registers ? loadAddressRegisters : 0,
                 pinM68000Registers ? dirtyDataRegisters : 0,
                 pinM68000Registers ? dirtyAddressRegisters : 0,
-                deferOperandReadPostincrement: reportM68040TransferFaults);
+                deferOperandReadAddressUpdates: reportM68040TransferFaults);
 
             for (var i = 0; i < instructions.Length; i++)
             {
@@ -6559,7 +6559,7 @@ namespace Copper68k
                 dirtyDataRegisters,
                 dirtyAddressRegisters);
             context.SetM68020BriefIndexedAddressing(useM68020BriefIndexedAddressing);
-            context.DeferOperandReadPostincrement = useM68020BriefIndexedAddressing;
+            context.DeferOperandReadAddressUpdates = useM68020BriefIndexedAddressing;
             context.SetM68040TranslationChecks(m68040TranslationChecksEnabled);
             context.SetDeferredM68000CycleFloor(deferM68000CycleFloor);
             if (preserveM68000Pipeline)
@@ -6712,7 +6712,7 @@ namespace Copper68k
             context.SetM68000MemoryHelpers(useM68000MemoryHelpers);
             context.SetM68040DirectRamEnabled(m68040DirectRamEnabled);
             context.ReportM68040MemoryFaults = !useM68000MemoryHelpers;
-            context.DeferOperandReadPostincrement = !useM68000MemoryHelpers;
+            context.DeferOperandReadAddressUpdates = !useM68000MemoryHelpers;
             context.GuardCodeWrites = guardCodeWrites;
             context.SetFpuExceptionRegisterWriteback(dirtyDataRegisters, dirtyAddressRegisters);
             context.EmitLoadState(root, returnZero, loadDataRegisters, loadAddressRegisters);
@@ -9002,15 +9002,27 @@ namespace Copper68k
             ILGenerator il, V2EmitContext context, M68kDecodedEa ea, M68kOperandSize size)
         {
             var address = il.DeclareLocal(typeof(uint));
-            bool deferPostincrement = context.DeferOperandReadPostincrement && ea.Kind == M68kJitEaKind.AddressPostincrement;
-            if (deferPostincrement)
+            bool deferPostincrement = context.DeferOperandReadAddressUpdates && ea.Kind == M68kJitEaKind.AddressPostincrement;
+            bool deferPredecrement = context.DeferOperandReadAddressUpdates &&
+                ea.Kind == M68kJitEaKind.AddressPredecrement && size == M68kOperandSize.Long;
+            if (deferPostincrement || deferPredecrement)
+            {
                 context.EmitLoadAddressRegister(ea.Register);
+                if (deferPredecrement)
+                {
+                    EmitLoadUIntConstant(il, AddressIncrement(ea.Register, size));
+                    il.Emit(OpCodes.Sub);
+                }
+            }
             else
                 EmitV2ResolveMemoryReadAddress(il, context, ea, size);
+
             il.Emit(OpCodes.Stloc, address);
             EmitV2ReadMemoryValueFromAddress(il, context, address, size);
             if (deferPostincrement)
                 EmitV2CommitPostincrement(il, context, ea, size, address);
+            else if (deferPredecrement)
+                context.EmitStoreAddressRegister(ea.Register, address);
             return address;
         }
 
@@ -14102,11 +14114,16 @@ namespace Copper68k
 
         private uint ReadMemoryEa(M68kDecodedEa ea, M68kOperandSize size, out uint address)
         {
-            bool deferPostincrement = _cpuModel == M68kJitCpuModel.M68040 && ea.Kind == M68kJitEaKind.AddressPostincrement;
-            address = ResolveEaAddress(ea, size, applySideEffects: !deferPostincrement);
+            bool deferAddressUpdate = _cpuModel == M68kJitCpuModel.M68040 &&
+                (ea.Kind == M68kJitEaKind.AddressPostincrement ||
+                 ea.Kind == M68kJitEaKind.AddressPredecrement && size == M68kOperandSize.Long);
+            address = ResolveEaAddress(ea, size, applySideEffects: !deferAddressUpdate);
+            if (deferAddressUpdate && ea.Kind == M68kJitEaKind.AddressPredecrement)
+                address = unchecked(address - AddressIncrement(ea.Register, size));
             var value = ReadMemoryValue(address, size);
-            if (deferPostincrement)
-                SetAddressRegister(ea.Register, unchecked(address + AddressIncrement(ea.Register, size)));
+            if (deferAddressUpdate)
+                SetAddressRegister(ea.Register, ea.Kind == M68kJitEaKind.AddressPostincrement
+                    ? unchecked(address + AddressIncrement(ea.Register, size)) : address);
             return value;
         }
 
@@ -16912,7 +16929,7 @@ namespace Copper68k
 
             public bool M68040TranslationChecksEnabled { get; private set; }
             public bool ReportM68040MemoryFaults { get; set; }
-            public bool DeferOperandReadPostincrement { get; set; }
+            public bool DeferOperandReadAddressUpdates { get; set; }
 
             public bool M68040DirectRamEnabled { get; private set; }
 

@@ -8,6 +8,37 @@ internal partial class M68kAdvancedTimingInterpreter
     private uint CalculateIndexedOperandAddress(int register, ushort extension, ushort opcode)
         => CalculateIndexedOperandAddress(State.A[register], extension, opcode);
 
+    private static bool HasLongMoveAddressUpdate(ushort opcode)
+        => ((opcode >> 3) & 7) is 3 or 4 || ((opcode >> 6) & 7) is 3 or 4;
+
+    private void ExecuteLongMoveWithAddressRetry(ushort opcode)
+    {
+        var sourceRegister = opcode & 7;
+        var destinationRegister = (opcode >> 9) & 7;
+        var sourceAddress = State.A[sourceRegister];
+        var destinationAddress = State.A[destinationRegister];
+        var status = State.StatusRegister;
+        try
+        {
+            ExecuteDecodedInstruction(opcode);
+        }
+        catch (M68040MmuFaultException ex) when (State.ExceptionSequence == ExecutionBoundaryExceptionSequence &&
+            (ex.Fault.AccessKind == M68kBusAccessKind.CpuDataRead ||
+             ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite && IsRestartableMoveLongWrite(ex.Fault)))
+        {
+            // The exception frame restarts the MOVE. The source update may
+            // already have been used to calculate the destination address.
+            if (((opcode >> 3) & 7) is 3 or 4)
+                WriteGeneralRegister(true, sourceRegister, sourceAddress);
+            if (((opcode >> 6) & 7) is 3 or 4)
+                WriteGeneralRegister(true, destinationRegister, destinationAddress);
+            State.StatusRegister = status;
+            throw;
+        }
+    }
+
+    protected virtual bool IsRestartableMoveLongWrite(M68040MmuFault fault) => fault.TranslationFault;
+
     // Enter only when the existing dispatch declined before beginning execution.
     // Never catch a partially executed operand route and retry it here.
     private bool TryExecuteGeneralMove(ushort opcode)
