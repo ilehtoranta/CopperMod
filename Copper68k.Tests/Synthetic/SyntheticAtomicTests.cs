@@ -92,9 +92,16 @@ public sealed class SyntheticAtomicTests(ITestOutputHelper output)
             var equal = fixture.Value == actualCompare;
             if (equal) fixture.Write(expected.D[updateReg]);
             else expected.D[compareReg] = (expected.D[compareReg] & ~MoveSpecification.Mask(width)) | fixture.Value;
-            expected.OperandAccessAddresses.Add(machine.Model.Physical(fixture.Address));
-            expected.ExpectedOperandTransfers = [(false, width)];
-            if (equal || machine.Model.Id is "68040" or "68060") expected.ExpectedOperandTransfers.Add((true, width));
+            // MC68040UM 7.3: an unaligned longword uses two aligned words
+            // or byte/word/byte transfers in ascending address order.
+            int[] transferWidths = machine.Model.Id == "68040" && width == 4
+                ? (fixture.Address & 3) switch { 0 => [4], 2 => [2, 2], _ => [1, 2, 1] }
+                : [width];
+            for (int offset = 0; offset < width; offset++)
+                expected.OperandAccessAddresses.Add(machine.Model.Physical(unchecked(fixture.Address + (uint)offset)));
+            expected.ExpectedOperandTransfers = transferWidths.Select(bytes => (false, bytes)).ToList();
+            if (equal || machine.Model.Id is "68040" or "68060")
+                expected.ExpectedOperandTransfers.AddRange(transferWidths.Select(bytes => (true, bytes)));
         }
         SyntheticExecution.Run(machine, expected, report, $"{machine.Model.Id}/CAS/{width}/{form.Id}/Dc{compareReg}/Du{updateReg}/{index?.Id ?? "brief"}/super={supervisor}/op={opcode:X4}/memory={memory:X8}/compare={compare:X8}/ccr={ccr:X2}/address={fixture.Address:X8}");
     }

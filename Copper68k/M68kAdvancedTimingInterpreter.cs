@@ -14915,6 +14915,7 @@ namespace Copper68k
                 return;
             }
             var updateRegister = (extension >> 6) & 7;
+            _timedBus.ValidateLockedReadPages(address, size);
             var destination = ReadAtomicOperand(address, size);
             if (mode == 3) WriteGeneralRegister(true, reg, unchecked(address + M68kIntegerSemantics.AddressIncrement(reg, size)));
             var compare = State.D[compareRegister] & M68kCpuState.Mask(size);
@@ -14948,6 +14949,7 @@ namespace Copper68k
             {
                 // The 040 terminates a failed locked access by writing back
                 // the second value read, which is destination 1.
+                _timedBus.ValidateLockedReadPages(address2, size, address1);
                 destination2 = ReadAtomicOperand(address2, size);
                 destination1 = ReadAtomicOperand(address1, size);
             }

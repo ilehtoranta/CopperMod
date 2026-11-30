@@ -1975,6 +1975,24 @@ namespace Copper68k
             return value;
         }
 
+        internal void ValidateLockedReadPages(uint first, M68kOperandSize size, uint? second = null)
+        {
+            if (_m68040LogicalBus is not { IsM68040: true } logicalBus)
+                return;
+
+            var start = GetBusRequestMachineCycle();
+            var cycle = start;
+            try
+            {
+                logicalBus.ValidateLockedReadPages(first, (uint)size, second, ref cycle);
+            }
+            finally
+            {
+                if (cycle > start)
+                    _timing.CompleteBlockingBusAccess(cycle);
+            }
+        }
+
         internal uint ReadLockedOperand(uint address, M68kOperandSize size)
         {
             var cycle = GetBusRequestMachineCycle();

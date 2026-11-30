@@ -1900,6 +1900,55 @@ namespace Copper68k
             _physicalBus.WriteLong(TranslateTimed(address, accessKind, true, 4, ref cycle, value), value, ref cycle, accessKind);
         }
 
+        internal void ValidateLockedReadPages(uint first, uint bytes, uint? second, ref long cycle)
+        {
+            if (_mmu.DirectIdentityAccessEnabled || (!second.HasValue && !CrossesPage(first, bytes)))
+                return;
+
+            // MC68040UM 8.4.6: all pages of a locked operation must be
+            // write-enabled before any operand bus read. Physical faults still
+            // arrive at the actual transfer in bus order.
+            _translationCycle = cycle;
+            _timedTranslation = true;
+            try
+            {
+                ValidateLockedOperandPages(first, bytes);
+                if (second is uint address)
+                    ValidateLockedOperandPages(address, bytes);
+            }
+            finally
+            {
+                cycle = _translationCycle;
+                _timedTranslation = false;
+            }
+        }
+
+        private void ValidateLockedOperandPages(uint address, uint bytes)
+        {
+            ValidateLockedPage(address, (int)bytes);
+            if (!CrossesPage(address, bytes))
+                return;
+
+            uint firstPageBytes = _mmu.OffsetMask - (address & _mmu.OffsetMask) + 1;
+            try
+            {
+                ValidateLockedPage(unchecked(address + firstPageBytes), (int)(bytes - firstPageBytes));
+            }
+            catch (M68040MmuFaultException ex)
+            {
+                throw WithSplitOperand(ex, address, (int)bytes, null);
+            }
+        }
+
+        private void ValidateLockedPage(uint address, int bytes)
+        {
+            const M68kBusAccessKind kind = M68kBusAccessKind.CpuDataRead;
+            bool supervisor = (_state.StatusRegister & M68kCpuState.Supervisor) != 0;
+            if (!_mmu.TryTranslate(address, kind, write: true, supervisor,
+                _readPhysicalLong, out _, out var fault, _writePhysicalLong))
+                throw new M68040MmuFaultException(fault with { ByteCount = bytes, TranslationFault = true, Locked = true });
+        }
+
         internal uint ReadLockedOperand(uint address, M68kOperandSize size, ref long cycle)
         {
             const M68kBusAccessKind kind = M68kBusAccessKind.CpuDataRead;

@@ -2949,6 +2949,62 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(false, 0u)]
+    [InlineData(false, 0xb005u)]
+    [InlineData(true, 0u)]
+    [InlineData(true, 0x9005u)]
+    public void Mc68040LockedLongChecksEveryPageBeforeReadingAnOperand(bool cas2, uint deniedPage)
+    {
+        var bus = cas2
+            ? NewBus(0x0efc, 0x8080) // CAS2.L D0:D1,D2:D3,(A0):(A1)
+            : NewBus(0x0ed0, 0x0080); // CAS.L D0,D2,(A0)
+        if (cas2)
+            bus.Initialize(0x1004, 0x90c1, 2);
+        uint descriptorAddress = cas2 ? 0x4408u : 0x440cu;
+        bus.Initialize(descriptorAddress, deniedPage, 4);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bus.Initialize(0x9000, 0x10203040, 4);
+        bus.Initialize(0x9ffc, 0x76543210, 4);
+        bus.Initialize(0xb000, 0x12345678, 4);
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.A[0] = cas2 ? 0x2000u : 0x2ffeu;
+        cpu.State.A[1] = 0x3000u;
+        cpu.State.D[0] = cas2 ? 0x10203040u : 0x32101234u;
+        cpu.State.D[1] = 0x12345678;
+        cpu.State.D[2] = 0x89abcdef;
+        cpu.State.D[3] = 0x76543210;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(cas2 ? 0x0605u : 0x0e05u, bus.Peek(frame + 12, 2));
+        Assert.Equal(cpu.State.A[0], bus.Peek(frame + 20, 4));
+        Assert.DoesNotContain(bus.Accesses, a => a.Address is >= 0x9000 and < 0xc000);
+
+        bus.Initialize(descriptorAddress, cas2 ? 0x9001u : 0xb001u, 4);
+        cpu.State.M68040Mmu.Flush();
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(cas2 ? 0x1006u : 0x1004u, cpu.State.ProgramCounter);
+
+        var operandWrites = bus.Accesses.Where(a => a.Write && a.Address is >= 0x9000 and < 0xc000);
+        if (cas2)
+        {
+            Assert.Equal(new[] { (0xb000u, 4, 0x76543210u), (0x9000u, 4, 0x89abcdefu) },
+                operandWrites.Select(a => (a.Address, a.Width, a.Value)));
+        }
+        else
+        {
+            Assert.Equal(0x89abu, bus.Peek(0x9ffe, 2));
+            Assert.Equal(0xcdefu, bus.Peek(0xb000, 2));
+        }
+    }
+
+    [Theory]
     [InlineData(1)]
     [InlineData(2)]
     public void Mc68040LockedCasLongUsesAlignedBusTransfers(int lane)
@@ -2976,26 +3032,6 @@ public sealed class M68040M68060AccessErrorTests
             .Concat(transfers.Select(t => (t.Address, t.Width, true))),
             bus.Accesses.Where(a => unchecked(a.Address - physical) < 4)
                 .Select(a => (a.Address, a.Width, a.Write)));
-    }
-
-    [Fact]
-    public void Cas2LongChecksBothOperandsInReadOrder()
-    {
-        var bus = NewBus(0x0efc, 0x8080); // CAS2.L D0:D1,D2:D3,(A0):(A1)
-        bus.Initialize(0x1004, 0x90c14e71, 4);
-        bus.Initialize(0x4408, 0x9005, 4);
-        using var cpu = Create(bus, M68kCpuModel.M68040, true);
-        cpu.State.A[0] = 0x2000;
-        cpu.State.A[1] = 0x3000;
-
-        cpu.ExecuteInstruction();
-
-        Assert.Equal(2, cpu.State.LastExceptionVector);
-        uint frame = cpu.State.A[7];
-        Assert.Equal(0x0605u, bus.Peek(frame + 12, 2));
-        Assert.Equal(0x2000u, bus.Peek(frame + 20, 4));
-        Assert.Single(bus.Accesses, a => !a.Write && a.Address == 0xb000);
-        Assert.DoesNotContain(bus.Accesses, a => a.Address == 0x9000 || (a.Write && a.Address == 0xb000));
     }
 
     [Theory]
