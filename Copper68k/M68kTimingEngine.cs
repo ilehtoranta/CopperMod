@@ -1975,6 +1975,15 @@ namespace Copper68k
             return value;
         }
 
+        internal uint ReadLockedOperand(uint address, M68kOperandSize size)
+        {
+            var cycle = GetBusRequestMachineCycle();
+            var value = _m68040LogicalBus!.ReadLockedOperand(address, size, ref cycle);
+            AddProfileWaitStates(address, (M68020BusWidth)size, ref cycle);
+            _timing.CompleteBlockingBusAccess(cycle);
+            return value;
+        }
+
         // MOVES must reach the selected space even when ordinary RAM has a fast path.
         internal uint TransferMoves(uint address, M68kOperandSize size, byte fc, bool write, uint value)
         {

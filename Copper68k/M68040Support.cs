@@ -1631,11 +1631,13 @@ namespace Copper68k
         byte? MovesFunctionCode = null,
         bool CompletedMovesWrite = false,
         M68040Move16Line? CompletedMove16Line = null,
-        uint FaultReason = 0x400,
+        uint FaultReason = 0,
         bool TranslationFault = false,
         bool MisalignedPageFault = false,
-        (uint Address, int ByteCount)? SplitOperand = null)
+        (uint Address, int ByteCount)? SplitOperand = null,
+        bool Locked = false)
     {
+        internal uint OperandAddress => SplitOperand?.Address ?? LogicalAddress;
         internal int OperandByteCount => SplitOperand?.ByteCount ?? ByteCount;
     }
 
@@ -1792,8 +1794,24 @@ namespace Copper68k
             _physicalBus.WriteLong(TranslateTimed(address, accessKind, true, 4, ref cycle, value), value, ref cycle, accessKind);
         }
 
+        internal uint ReadLockedOperand(uint address, M68kOperandSize size, ref long cycle)
+        {
+            const M68kBusAccessKind kind = M68kBusAccessKind.CpuDataRead;
+            if (CrossesPage(address, (uint)size))
+                return TransferSplitOperand(address, (int)size, kind, false, 0, ref cycle, lockedRead: true);
+
+            // The MMU checks the read half of a locked sequence as a write.
+            uint physical = TranslateTimedSlow(address, kind, false, (int)size, ref cycle, null, lockedRead: true);
+            return size switch
+            {
+                M68kOperandSize.Byte => _physicalBus.ReadByte(physical, ref cycle, kind),
+                M68kOperandSize.Word => _physicalBus.ReadWord(physical, ref cycle, kind),
+                _ => _physicalBus.ReadLong(physical, ref cycle, kind)
+            };
+        }
+
         private uint TransferSplitOperand(uint address, int byteCount, M68kBusAccessKind kind,
-            bool write, uint value, ref long cycle, byte? movesFunctionCode = null)
+            bool write, uint value, ref long cycle, byte? movesFunctionCode = null, bool lockedRead = false)
         {
             int firstPageBytes = (int)(_mmu.OffsetMask - (address & _mmu.OffsetMask) + 1);
             int secondPageBytes = byteCount - firstPageBytes;
@@ -1803,11 +1821,11 @@ namespace Copper68k
                 // MC68040UM 4.1: the first page's partial access repeats
                 // even for serialized pages.
                 if (_repeatFirstPageAccess)
-                    TransferPageFragment(address, firstPageBytes, kind, write, value >> shift, ref cycle, movesFunctionCode);
+                    TransferPageFragment(address, firstPageBytes, kind, write, value >> shift, ref cycle, movesFunctionCode, lockedRead);
                 uint high = TransferPageFragment(address, firstPageBytes, kind, write,
-                    value >> shift, ref cycle, movesFunctionCode);
+                    value >> shift, ref cycle, movesFunctionCode, lockedRead);
                 uint low = TransferPageFragment(unchecked(address + (uint)firstPageBytes), secondPageBytes,
-                    kind, write, value, ref cycle, movesFunctionCode);
+                    kind, write, value, ref cycle, movesFunctionCode, lockedRead);
                 return (high << shift) | low;
             }
             catch (M68040MmuFaultException ex)
@@ -1817,7 +1835,7 @@ namespace Copper68k
         }
 
         private uint TransferPageFragment(uint address, int bytes, M68kBusAccessKind kind,
-            bool write, uint value, ref long cycle, byte? movesFunctionCode)
+            bool write, uint value, ref long cycle, byte? movesFunctionCode, bool lockedRead)
         {
             uint result = 0;
             while (bytes > 0)
@@ -1830,6 +1848,8 @@ namespace Copper68k
                 if (movesFunctionCode is byte fc)
                     read = TransferMoves(address, word ? M68kOperandSize.Word : M68kOperandSize.Byte,
                         fc, write, word ? (ushort)part : (byte)part, ref cycle);
+                else if (lockedRead)
+                    read = ReadLockedOperand(address, word ? M68kOperandSize.Word : M68kOperandSize.Byte, ref cycle);
                 else if (!write)
                     read = word ? ReadWord(address, ref cycle, kind) : ReadByte(address, ref cycle, kind);
                 else if (word)
@@ -1890,10 +1910,11 @@ namespace Copper68k
                 ? address
                 : TranslateTimedSlow(address, kind, write, bytes, ref cycle, writeValue);
 
-        private uint TranslateTimedSlow(uint address, M68kBusAccessKind kind, bool write, int bytes, ref long cycle, uint? writeValue)
+        private uint TranslateTimedSlow(uint address, M68kBusAccessKind kind, bool write, int bytes, ref long cycle,
+            uint? writeValue, bool lockedRead = false)
         {
             _translationCycle = cycle; _timedTranslation = true;
-            try { return Translate(address, kind, write, bytes, writeValue); }
+            try { return Translate(address, kind, write, bytes, writeValue, lockedRead); }
             finally { cycle = _translationCycle; _timedTranslation = false; }
         }
 
@@ -2036,7 +2057,8 @@ namespace Copper68k
 
         [HotPath]
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private uint Translate(uint address, M68kBusAccessKind accessKind, bool write, int byteCount, uint? writeValue = null)
+        private uint Translate(uint address, M68kBusAccessKind accessKind, bool write, int byteCount,
+            uint? writeValue = null, bool lockedRead = false)
         {
             var mmu = _mmu;
             if (mmu.BypassTranslation)
@@ -2053,7 +2075,7 @@ namespace Copper68k
                     : AcceptPhysicalAddress(address, byteCount, accessKind, write, writeValue);
             }
 
-            return TranslateEnabled(address, accessKind, write, byteCount);
+            return TranslateEnabled(address, accessKind, write, byteCount, writeValue, lockedRead);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2073,7 +2095,8 @@ namespace Copper68k
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private uint TranslateEnabled(uint address, M68kBusAccessKind accessKind, bool write, int byteCount)
+        private uint TranslateEnabled(uint address, M68kBusAccessKind accessKind, bool write, int byteCount,
+            uint? writeValue, bool lockedRead)
         {
             var supervisor = AlternateFunctionCode is { } fc ? (fc & 4) != 0 : (_state.StatusRegister & M68kCpuState.Supervisor) != 0;
             var translationKind = AlternateFunctionCode is { } functionCode && (functionCode & 3) == 2
@@ -2081,7 +2104,7 @@ namespace Copper68k
             if (_mmu.TryTranslate(
                 address,
                 translationKind,
-                write,
+                write || lockedRead,
                 supervisor,
                 _readPhysicalLong,
                 out var physical,
@@ -2091,7 +2114,8 @@ namespace Copper68k
                 {
                     throw new M68040MmuFaultException(
                         WithStackedProgramCounter(
-                            CreatePhysicalAddressFault(address, accessKind, write, supervisor) with { ByteCount = byteCount },
+                            CreatePhysicalAddressFault(address, accessKind, write, supervisor) with
+                            { ByteCount = byteCount, WriteValue = writeValue },
                             address,
                             accessKind));
                 }
@@ -2245,7 +2269,7 @@ namespace Copper68k
             var status = 0x0000_0010u |
                 (write ? 0x0000_0100u : 0) |
                 (supervisor ? 0x0000_0200u : 0);
-            return new M68040MmuFault(logicalAddress, accessKind, write, status);
+            return new M68040MmuFault(logicalAddress, accessKind, write, status, FaultReason: write ? 0x10u : 0x20u);
         }
 
         private M68040MmuFault WithStackedProgramCounter(
@@ -2487,7 +2511,7 @@ namespace Copper68k
             // half of an aligned long. Restart the executing instruction.
             if (!State.M68040Mmu.Enabled && fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch)
                 fault = fault with { StackedProgramCounter = ExecutionBoundaryProgramCounter };
-            else if (!State.M68040Mmu.Enabled && fault.CompletedMove16Line.HasValue &&
+            else if (_profile.Model == M68kAcceleratorModel.M68040 && fault.CompletedMove16Line.HasValue &&
                 fault.Write && fault.AccessKind == M68kBusAccessKind.CpuDataWrite &&
                 State.ExceptionSequence == ExecutionBoundaryExceptionSequence &&
                 State.LastInstructionProgramCounter == ExecutionBoundaryProgramCounter)
@@ -2518,7 +2542,7 @@ namespace Copper68k
             // A normal MOVE has one destination store. At this point its source
             // and extensions have already been consumed; latch the actual store
             // data/address rather than decoding or executing any operand again.
-            // This is not a MOVEM/MOVE16/MMU or arbitrary write restart policy.
+            // A split operand or a failed translation cannot use this single-store policy.
             var opcode = State.LastOpcode;
             var top = opcode >> 12;
             var mode = (opcode >> 6) & 7;
@@ -2527,7 +2551,7 @@ namespace Copper68k
             var sourceMode = (opcode >> 3) & 7;
             if (State.ExceptionSequence != ExecutionBoundaryExceptionSequence ||
                 State.LastInstructionProgramCounter != ExecutionBoundaryProgramCounter ||
-                State.M68040Mmu.Enabled || !fault.Write || fault.WriteValue is not uint value ||
+                fault.TranslationFault || fault.SplitOperand.HasValue || !fault.Write || fault.WriteValue is not uint value ||
                 fault.AccessKind != M68kBusAccessKind.CpuDataWrite || top is < 1 or > 3 ||
                 mode < 2 || mode == 7 && register > 1 || fault.ByteCount != width ||
                 top == 1 && sourceMode == 1 || sourceMode == 7 && (opcode & 7) > 4)
@@ -4256,13 +4280,24 @@ namespace Copper68k
             var pc = fault.StackedProgramCounter ?? State.LastInstructionProgramCounter;
             try
             {
-                if (State.M68040Mmu.Enabled || fault.FaultReason != 0x400)
+                if (!State.M68040Mmu.Enabled && !fault.TranslationFault)
+                    State.M68040Mmu.Status = fault.Status;
+                if (fault.CompletedMove16Line.HasValue)
+                {
+                    RaiseMove16WriteAccessFault(fault, pc);
+                    return;
+                }
+                if (fault.CompletedMoveWrite)
+                {
+                    RaiseNormalWriteAccessFault(fault, pc);
+                    return;
+                }
+                if (State.M68040Mmu.Enabled || fault.TranslationFault || fault.Locked)
                 {
                     State.RecordException(2, pc, sr);
                     State.StatusRegister = (ushort)((sr | M68kCpuState.Supervisor) & ~M68kCpuState.Trace);
-                    // Retain the mainline enabled-MMU access-error frame.
                     for (var i = 0; i < 9; i++) PushLong(0);
-                    PushLong(fault.LogicalAddress);
+                    PushLong(fault.OperandAddress);
                     PushWord(0); PushWord(0); PushWord(0);
                     var fc = fault.MovesFunctionCode is byte alternate
                         ? MovesTransferAttributes(alternate)
@@ -4270,7 +4305,8 @@ namespace Copper68k
                             (fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch ? 2 : 1);
                     var size = fault.OperandByteCount == 1 ? 0x20 : fault.OperandByteCount == 2 ? 0x40 : 0;
                     PushWord((ushort)((fault.TranslationFault ? 0x400 : 0) |
-                        (fault.MisalignedPageFault ? 0x800 : 0) | (!fault.Write ? 0x100 : 0) | size | fc));
+                        (fault.MisalignedPageFault ? 0x800 : 0) |
+                        (fault.Locked ? 0x200 : !fault.Write ? 0x100 : 0) | size | fc));
                     PushLong(fault.LogicalAddress);
                     PushWord(0x7008); PushLong(pc); PushWord(sr);
                     State.ProgramCounter = ReadLong(State.VectorBaseRegister + 8);
@@ -4278,7 +4314,6 @@ namespace Copper68k
                     CompleteTiming(M68kInstructionTimingKey.IllegalInstruction);
                     return;
                 }
-                State.M68040Mmu.Status = fault.Status;
                 var stackedProgramCounter = fault.StackedProgramCounter ??
                     (fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch
                         ? fault.LogicalAddress
@@ -4287,9 +4322,7 @@ namespace Copper68k
                     RaiseRteValidationAccessFault(fault, stackedProgramCounter);
                 else if (!State.M68040Mmu.Enabled && fault.AccessKind == M68kBusAccessKind.CpuInstructionFetch)
                     RaiseUnbufferedReadAccessFault(fault, stackedProgramCounter, instruction: true);
-                else if (!State.M68040Mmu.Enabled && fault.CompletedMove16Line.HasValue && fault.Write)
-                    RaiseMove16WriteAccessFault(fault, stackedProgramCounter);
-                else if (fault.CompletedMoveWrite || fault.CompletedMovesWrite || (!State.M68040Mmu.Enabled && fault.Write &&
+                else if (fault.CompletedMovesWrite || (!State.M68040Mmu.Enabled && fault.Write &&
                     fault.MovemEffectiveAddress.HasValue && fault.AccessKind == M68kBusAccessKind.CpuDataWrite))
                     RaiseNormalWriteAccessFault(fault, stackedProgramCounter);
                 else if (fault.UnbufferedOperandRead)

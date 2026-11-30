@@ -66,14 +66,16 @@ internal partial class M68kAdvancedTimingInterpreter
                 WriteLong(destinationBase + (uint)slot * 4, line[slot]);
             }
         }
-        catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040 &&
-            !State.M68040Mmu.Enabled && ex.Fault.Write && ex.Fault.ByteCount == 4 &&
-            ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite)
+        catch (M68040MmuFaultException ex) when (!ex.Fault.TranslationFault && ex.Fault.Write &&
+            ex.Fault.ByteCount == 4 && ex.Fault.AccessKind == M68kBusAccessKind.CpuDataWrite)
         {
             // All source reads completed before the first store. Keep their
             // actual data; exception delivery must not reread or retry the line.
-            if (form == 4 || form < 2) WriteGeneralRegister(true, register, unchecked(State.A[register] + 16));
-            if (other >= 0 && other != register) WriteGeneralRegister(true, other, unchecked(State.A[other] + 16));
+            if (_profile.Model == M68kAcceleratorModel.M68040)
+            {
+                if (form == 4 || form < 2) WriteGeneralRegister(true, register, unchecked(State.A[register] + 16));
+                if (other >= 0 && other != register) WriteGeneralRegister(true, other, unchecked(State.A[other] + 16));
+            }
             throw new M68040MmuFaultException(ex.Fault with
             { CompletedMove16Line = new(line[0], line[1], line[2], line[3]) });
         }

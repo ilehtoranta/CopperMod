@@ -403,10 +403,17 @@ namespace Copper68k
                 ? (uint)MovesTransferAttributes(alternate)
                 : ((sr & M68kCpuState.Supervisor) != 0 ? 4u : 0u) | (instruction ? 2u : 1u);
             var size = fault.OperandByteCount == 1 ? 0u : fault.OperandByteCount == 2 ? 1u : 2u;
-            var operandAddress = fault.SplitOperand?.Address ?? fault.LogicalAddress;
+            if (fault.CompletedMove16Line.HasValue)
+            {
+                size = 3;
+                transfer |= 8; // TT=1 identifies MOVE16.
+            }
+            var operandAddress = fault.OperandAddress;
             bool laterTransfer = !instruction && operandAddress != fault.LogicalAddress;
+            var access = fault.Locked ? 3u : fault.Write ? 1u : 2u;
             var fslw = fault.FaultReason | (instruction ? 0x8000u : 0u) | (laterTransfer ? 0x08000000u : 0u) |
-                ((fault.Write ? 1u : 2u) << 23) | (size << 21) | (transfer << 16);
+                (fault.Locked ? 0x02000000u : 0u) |
+                (access << 23) | (size << 21) | (transfer << 16);
             try
             {
                 PushLong(fslw); PushLong(operandAddress); PushWord(0x4008); PushLong(pc); PushWord(sr);

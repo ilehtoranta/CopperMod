@@ -41,7 +41,7 @@ public sealed class M68040LongwordFaultMetadataTests
             Assert.Equal(0x7008, format);
             int ssw = bus.ReadWord(frame + 12);
             Assert.Equal(firstPage ? 0 : 0x0800, ssw & 0x0860);
-            Assert.Equal(firstPage ? 0x2ffeu : 0x3000u, bus.ReadLong(frame + 20));
+            Assert.Equal(0x2ffeu, bus.ReadLong(frame + 20));
         }
         else
         {

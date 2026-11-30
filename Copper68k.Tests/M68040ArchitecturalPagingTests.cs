@@ -103,8 +103,7 @@ public sealed class M68040ArchitecturalPagingTests
         var frame = stack - 60;
         Assert.Equal(0x7008, bus.ReadWord(frame + 6));
         Assert.Equal(faultOnFirstPage ? 0x400 : 0xc00, bus.ReadWord(frame + 12) & 0xc00);
-        var nextPage = eightK ? 0x6000u : 0x3000u;
-        Assert.Equal(faultOnFirstPage ? address : nextPage, bus.ReadLong(frame + 20));
+        Assert.Equal(address, bus.ReadLong(frame + 20));
         if (write && !faultOnFirstPage)
         {
             uint firstPhysical = eightK ? 0xc000u + (address & 0x1fffu) : 0x5000u + (address & 0xfffu);

@@ -14863,20 +14863,20 @@ namespace Copper68k
                 return;
             }
             var updateRegister = (extension >> 6) & 7;
-            var destination = ReadSized(address, size);
+            var destination = ReadAtomicOperand(address, size);
             if (mode == 3) WriteGeneralRegister(true, reg, unchecked(address + M68kIntegerSemantics.AddressIncrement(reg, size)));
             var compare = State.D[compareRegister] & M68kCpuState.Mask(size);
             SetCompareFlagsPreserveExtend(destination, compare, size);
 
             if ((destination & M68kCpuState.Mask(size)) == compare)
             {
-                WriteSized(address, State.D[updateRegister], size);
+                WriteAtomicOperand(address, State.D[updateRegister], size);
             }
             else
             {
                 WriteDataRegisterSized(compareRegister, destination, size);
                 // 040/060 terminate a failed locked comparison by writing back the value read.
-                if (_profile.Model is M68kAcceleratorModel.M68040 or M68kAcceleratorModel.M68060) WriteSized(address, destination, size);
+                if (_profile.Model is M68kAcceleratorModel.M68040 or M68kAcceleratorModel.M68060) WriteAtomicOperand(address, destination, size);
             }
 
             CompleteAtomicTiming();
@@ -14896,13 +14896,13 @@ namespace Copper68k
             {
                 // The 040 terminates a failed locked access by writing back
                 // the second value read, which is destination 1.
-                destination2 = ReadSized(address2, size);
-                destination1 = ReadSized(address1, size);
+                destination2 = ReadAtomicOperand(address2, size);
+                destination1 = ReadAtomicOperand(address1, size);
             }
             else
             {
-                destination1 = ReadSized(address1, size);
-                destination2 = ReadSized(address2, size);
+                destination1 = ReadAtomicOperand(address1, size);
+                destination2 = ReadAtomicOperand(address2, size);
             }
             var compareRegister1 = extension1 & 7;
             var compareRegister2 = extension2 & 7;
@@ -14914,8 +14914,8 @@ namespace Copper68k
             if (destination1 == compare1 && destination2 == compare2)
             {
                 SetCompareFlagsPreserveExtend(destination2, compare2, size);
-                WriteSized(address2, State.D[updateRegister2], size);
-                WriteSized(address1, State.D[updateRegister1], size);
+                WriteAtomicOperand(address2, State.D[updateRegister2], size);
+                WriteAtomicOperand(address1, State.D[updateRegister1], size);
             }
             else
             {
@@ -14925,10 +14925,33 @@ namespace Copper68k
                     size);
                 WriteDataRegisterSized(compareRegister2, destination2, size);
                 WriteDataRegisterSized(compareRegister1, destination1, size);
-                if (_profile.Model == M68kAcceleratorModel.M68040) WriteSized(address1, destination1, size);
+                if (_profile.Model == M68kAcceleratorModel.M68040) WriteAtomicOperand(address1, destination1, size);
             }
 
             CompleteAtomicTiming();
+        }
+
+        private uint ReadAtomicOperand(uint address, M68kOperandSize size)
+        {
+            try
+            {
+                return _bus is M68040LogicalBus && !State.M68040Mmu.DirectIdentityAccessEnabled
+                    ? _timedBus.ReadLockedOperand(address, size)
+                    : ReadSized(address, size);
+            }
+            catch (M68040MmuFaultException ex)
+            {
+                throw new M68040MmuFaultException(ex.Fault with { Locked = true });
+            }
+        }
+
+        private void WriteAtomicOperand(uint address, uint value, M68kOperandSize size)
+        {
+            try { WriteSized(address, value, size); }
+            catch (M68040MmuFaultException ex)
+            {
+                throw new M68040MmuFaultException(ex.Fault with { Locked = true });
+            }
         }
 
         private static M68kOperandSize DecodeCasSize(ushort opcode)
