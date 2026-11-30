@@ -3124,6 +3124,21 @@ namespace Copper68k
             => _physicalAddressMap == null ||
                 _physicalAddressMap.IsCpuPhysicalAddressMapped(physicalAddress, byteCount, accessKind);
 
+        private bool AreM68040PhysicalLongwordsMapped(uint address, int bytes, M68kBusAccessKind kind)
+        {
+            // Callers have verified alignment and a non-wrapping span. Check
+            // the actual transfer width before replacing a sequence with RAM access.
+            if (_physicalAddressMap == null)
+                return true;
+
+            for (int offset = 0; offset < bytes; offset += 4)
+            {
+                if (!IsM68040PhysicalAddressMapped(address + (uint)offset, 4, kind))
+                    return false;
+            }
+            return true;
+        }
+
         private sealed class M68kJitHostAdapter : IM68kCodeReader
         {
             private readonly IM68kBus _bus;
@@ -4509,7 +4524,10 @@ namespace Copper68k
                 {
                     _ = M68kOperationEmitter.Emit(il, instruction, emitContext, completedInstructionExitLabels[i]);
                 }
-                il.Emit(OpCodes.Brfalse, returnLabels[i]);
+                // A declined MOVE16 bulk copy has already executed one
+                // interpreter instruction, including any delivered exception.
+                il.Emit(OpCodes.Brfalse, instruction.Operation == M68kJitOperation.M68040Move16
+                    ? completedInstructionExitLabels[i] : returnLabels[i]);
 
                 il.Emit(OpCodes.Ldarg_0);
                 if (emitBoundaryCalls)
@@ -13172,8 +13190,8 @@ namespace Copper68k
                 !_hasStablePhysicalMapping ||
                 !TryResolveM68040DirectRam(sourcePhysical, 16, out var sourceMemory, out var sourceOffset, out var sourceKind) ||
                 !TryResolveM68040DirectRam(destinationPhysical, 16, out var destinationMemory, out var destinationOffset, out var destinationKind) ||
-                !IsM68040PhysicalAddressMapped(sourcePhysical, 16, M68kBusAccessKind.CpuDataRead) ||
-                !IsM68040PhysicalAddressMapped(destinationPhysical, 16, M68kBusAccessKind.CpuDataWrite))
+                !AreM68040PhysicalLongwordsMapped(sourcePhysical, 16, M68kBusAccessKind.CpuDataRead) ||
+                !AreM68040PhysicalLongwordsMapped(destinationPhysical, 16, M68kBusAccessKind.CpuDataWrite))
             {
                 _counters.M68040Move16Fallbacks++;
                 ExecuteCompiledM68040Fallback(instructionPc);
@@ -14023,10 +14041,12 @@ namespace Copper68k
             var transferred = System.Numerics.BitOperations.PopCount((uint)registerMask);
             var bytes = transferred * 4;
             var address = State.A[ea.Register];
-            if ((address & 1) != 0 || (ulong)address + (uint)bytes > 0x1_0000_0000UL ||
+            // The bulk path cannot represent a fault on a fragment of a
+            // misaligned noncacheable longword (MC68040UM 7.3).
+            if ((address & 3) != 0 || (ulong)address + (uint)bytes > 0x1_0000_0000UL ||
                 !_fastMemoryBus.TryGetJitZeroWaitReadMemory(address, bytes, out var memory, out var offset, out _) ||
                 memory == null || offset < 0 || offset > memory.Length - bytes ||
-                !IsM68040PhysicalAddressMapped(address, bytes, M68kBusAccessKind.CpuDataRead))
+                !AreM68040PhysicalLongwordsMapped(address, bytes, M68kBusAccessKind.CpuDataRead))
             {
                 return false;
             }
