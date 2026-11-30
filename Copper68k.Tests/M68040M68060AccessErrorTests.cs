@@ -27,6 +27,92 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal(translationFault ? 0x0d05u : 0x0105u, bus.Peek(frame + 12, 2));
     }
 
+    [Theory]
+    [InlineData(0x4ffdu, false, false)]
+    [InlineData(0x4ffeu, false, false)]
+    [InlineData(0x4fffu, false, false)]
+    [InlineData(0x4ffdu, true, false)]
+    [InlineData(0x4ffeu, true, false)]
+    [InlineData(0x4fffu, true, false)]
+    [InlineData(0x4ffeu, false, true)]
+    [InlineData(0x4ffdu, true, true)]
+    public void TransparentSplitReadFaultRetainsTheWholeOperand(uint address, bool firstPage, bool moves)
+    {
+        const uint value = 0x12345678;
+        ushort opcode = moves ? (ushort)0x0e98 : (ushort)0x2018; // MOVES.L or MOVE.L (A0)+,D0
+        uint nextPc = moves ? 0x1004u : 0x1002u;
+        var bus = NewBus(opcode, moves ? (ushort)0 : (ushort)0x4e71);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bus.Initialize(address, value, 4);
+        bus.Arm(firstPage ? 0x4fffu : 0x5000u, M68kBusAccessKind.CpuDataRead);
+        using var cpu = Create(bus, M68kCpuModel.M68040, false);
+        cpu.State.M68040Mmu.DataTransparentTranslation0 = 0x0000c000;
+        cpu.State.SourceFunctionCode = 1; // MOVES uses user data even in supervisor mode.
+        cpu.State.A[0] = address;
+        cpu.State.D[0] = 0xfedcba98;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Equal(address, cpu.State.A[0]);
+        Assert.Equal(0xfedcba98u, cpu.State.D[0]);
+        var rejected = Assert.Single(bus.Rejected);
+        Assert.InRange(rejected.Address, address, address + 3);
+        Assert.InRange(rejected.Width, 1, 2);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(address, bus.Peek(frame + 20, 4));
+        Assert.Equal(moves ? 0x0101u : 0x0105u, bus.Peek(frame + 12, 2));
+
+        cpu.ExecuteInstruction(); // RTE retries the original operand.
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(nextPc, cpu.State.ProgramCounter);
+        Assert.Equal(address + 4, cpu.State.A[0]);
+        Assert.Equal(value, cpu.State.D[0]);
+    }
+
+    [Fact]
+    public void TransparentSplitRtePcFaultRetainsTheWholeValidationRead()
+    {
+        const uint stack = 0x4ffc;
+        const uint resume = 0x6100;
+        var bus = NewBus(0x4e73, 0x4e71); // RTE
+        bus.Initialize(0x6000, 0x4e73, 2);
+        bus.Initialize(resume, 0x4e71, 2);
+        bus.Initialize(stack, 0x2000, 2);
+        bus.Initialize(stack + 2, resume, 4);
+        bus.Initialize(stack + 6, 0, 2);
+        bus.Arm(0x5000, M68kBusAccessKind.CpuDataRead);
+        using var cpu = Create(bus, M68kCpuModel.M68040, false);
+        cpu.State.M68040Mmu.DataTransparentTranslation0 = 0x0000c000;
+        cpu.State.SetActiveStackPointer(stack);
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        var rejected = Assert.Single(bus.Rejected);
+        Assert.Equal((0x5000u, 2), (rejected.Address, rejected.Width));
+        uint frame = cpu.State.A[7];
+        Assert.Equal(stack - 60, frame);
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x0105u, bus.Peek(frame + 12, 2));
+        Assert.Equal(stack + 2, bus.Peek(frame + 20, 4));
+        Assert.Equal(0x2000u, bus.Peek(stack, 2));
+        Assert.Equal(resume, bus.Peek(stack + 2, 4));
+
+        cpu.ExecuteInstruction(); // Return to RTE without consuming its original frame.
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        Assert.Equal(stack, cpu.State.A[7]);
+        cpu.ExecuteInstruction();
+        Assert.Equal(resume, cpu.State.ProgramCounter);
+        Assert.Equal(stack + 8, cpu.State.A[7]);
+    }
+
     [Fact]
     public void TranslatedPhysicalLongWriteHasWriteback()
     {

@@ -4712,7 +4712,7 @@ namespace Copper68k
             // SSW SIZE describes the original read. MOVES carries the selected
             // alternate-space FC only for its operand, not EA pointer reads.
             for (var n = 0; n < 9; n++) PushLong(0);
-            PushLong(fault.LogicalAddress);
+            PushLong(fault.OperandAddress);
             PushWord(0); PushWord(0); PushWord(0);
             var modifier = ((savedSr & M68kCpuState.Supervisor) != 0 ? 4 : 0) | (instruction ? 2 : 1);
             if (!instruction && fault.MovesFunctionCode is byte fc)
@@ -4721,7 +4721,7 @@ namespace Copper68k
                 // the other alternate spaces retain TM and use special TT=2.
                 modifier = MovesTransferAttributes(fc);
             }
-            var size = fault.ByteCount == 1 ? 0x20 : fault.ByteCount == 2 ? 0x40 : 0;
+            var size = fault.OperandByteCount == 1 ? 0x20 : fault.OperandByteCount == 2 ? 0x40 : 0;
             PushWord((ushort)(0x0100 | size | modifier | (fault.MovemEffectiveAddress.HasValue ? 0x1000 : 0)));
             PushLong(fault.MovemEffectiveAddress ?? 0);
             PushWord(0x7008);
