@@ -1725,7 +1725,7 @@ namespace Copper68k
 
         internal bool TryCompleteNormalLongWrite(uint nextPc, bool changesFlow = false)
         {
-            if (Fault.TranslationFault || !Fault.Write || Fault.OperandByteCount != 4 ||
+            if (!Fault.Write || Fault.OperandByteCount != 4 ||
                 Fault.AccessKind != M68kBusAccessKind.CpuDataWrite || !Fault.WriteValue.HasValue)
                 return false;
 
@@ -1752,18 +1752,14 @@ namespace Copper68k
             if (!Fault.Write || Fault.AccessKind != M68kBusAccessKind.CpuDataWrite || Fault.OperandByteCount != 4)
                 return false;
 
-            // Restart a translation fault with the original SP. A physical
-            // failure leaves the pushed value for guest writeback.
-            if (Fault.TranslationFault)
-            {
-                state.SetActiveStackPointer(unchecked(Fault.OperandAddress + 4));
-                return false;
-            }
+            // The address and value are already latched for a completed push.
+            // WB1 or WB2 lets the guest finish the store before resuming.
+            if (TryCompleteNormalLongWrite(nextPc, changesFlow))
+                return true;
 
-            if (!Fault.WriteValue.HasValue)
-                return false;
-            CompleteNormalWrite(nextPc, changesFlow);
-            return true;
+            if (Fault.TranslationFault)
+                state.SetActiveStackPointer(unchecked(Fault.OperandAddress + 4));
+            return false;
         }
     }
 
@@ -3841,8 +3837,8 @@ namespace Copper68k
             }
             catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040 && !toControl)
             {
-                // Once only the final physical write is outstanding, WB1
-                // completes it and the guest returns to the next instruction.
+                // Once only the final longword is outstanding, the guest can
+                // complete it from writeback and return to the next instruction.
                 bool completed = address == unchecked(endAddress - 4) && ex.Fault.OperandAddress == address &&
                     ex.TryCompleteNormalLongWrite(State.ProgramCounter, changesFlow: true);
                 if (completed && mode is 3 or 4)
@@ -3943,8 +3939,8 @@ namespace Copper68k
             }
             catch (M68040MmuFaultException ex) when (is040 && registersToMemory)
             {
-                // WB1 can complete the last physical store without replaying
-                // the registers already written. Translation faults still retry.
+                // Writeback can complete the last store without replaying
+                // the registers already written.
                 bool finalSlot = (mask & ((0x80 >> slot) - 1)) == 0;
                 bool completed = finalSlot && ex.Fault.OperandAddress == unchecked(slotAddress + 8) &&
                     ex.TryCompleteNormalLongWrite(State.ProgramCounter, changesFlow: true); // FMOVEM triggers T0.
