@@ -11072,10 +11072,25 @@ namespace Copper68k
                     return true;
                 }
 
-                var ea = ResolveEa(mode, register, M68kOperandSize.Long, addressOnly: true);
-                SetAddressRegister(addressRegister, ea.Address);
-                SampleM68000IplAtQueuedOpcode();
-                CommitRequiredSequentialFinalPrefetch();
+                if ((mode == 6 || (mode == 7 && register == 3)) &&
+                    _m68000BusCycleTiming is { } busTiming && !UsesFormatWordExceptionFrames)
+                {
+                    var ea = ResolveEaWithoutPrefetchTopUp(mode, register, M68kOperandSize.Long, addressOnly: true);
+                    // The MC68000 splits the index calculation around the opcode refill.
+                    AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, 2);
+                    TopUpPrefetchOne();
+                    AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, 2);
+                    SetAddressRegister(addressRegister, ea.Address);
+                    SampleM68000IplBeforeSequentialRefill();
+                    CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
+                }
+                else
+                {
+                    var ea = ResolveEa(mode, register, M68kOperandSize.Long, addressOnly: true);
+                    SetAddressRegister(addressRegister, ea.Address);
+                    SampleM68000IplAtQueuedOpcode();
+                    CommitRequiredSequentialFinalPrefetch();
+                }
                 AddInstructionCycles(GetLeaCycles(mode, register));
                 return true;
             }
@@ -15381,6 +15396,13 @@ namespace Copper68k
         {
             System.Diagnostics.Debug.Assert(cycles >= 0, "MC68000 pending cycle increments must be non-negative.");
             _pendingInternalCycles += cycles;
+        }
+
+        private void AdvanceM68000InternalCyclesAfterBusTransfer(IM68000BusCycleTiming busTiming, int cycles)
+        {
+            FlushDeferredCpuTimingBoundary();
+            // A fast fetch can publish its word before the transfer ends.
+            State.Cycles = Math.Max(State.Cycles, _cpuBusCycle - busTiming.M68000BusCycleStartDelay) + cycles;
         }
 
         private void AddInternalNoBusInstructionCycles(

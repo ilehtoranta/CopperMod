@@ -869,6 +869,47 @@ public sealed class M68kInterpreterCoreBehaviorTests
 			bus.CpuBusPhases.Select(phase => phase.Address));
 		Assert.Equal(6u, cpu.State.D[3]);
 	}
+
+	[Theory]
+	[InlineData(0, 0x47F2, 0, false)]
+	[InlineData(1, 0x47F2, 12, false)]
+	[InlineData(2, 0x47F2, 0, false)]
+	[InlineData(0, 0x47FB, 12, false)]
+	[InlineData(1, 0x47FB, 0, false)]
+	[InlineData(2, 0x47FB, 12, false)]
+	[InlineData(1, 0x47F2, 12, true)]
+	[InlineData(2, 0x47FB, 0, true)]
+	public void BriefIndexedLeaSpendsTwoClocksBeforeEachRefill(
+		int dispatch, ushort opcode, int firstRefillWait, bool earlyFetchPublication)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = 0x1008,
+			DelayedInstructionFetchCycles = firstRefillWait,
+			ZeroWaitInstructionFetch = earlyFetchPublication,
+			FastInstructionFetchBusTail = earlyFetchPublication
+		};
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0x7004, 0x4E71, 0x4E71));
+		using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+		cpu.Reset(0x1000, 0x8000);
+		cpu.State.A[2] = 0x2400;
+		cpu.State.D[7] = 0xABCDFEE0;
+		cpu.ExecuteInstruction();
+		var extensionFetch = bus.CpuBusPhases.Last(phase => phase.Address == 0x1006);
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var phases = bus.CpuBusPhases;
+		Assert.Equal(new uint[] { 0x1008, 0x100A }, phases.Select(phase => phase.Address));
+		Assert.Equal(extensionFetch.RequestedCycle + 6, phases[0].RequestedCycle);
+		Assert.Equal(phases[0].RequestedCycle + 6 + firstRefillWait, phases[1].RequestedCycle);
+		// The phase trace records the address phase, four clocks before bus retirement.
+		var extensionRetired = extensionFetch.RequestedCycle + 4;
+		Assert.Equal(12 + firstRefillWait, cpu.State.Cycles - extensionRetired);
+		Assert.Equal(opcode == 0x47F2 ? 0x22E4u : 0x0EEAu, cpu.State.A[3]);
+	}
+
 	[Theory]
 	[InlineData(0, 0x1039)]
 	[InlineData(1, 0x1039)]
