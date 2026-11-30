@@ -781,6 +781,67 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		Assert.Equal(0x1234, ReadWord(bus.Memory, 0x2008));
 		Assert.Equal(0x5678, ReadWord(bus.Memory, 0x200A));
 	}
+
+	[Theory]
+	[InlineData(0, 0)]
+	[InlineData(0, 10)]
+	[InlineData(1, 0)]
+	[InlineData(1, 10)]
+	[InlineData(2, 0)]
+	[InlineData(2, 10)]
+	public void WordAddToIndirectMemoryRefillsBeforeWriteback(int dispatch, int dataReadWait)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedWordReadAddress = 0x1008,
+			DelayedWordReadCycles = dataReadWait
+		};
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0xD150, 0x323C, 0x0004, 0x4E71));
+		using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+		cpu.Reset(0x1000, 0x8000);
+		cpu.State.A[0] = 0x1008;
+		cpu.State.D[0] = 1;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var phases = bus.CpuBusPhases;
+		Assert.Equal(new uint[] { 0x1008, 0x1008, 0x1008 }, phases.Select(phase => phase.Address));
+		Assert.Equal(new[] { M68kBusAccessKind.CpuDataRead, M68kBusAccessKind.CpuInstructionFetch,
+			M68kBusAccessKind.CpuDataWrite }, phases.Select(phase => phase.AccessKind));
+		Assert.Equal(5, ReadWord(bus.Memory, 0x1008));
+
+		cpu.ExecuteInstruction();
+		Assert.Equal(4u, cpu.State.D[1]);
+	}
+
+	[Theory]
+	[InlineData(0)]
+	[InlineData(1)]
+	[InlineData(2)]
+	public void LongTestPredecrementSpendsAddressTimeBeforeRead(int dispatch)
+	{
+		var bus = new M68000CycleCountingBus();
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x4AA1, 0x4E71, 0x4E71));
+		Write(bus.Memory, 0x21FC, Words(0x8000, 0x0000));
+		using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+		cpu.Reset(0x1000, 0x8000);
+		cpu.State.A[1] = 0x2200;
+		cpu.ExecuteInstruction();
+		var previousFetch = bus.CpuBusPhases.Last(phase => phase.Address == 0x1006);
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var phases = bus.CpuBusPhases;
+		Assert.Equal(new uint[] { 0x21FC, 0x21FE, 0x1008 }, phases.Select(phase => phase.Address));
+		Assert.Equal(previousFetch.RequestedCycle + 6, phases[0].RequestedCycle);
+		Assert.Equal(phases[0].RequestedCycle + 4, phases[1].RequestedCycle);
+		Assert.Equal(phases[1].RequestedCycle + 4, phases[2].RequestedCycle);
+		Assert.Equal(0x21FCu, cpu.State.A[1]);
+		Assert.True(cpu.State.GetFlag(M68kCpuState.Negative));
+	}
 	[Theory]
 	[InlineData(0, 0x1039)]
 	[InlineData(1, 0x1039)]

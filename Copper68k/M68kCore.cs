@@ -11755,6 +11755,11 @@ namespace Copper68k
 
             var isMemoryTstLong =
                 unary == 0x4A00 && size == M68kOperandSize.Long;
+            if (isMemoryTstLong && mode == 4 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
+            {
+                // Form the decremented address before requesting the first operand word.
+                AddPendingInternalCycles(2);
+            }
             if (timedAbsoluteWordClear)
                 SampleM68000IplAtQueuedOpcode();
             if (timedDisplacementWordTest)
@@ -12422,8 +12427,13 @@ namespace Copper68k
                     if (registerToEa)
                     {
                         result = Add(eaValue, regValue, operandSize, setExtend: true);
-                        if (timedAbsoluteLongByteAdd)
+                        if (timedAbsoluteLongByteAdd ||
+                            (mode == 2 && operandSize == M68kOperandSize.Word &&
+                             _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames))
+                        {
+                            // Refill IRC after the operand read and before the writeback.
                             CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
+                        }
                         CompletePredecrementLongDestinationBeforeWrite();
                         eaOperand.Write(result, readModifyWrite: true);
                     }
