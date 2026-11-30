@@ -657,13 +657,19 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     [InlineData(true, 0x4000u)]
     [InlineData(true, 0x4200u)]
     [InlineData(true, 0x4408u)]
-    public void JitOpcodeProbePreservesTheTimedDescriptorBusFault(bool v2, uint rejectedDescriptor)
+    [InlineData(false, 0xa000u)]
+    [InlineData(true, 0xa000u)]
+    [InlineData(false, 0x2000u)]
+    [InlineData(true, 0x2000u)]
+    public void JitProbePreservesTimedBusFaultBeforeLongImmediateMove(bool v2, uint rejectedAddress)
     {
         const uint instruction = 0x2000;
-        const uint physicalInstruction = 0xa000;
+        bool paged = rejectedAddress != instruction;
+        uint physicalInstruction = paged ? 0xa000u : instruction;
         const uint stack = 0x4700;
         var memory = new FaultBus();
-        memory.Initialize(physicalInstruction, 0x70014e71, 4); // MOVEQ #1,D0; NOP
+        memory.Initialize(physicalInstruction, 0x203c, 2); // MOVE.L #$12345678,D0
+        memory.Initialize(physicalInstruction + 2, 0x12345678, 4);
         memory.Initialize(8, Handler, 4);
         memory.Initialize(Handler, 0x4e73, 2); // RTE
         memory.Initialize(0x4000, 0x4202, 4);
@@ -672,13 +678,18 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         memory.Initialize(0x4408, physicalInstruction | 1, 4);
         memory.Initialize(0x4410, 0x4001, 4); // Stack page.
         memory.Initialize(0x4424, 0x9001, 4); // Handler page.
-        var bus = new ImmutableCodeBus(memory);
+        var bus = new ImmutableCodeBus(memory, 0x2008);
         using var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: v2);
         cpu.Reset(instruction, stack);
         cpu.State.CacheControlRegister = 0x8000;
-        cpu.State.M68040Mmu.SupervisorRootPointer = 0x4000;
-        cpu.State.M68040Mmu.TranslationControl = 0x8000;
-        memory.Arm(rejectedDescriptor, M68kBusAccessKind.CpuDataRead);
+        if (paged)
+        {
+            cpu.State.M68040Mmu.SupervisorRootPointer = 0x4000;
+            cpu.State.M68040Mmu.TranslationControl = 0x8000;
+        }
+        bool descriptor = rejectedAddress != physicalInstruction;
+        var kind = descriptor ? M68kBusAccessKind.CpuDataRead : M68kBusAccessKind.CpuInstructionFetch;
+        memory.Arm(rejectedAddress, kind);
 
         Execute(cpu);
 
@@ -689,18 +700,18 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Equal(stack - 60, frame);
         Assert.Equal(instruction, memory.Peek(frame + 2, 4));
         Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
-        Assert.Equal(0x0506u, memory.Peek(frame + 12, 2) & ~0x60u);
+        Assert.Equal(descriptor ? 0x0506u : 0x0106u, memory.Peek(frame + 12, 2) & ~0x60u);
         Assert.Equal(instruction, memory.Peek(frame + 20, 4));
         var rejected = Assert.Single(memory.Rejected);
-        Assert.Equal((rejectedDescriptor, 4, M68kBusAccessKind.CpuDataRead),
+        Assert.Equal((rejectedAddress, descriptor ? 4 : 2, kind),
             (rejected.Address, rejected.Width, rejected.Kind));
-        Assert.DoesNotContain(memory.Accesses, access => access.Address == physicalInstruction);
+        Assert.DoesNotContain(memory.Accesses, access => unchecked(access.Address - physicalInstruction) < 6);
 
         Execute(cpu); // RTE
         Assert.Equal(instruction, cpu.State.ProgramCounter);
         Execute(cpu);
-        Assert.Equal(instruction + 2, cpu.State.ProgramCounter);
-        Assert.Equal(1u, cpu.State.D[0]);
+        Assert.Equal(instruction + 6, cpu.State.ProgramCounter);
+        Assert.Equal(0x12345678u, cpu.State.D[0]);
     }
 
     [Theory]

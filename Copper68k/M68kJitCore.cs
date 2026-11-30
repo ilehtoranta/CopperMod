@@ -1099,30 +1099,6 @@ namespace Copper68k
             return instructions;
         }
 
-        private bool TryGetPhysicalInstructionAddress(uint logicalAddress, out uint physicalAddress)
-        {
-            if (_cpuModel != M68kJitCpuModel.M68040)
-            {
-                physicalAddress = Normalize(logicalAddress);
-                return true;
-            }
-
-            if (TryTranslateM68040Address(
-                    logicalAddress,
-                    M68kBusAccessKind.CpuInstructionFetch,
-                    write: false,
-                    byteCount: 2,
-                    out physicalAddress,
-                    out _))
-            {
-                physicalAddress = Normalize(physicalAddress);
-                return true;
-            }
-
-            physicalAddress = 0;
-            return false;
-        }
-
         public void Reset(uint programCounter, uint stackPointer)
         {
             _fallback.Reset(programCounter, stackPointer);
@@ -1226,7 +1202,10 @@ namespace Copper68k
             if (_cpuModel == M68kJitCpuModel.M68040 && State.ProgramCounter != pc)
                 return 0;
 
-            if (!CanUseJitForCacheState(pc, out var addressEligibilityChecked))
+            // A cached trace retains its dispatch check. A cold lookup
+            // leaves a dynamic rejection for the timed fetch.
+            bool checkDynamicDispatch = !_hasStablePhysicalMapping && _traces.ContainsKey(pc);
+            if (!CanUseJitForCacheState(pc, out var addressEligibilityChecked, checkDynamicDispatch))
             {
                 _pendingFallbackReason = M68kJitFallbackReason.CacheState;
                 return 0;
@@ -2856,13 +2835,7 @@ namespace Copper68k
         private bool TryReadInstructionWord(uint logicalAddress, out ushort value)
         {
             value = 0;
-            if (!TryTranslateM68040Address(
-                logicalAddress,
-                M68kBusAccessKind.CpuInstructionFetch,
-                write: false,
-                byteCount: 2,
-                out var physicalAddress,
-                out _))
+            if (!TryProbeInstructionAddress(logicalAddress, out var physicalAddress))
             {
                 return false;
             }
@@ -2880,6 +2853,11 @@ namespace Copper68k
                 {
                     value = _jitBus.ReadJitCodeWord(physicalAddress);
                     return true;
+                }
+
+                if (_cpuModel == M68kJitCpuModel.M68040 && !_hasStablePhysicalMapping)
+                {
+                    return false;
                 }
 
                 var cycle = State.Cycles;
@@ -2911,13 +2889,7 @@ namespace Copper68k
                     M68kBusAccessKind.CpuInstructionFetch);
             }
 
-            return TryTranslateM68040Address(
-                    logicalAddress,
-                    M68kBusAccessKind.CpuInstructionFetch,
-                    write: false,
-                    byteCount: 2,
-                    out var physicalAddress,
-                    out _) &&
+            return TryProbeInstructionAddress(logicalAddress, out var physicalAddress) &&
                 IsPhysicalJitCodeAddress(physicalAddress, byteCount: 2) &&
                 (!_uncachedFastRamTraces || InstructionCacheEnabled ||
                     IsUncachedFastCode(logicalAddress) ||
@@ -2949,13 +2921,7 @@ namespace Copper68k
             for (var offset = 0; offset < byteCount; offset += 2)
             {
                 var logical = Normalize(logicalRoot + (uint)offset);
-                if (!TryTranslateM68040Address(
-                        logical,
-                        M68kBusAccessKind.CpuInstructionFetch,
-                        write: false,
-                        byteCount: 2,
-                        out var physical,
-                        out _) ||
+                if (!TryProbeInstructionAddress(logical, out var physical) ||
                     !IsPhysicalJitCodeAddress(physical, byteCount: 2) ||
                     (_uncachedFastRamTraces && !InstructionCacheEnabled &&
                         !IsUncachedFastCode(logical) &&
@@ -2981,29 +2947,15 @@ namespace Copper68k
                 return false;
             }
 
-            return TryTranslateM68040Address(
-                    logicalRoot,
-                    M68kBusAccessKind.CpuInstructionFetch,
-                    write: false,
-                    byteCount: 2,
-                    out var physical,
-                    out _) &&
+            return TryProbeInstructionAddress(logicalRoot, out var physical) &&
                 Normalize(physical) == Normalize(logicalRoot);
         }
 
-        private bool TryTranslateM68040Address(
-            uint logicalAddress,
-            M68kBusAccessKind accessKind,
-            bool write,
-            out uint physicalAddress,
-            out M68040MmuFault fault)
+        private bool TryProbeInstructionAddress(
+            uint logicalAddress, out uint physicalAddress, bool checkDynamicMapping = false)
             => TryTranslateM68040Address(
-                logicalAddress,
-                accessKind,
-                write,
-                byteCount: 1,
-                out physicalAddress,
-                out fault);
+                logicalAddress, M68kBusAccessKind.CpuInstructionFetch, write: false, byteCount: 2,
+                out physicalAddress, out _, checkPhysicalMapping: _hasStablePhysicalMapping || checkDynamicMapping);
 
         private bool TryTranslateM68040Address(
             uint logicalAddress,
@@ -3011,7 +2963,8 @@ namespace Copper68k
             bool write,
             int byteCount,
             out uint physicalAddress,
-            out M68040MmuFault fault)
+            out M68040MmuFault fault,
+            bool checkPhysicalMapping = true)
         {
             if (_cpuModel != M68kJitCpuModel.M68040)
             {
@@ -3039,7 +2992,7 @@ namespace Copper68k
                 return false;
             }
 
-            if (IsM68040PhysicalAddressMapped(physicalAddress, byteCount, accessKind))
+            if (!checkPhysicalMapping || IsM68040PhysicalAddressMapped(physicalAddress, byteCount, accessKind))
             {
                 return true;
             }
@@ -16332,7 +16285,8 @@ namespace Copper68k
         private bool CanUseJitForCacheState(uint root)
             => CanUseJitForCacheState(root, out _);
 
-        private bool CanUseJitForCacheState(uint root, out bool addressEligibilityChecked)
+        private bool CanUseJitForCacheState(
+            uint root, out bool addressEligibilityChecked, bool checkDynamicMapping = false)
         {
             addressEligibilityChecked = false;
             if (_cpuModel != M68kJitCpuModel.M68040)
@@ -16341,13 +16295,7 @@ namespace Copper68k
             }
 
             if (_amigaBus == null ||
-                !TryTranslateM68040Address(
-                        root,
-                        M68kBusAccessKind.CpuInstructionFetch,
-                        write: false,
-                        byteCount: 2,
-                        out var physical,
-                        out _))
+                !TryProbeInstructionAddress(root, out var physical, checkDynamicMapping))
             {
                 return false;
             }
