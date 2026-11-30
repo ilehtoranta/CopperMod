@@ -14484,7 +14484,8 @@ namespace Copper68k
             int sourceMode, int sourceRegister, int destinationMode, M68kOperandSize size, uint sourceAddress)
         {
             if (sourceMode == 4 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames &&
-                (size == M68kOperandSize.Byte || (size == M68kOperandSize.Long && destinationMode == 0)))
+                (size is M68kOperandSize.Byte or M68kOperandSize.Word ||
+                 (size == M68kOperandSize.Long && destinationMode == 0)))
             {
                 // The 68000 forms the decremented address before requesting the source.
                 // A longword move to a data register also polls IPL between the data words.
