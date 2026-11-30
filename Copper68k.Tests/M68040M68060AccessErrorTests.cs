@@ -2915,6 +2915,102 @@ public sealed class M68040M68060AccessErrorTests
     [InlineData(M68kCpuModel.M68040, true)]
     [InlineData(M68kCpuModel.M68060, false)]
     [InlineData(M68kCpuModel.M68060, true)]
+    public void CasLongReadFaultRetriesWithOriginalPredecrementBase(M68kCpuModel model, bool paged)
+    {
+        const uint oldValue = 0x12345678;
+        const uint newValue = 0x89abcdef;
+        uint physical = paged ? 0x9000u : 0x2000u;
+        int register = paged ? 0 : 7;
+        ushort sr = paged ? (ushort)0x201f : (ushort)0x001f;
+        var bus = NewBus((ushort)(0x0ee0 | register), 0x0080); // CAS.L D0,D2,-(An)
+        bus.Initialize(physical, oldValue, 4);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        if (paged)
+            bus.Initialize(0x4408, 0x9005, 4);
+        else
+            bus.Arm(physical, M68kBusAccessKind.CpuDataRead);
+        using var cpu = Create(bus, model, paged);
+        if (!paged)
+            cpu.State.SetUserStackPointer(0x2004);
+        cpu.State.StatusRegister = sr;
+        cpu.State.A[register] = 0x2004;
+        cpu.State.D[0] = oldValue;
+        cpu.State.D[2] = newValue;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        uint frame = cpu.State.A[7];
+        Assert.Equal((uint)sr, bus.Peek(frame, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x2004u, paged ? cpu.State.A[register] : cpu.State.UserStackPointer);
+        Assert.DoesNotContain(bus.Accesses, access => access.Address == physical);
+
+        if (paged)
+        {
+            bus.Initialize(0x4408, 0x9001, 4);
+            cpu.State.M68040Mmu.Flush();
+        }
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        Assert.Equal(0x2000u, cpu.State.A[register]);
+        Assert.Equal(newValue, bus.Peek(physical, 4));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Mc68060CasLongWriteFaultRestartsWithOriginalCompareAndAddress(bool predecrement, bool equal)
+    {
+        const uint oldValue = 0x12345678;
+        const uint updateValue = 0x89abcdef;
+        const ushort sr = 0x201f;
+        uint compare = equal ? oldValue : oldValue - 1;
+        uint initialAddress = predecrement ? 0x2004u : 0x2000u;
+        var bus = NewBus(predecrement ? (ushort)0x0ee0 : (ushort)0x0ed8, 0x0080); // CAS.L D0,D2,-(A0)/(A0)+
+        bus.Initialize(0x9000, oldValue, 4);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bus.Arm(0x9000, M68kBusAccessKind.CpuDataWrite);
+        using var cpu = Create(bus, M68kCpuModel.M68060, true);
+        cpu.State.CacheControlRegister = 0x2000_0000; // Locked transfers stay precise with ESB set.
+        cpu.State.StatusRegister = sr;
+        cpu.State.A[0] = initialAddress;
+        cpu.State.D[0] = compare;
+        cpu.State.D[2] = updateValue;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Single(bus.Rejected);
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        uint frame = cpu.State.A[7];
+        Assert.Equal((uint)sr, bus.Peek(frame, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x4008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x2000u, bus.Peek(frame + 8, 4));
+        Assert.Equal(0x03c5_0010u, bus.Peek(frame + 12, 4));
+        Assert.Equal(initialAddress, cpu.State.A[0]);
+        Assert.Equal(compare, cpu.State.D[0]);
+        Assert.Equal(oldValue, bus.Peek(0x9000, 4));
+
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        Assert.Equal(predecrement ? 0x2000u : 0x2004u, cpu.State.A[0]);
+        Assert.Equal(oldValue, cpu.State.D[0]);
+        Assert.Equal(equal ? updateValue : oldValue, bus.Peek(0x9000, 4));
+        Assert.Equal(equal, cpu.State.GetFlag(M68kCpuState.Zero));
+    }
+
+    [Theory]
+    [InlineData(M68kCpuModel.M68040, false)]
+    [InlineData(M68kCpuModel.M68040, true)]
+    [InlineData(M68kCpuModel.M68060, false)]
+    [InlineData(M68kCpuModel.M68060, true)]
     public void LockedCasLongChecksProtectionBeforeReadAndSetsLk(M68kCpuModel model, bool mmu)
     {
         var bus = NewBus(0x0ed0, 0x0080); // CAS.L D0,D2,(A0)

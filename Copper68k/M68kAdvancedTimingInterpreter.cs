@@ -14915,21 +14915,38 @@ namespace Copper68k
                 return;
             }
             var updateRegister = (extension >> 6) & 7;
-            _timedBus.ValidateLockedReadPages(address, size);
-            var destination = ReadAtomicOperand(address, size);
-            if (mode == 3) WriteGeneralRegister(true, reg, unchecked(address + M68kIntegerSemantics.AddressIncrement(reg, size)));
-            var compare = State.D[compareRegister] & M68kCpuState.Mask(size);
-            SetCompareFlagsPreserveExtend(destination, compare, size);
+            var compareValue = State.D[compareRegister];
+            var originalStatus = State.StatusRegister;
+            try
+            {
+                _timedBus.ValidateLockedReadPages(address, size);
+                var destination = ReadAtomicOperand(address, size);
+                if (mode == 3)
+                    WriteGeneralRegister(true, reg, unchecked(address + M68kIntegerSemantics.AddressIncrement(reg, size)));
+                var compare = compareValue & M68kCpuState.Mask(size);
+                SetCompareFlagsPreserveExtend(destination, compare, size);
 
-            if ((destination & M68kCpuState.Mask(size)) == compare)
-            {
-                WriteAtomicOperand(address, State.D[updateRegister], size);
+                if ((destination & M68kCpuState.Mask(size)) == compare)
+                {
+                    WriteAtomicOperand(address, State.D[updateRegister], size);
+                }
+                else
+                {
+                    WriteDataRegisterSized(compareRegister, destination, size);
+                    // 040/060 terminate a failed locked comparison by writing back the value read.
+                    if (_profile.Model is M68kAcceleratorModel.M68040 or M68kAcceleratorModel.M68060)
+                        WriteAtomicOperand(address, destination, size);
+                }
             }
-            else
+            catch (M68040MmuFaultException ex) when (ex.Fault.Locked &&
+                (_profile.Model == M68kAcceleratorModel.M68060 || ex.Fault.AccessKind == M68kBusAccessKind.CpuDataRead))
             {
-                WriteDataRegisterSized(compareRegister, destination, size);
-                // 040/060 terminate a failed locked comparison by writing back the value read.
-                if (_profile.Model is M68kAcceleratorModel.M68040 or M68kAcceleratorModel.M68060) WriteAtomicOperand(address, destination, size);
+                // A failed operand read restarts CAS. On the 060 the locked
+                // write is precise as well (MC68060UM 5.8 and 8.4.4.1).
+                if (mode is 3 or 4) WriteGeneralRegister(true, reg, originalAddressRegister);
+                State.D[compareRegister] = compareValue;
+                State.StatusRegister = originalStatus;
+                throw;
             }
 
             CompleteAtomicTiming();
