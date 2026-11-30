@@ -162,6 +162,7 @@ namespace Copper68k
         private M68kInstructionFetchWindow _instructionFetchWindow = M68kInstructionFetchWindow.Empty;
         private readonly Func<uint, uint> _readPhysicalLongForM68040Mmu;
         private readonly M68kJitCpuModel _cpuModel;
+        private readonly ushort _architecturalTraceMask;
         private readonly bool _cacheFlushOnlyInvalidation;
         private readonly bool _uncachedFastRamTraces;
         private bool _uncachedCodeChanged;
@@ -764,6 +765,7 @@ namespace Copper68k
                 _physicalAddressMap is null or IM68kStablePhysicalAddressMap or IM68kFixedPhysicalAddressMap;
             _readPhysicalLongForM68040Mmu = ReadPhysicalLongForM68040Mmu;
             _cpuModel = options.CpuModel;
+            _architecturalTraceMask = _cpuModel == M68kJitCpuModel.M68040 ? (ushort)0xc000 : M68kCpuState.Trace;
             _cacheFlushOnlyInvalidation = options.CacheFlushOnlyInvalidation;
             // Deferred direct writes do not publish until the batch retires.
             _uncachedFastRamTraces = options.EnableUncachedFastRamTraces && options.EnableV2 &&
@@ -1187,8 +1189,8 @@ namespace Copper68k
             // An RTE MOVEM continuation must consume its saved EA before any
             // warmed compiled route can perform ordinary address calculation.
             if (_fallback is M68kAdvancedTimingInterpreter { HasPendingM68040MovemContinuation: true }) return 0;
-            // Architectural tracing requires an exception after each instruction.
-            if ((State.StatusRegister & M68kCpuState.Trace) != 0)
+            // The interpreter handles both per-instruction and 040 flow tracing.
+            if ((State.StatusRegister & _architecturalTraceMask) != 0)
                 return 0;
             if (_requiresExactM68000PipelineFallback)
             {

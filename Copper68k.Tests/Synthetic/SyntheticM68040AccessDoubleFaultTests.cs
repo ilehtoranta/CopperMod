@@ -1127,6 +1127,62 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WarmFsaveTraceUsesTheInterpreterWhenT0IsSet(bool v2)
+    {
+        const uint root = 0x2000;
+        const uint instruction = 0x2002;
+        const uint nextPc = 0x2004;
+        const uint stack = 0x4700;
+        const uint destination = 0x4200;
+        const uint traceHandler = 0x5000;
+        var memory = new FaultBus();
+        memory.Initialize(root, 0x72ff, 2); // MOVEQ #-1,D1
+        memory.Initialize(instruction, 0xf320, 2); // FSAVE -(A0)
+        memory.Initialize(nextPc, 0x60fa, 2); // BRA.S $2000
+        memory.Initialize(9 * 4, traceHandler, 4);
+        memory.Initialize(traceHandler, 0x4e73, 2);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(new ImmutableCodeBus(memory, 0x2006), enableV2: v2);
+        cpu.Reset(root, stack);
+        for (int n = 0; n < 150; n++)
+        {
+            PrepareBusyFrame();
+            Assert.Equal(3, cpu.ExecuteInstructions(3, cpu.State.Cycles + 1000, new Boundary()));
+        }
+        Assert.True(cpu.Counters.TraceHits > 0);
+        Assert.Equal(v2, cpu.Counters.V2TraceHits > 0);
+
+        cpu.ResetForBenchmark(root, stack);
+        PrepareBusyFrame();
+        cpu.State.StatusRegister |= 0x4000;
+        memory.Accesses.Clear();
+        var boundary = new Boundary();
+        Assert.Equal(2, cpu.ExecuteInstructions(2, cpu.State.Cycles + 1000, boundary));
+        Assert.Equal(2, boundary.Instructions);
+        Assert.Equal(9, cpu.State.LastExceptionVector);
+        Assert.Equal(traceHandler, cpu.State.ProgramCounter);
+        Assert.Equal(2, cpu.Counters.FallbackInstructions);
+        Assert.Equal(0, cpu.Counters.TraceHits);
+        Assert.Equal(uint.MaxValue, cpu.State.D[1]);
+        Assert.Equal(destination, cpu.State.A[0]);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(nextPc, memory.Peek(frame + 2, 4));
+        Assert.Equal(0x2024u, memory.Peek(frame + 6, 2));
+        Assert.Equal(instruction, memory.Peek(frame + 8, 4));
+        Assert.Equal(25, memory.Accesses.Count(access => access.Write && unchecked(access.Address - destination) < 100));
+        Execute(cpu);
+        Assert.Equal(nextPc, cpu.State.ProgramCounter);
+
+        void PrepareBusyFrame()
+        {
+            cpu.State.CacheControlRegister = 0x8000;
+            cpu.State.A[0] = destination + 100;
+            cpu.State.M68040Fpu.RestoreStateFrame(M68040FpuFrameKind.Busy);
+        }
+    }
+
+    [Theory]
     [InlineData("interpreter", "header")]
     [InlineData("classic", "header")]
     [InlineData("v2", "header")]

@@ -3132,7 +3132,7 @@ namespace Copper68k
                 _ = FetchWord();
                 if (!ExecuteFsave(opcode))
                 {
-                    CompleteTiming(M68kInstructionTimingKey.FpuSave);
+                    CompleteFpuStore(M68kInstructionTimingKey.FpuSave);
                 }
 
                 return true;
@@ -3177,7 +3177,7 @@ namespace Copper68k
             {
                 if (!ExecuteFmovem(opcode, extension, registersToMemory: true))
                 {
-                    CompleteTiming(M68kInstructionTimingKey.FpuMovem);
+                    CompleteFpuStore(M68kInstructionTimingKey.FpuMovem);
                 }
 
                 return true;
@@ -3197,7 +3197,8 @@ namespace Copper68k
             {
                 if (!ExecuteFmoveControl(opcode, extension, toControl: false))
                 {
-                    CompleteTiming(M68kInstructionTimingKey.FpuControlMove);
+                    bool wroteMemory = (opcode & 0x38) >= 0x10 && (extension & 0x1c00) != 0;
+                    CompleteFpuStore(M68kInstructionTimingKey.FpuControlMove, wroteMemory);
                 }
 
                 return true;
@@ -3563,6 +3564,18 @@ namespace Copper68k
             CompleteTiming(M68kInstructionTimingKey.Nop);
         }
 
+        private void CompleteFpuStore(M68kInstructionTimingKey timingKey, bool wroteMemory = true)
+        {
+            CompleteTiming(timingKey);
+            // A completed 040 FPU store on these paths serializes the instruction
+            // stream. Deliver T0 at the same boundary as the writeback continuation.
+            if (wroteMemory && _profile.Model == M68kAcceleratorModel.M68040 &&
+                (State.StatusRegister & 0x4000) != 0)
+            {
+                RaiseFormat0Exception(9, State.ProgramCounter, M68kInstructionTimingKey.IllegalInstruction);
+            }
+        }
+
         private bool ExecuteFsave(ushort opcode)
         {
             var mode = (opcode >> 3) & 7;
@@ -3775,7 +3788,7 @@ namespace Copper68k
                 // Once only the final physical write is outstanding, WB1
                 // completes it and the guest returns to the next instruction.
                 bool completed = address == unchecked(endAddress - 4) && ex.Fault.OperandAddress == address &&
-                    ex.TryCompleteNormalLongWrite(State.ProgramCounter);
+                    ex.TryCompleteNormalLongWrite(State.ProgramCounter, changesFlow: true);
                 if (completed && mode is 3 or 4)
                     WriteGeneralRegister(true, register, updatedAddressRegister);
                 throw;
