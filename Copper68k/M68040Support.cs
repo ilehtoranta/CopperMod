@@ -1698,13 +1698,21 @@ namespace Copper68k
                 StackedProgramCounter = nextPc
             };
 
-        internal void CompleteFaultedFpuLongWrite(M68kCpuState state, int pendingVector, ushort command, ExtF80 source)
+        internal bool TryCompleteNormalLongWrite(uint nextPc)
         {
             if (Fault.TranslationFault || !Fault.Write || Fault.OperandByteCount != 4 ||
                 Fault.AccessKind != M68kBusAccessKind.CpuDataWrite || !Fault.WriteValue.HasValue)
+                return false;
+
+            CompleteNormalWrite(nextPc);
+            return true;
+        }
+
+        internal void CompleteFaultedFpuLongWrite(M68kCpuState state, int pendingVector, ushort command, ExtF80 source)
+        {
+            if (!TryCompleteNormalLongWrite(state.ProgramCounter))
                 return;
 
-            CompleteNormalWrite(state.ProgramCounter);
             state.M68040Fpu.RecordMoveOut(state.LastInstructionProgramCounter);
             if (pendingVector != 0)
             {
@@ -3696,56 +3704,45 @@ namespace Copper68k
             }
 
             var byteSize = (uint)(CountFpuControlMaskBits(mask) * 4);
-            var address = GetFpuMemoryAddress(
-                mode,
-                register,
-                byteSize,
-                allowPcRelative: toControl);
-            if (toControl)
+            var address = mode switch
             {
-                var fpcr = 0u;
-                var fpsr = 0u;
-                var fpiar = 0u;
-                if ((mask & 0x1000) != 0)
+                3 => State.A[register],
+                4 => unchecked(State.A[register] - byteSize),
+                _ => GetFpuMemoryAddress(mode, register, byteSize, allowPcRelative: toControl)
+            };
+            var endAddress = unchecked(address + byteSize);
+            var updatedAddressRegister = mode == 4 ? address : endAddress;
+
+            try
+            {
+                for (int control = 0x1000; control >= 0x0400; control >>= 1)
                 {
-                    fpcr = ReadLong(address);
-                    address += 4;
+                    if ((mask & control) == 0)
+                        continue;
+
+                    if (toControl)
+                        SetFpuControlRegister(control, ReadLong(address));
+                    else
+                        WriteLong(address, GetFpuControlRegister(control));
+
+                    address = unchecked(address + 4);
                 }
-
-                if ((mask & 0x0800) != 0)
-                {
-                    fpsr = ReadLong(address);
-                    address += 4;
-                }
-
-                if ((mask & 0x0400) != 0)
-                {
-                    fpiar = ReadLong(address);
-                }
-
-                if ((mask & 0x1000) != 0) State.M68040Fpu.Fpcr = fpcr;
-                if ((mask & 0x0800) != 0) State.M68040Fpu.Fpsr = fpsr;
-                if ((mask & 0x0400) != 0) State.M68040Fpu.Fpiar = fpiar;
-                return false;
             }
-
-            if ((mask & 0x1000) != 0)
+            catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040 && !toControl)
             {
-                WriteLong(address, State.M68040Fpu.Fpcr);
-                address += 4;
+                // Once only the final physical write is outstanding, WB1
+                // completes it and the guest returns to the next instruction.
+                bool completed = address == unchecked(endAddress - 4) && ex.Fault.OperandAddress == address &&
+                    ex.TryCompleteNormalLongWrite(State.ProgramCounter);
+                if (completed && mode is 3 or 4)
+                    WriteGeneralRegister(true, register, updatedAddressRegister);
+                throw;
             }
 
-            if ((mask & 0x0800) != 0)
-            {
-                WriteLong(address, State.M68040Fpu.Fpsr);
-                address += 4;
-            }
-
-            if ((mask & 0x0400) != 0)
-            {
-                WriteLong(address, State.M68040Fpu.Fpiar);
-            }
-
+            // A retry starts from the original An, even if earlier operands
+            // already reached memory or their destination control register.
+            if (mode is 3 or 4)
+                WriteGeneralRegister(true, register, updatedAddressRegister);
             return false;
         }
 
