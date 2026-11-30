@@ -392,6 +392,37 @@ namespace Copper68k
             DiscardInstructionPrefetch(); CompleteTiming(M68kInstructionTimingKey.LineFException);
         }
 
+        protected override bool TryExecuteApproximateInstruction(ushort opcode)
+        {
+            if (!IsLongwordReadModifyWriteInstruction(opcode))
+                return base.TryExecuteApproximateInstruction(opcode);
+
+            var mode = (opcode >> 3) & 7;
+            var register = opcode & 7;
+            var destinationRegister = mode == 1 ? (opcode >> 9) & 7 : register;
+            var originalAddress = State.A[register];
+            var originalDestinationAddress = State.A[destinationRegister];
+            var originalStatus = State.StatusRegister;
+            try
+            {
+                return base.TryExecuteApproximateInstruction(opcode);
+            }
+            catch (M68040MmuFaultException ex) when (ex.Fault.AccessKind is
+                M68kBusAccessKind.CpuDataRead or M68kBusAccessKind.CpuDataWrite)
+            {
+                // The scalar decoder can update An and CCR before the memory
+                // access finishes. Format-4 RTE re-executes the instruction.
+                if (mode is 1 or 3 or 4)
+                {
+                    WriteGeneralRegister(true, register, originalAddress);
+                    if (destinationRegister != register)
+                        WriteGeneralRegister(true, destinationRegister, originalDestinationAddress);
+                }
+                State.StatusRegister = originalStatus;
+                throw;
+            }
+        }
+
         private bool IsLongwordReadModifyWriteFault(M68040MmuFault fault)
         {
             if (fault.OperandByteCount != 4 || fault.ReadOnlyOperand ||
@@ -400,7 +431,11 @@ namespace Copper68k
                 State.LastInstructionProgramCounter != ExecutionBoundaryProgramCounter)
                 return false;
 
-            var opcode = State.LastOpcode;
+            return IsLongwordReadModifyWriteInstruction(State.LastOpcode);
+        }
+
+        private static bool IsLongwordReadModifyWriteInstruction(ushort opcode)
+        {
             if ((opcode & 0x00c0) != 0x0080)
                 return false;
 

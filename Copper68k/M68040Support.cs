@@ -2948,7 +2948,8 @@ namespace Copper68k
                     _timing.SynchronizeNativeToMachine();
                 }
 
-                State.EnableM68020StackMode();
+                if (_profile.Model != M68kAcceleratorModel.M68060)
+                    State.EnableM68020StackMode();
                 return true;
             }
             catch (M68040MmuFaultException ex) when (_profile.Model == M68kAcceleratorModel.M68040 &&

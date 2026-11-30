@@ -9867,9 +9867,18 @@ namespace Copper68k
             BeginInstruction(opcode);
             _ = FetchWord();
             var register = opcode & 7;
-            var address = State.A[register] - 4;
+            var originalAddress = State.A[register];
+            var address = originalAddress - 4;
             WriteGeneralRegister(true, register, address);
-            WriteLong(address, 0);
+            try
+            {
+                WriteLong(address, 0);
+            }
+            catch (M68040MmuFaultException) when (_profile.Model == M68kAcceleratorModel.M68060)
+            {
+                WriteGeneralRegister(true, register, originalAddress);
+                throw;
+            }
             State.SetNegativeZero(0, M68kOperandSize.Long);
             State.SetFlag(M68kCpuState.Overflow, false);
             State.SetFlag(M68kCpuState.Carry, false);
