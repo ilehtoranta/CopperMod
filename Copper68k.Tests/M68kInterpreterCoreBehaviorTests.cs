@@ -3323,6 +3323,37 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData((int)M68kOpcodePlanDispatch.Scalar, 0)]
+	[InlineData((int)M68kOpcodePlanDispatch.Scalar, 2)]
+	[InlineData((int)M68kOpcodePlanDispatch.KindTable, 0)]
+	[InlineData((int)M68kOpcodePlanDispatch.KindTable, 2)]
+	[InlineData((int)M68kOpcodePlanDispatch.PackedPlan, 0)]
+	[InlineData((int)M68kOpcodePlanDispatch.PackedPlan, 2)]
+	public void M68000PredecrementMoveaLongSpendsAddressTimeBeforeSourceRead(int dispatch, int destination)
+	{
+		var bus = new M68000CycleCountingBus();
+		ushort opcode = (ushort)(0x2060 | (destination << 9));
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0x4E71, 0x4E71, 0x4E71));
+		Write(bus.Memory, 0x21FC, Words(0x1234, 0x5678));
+		using var cpu = CreateCycleParityCpu(bus, dispatch != (int)M68kOpcodePlanDispatch.Scalar,
+			(M68kOpcodePlanDispatch)dispatch);
+		cpu.State.A[0] = 0x2200;
+		cpu.ExecuteInstruction();
+		var previousFetch = bus.CpuBusPhases.Last(phase => phase.Address == 0x1006);
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var source = bus.CpuBusPhases.First();
+		Assert.Equal(0x21FCu, source.Address);
+		Assert.Equal(M68kBusAccessKind.CpuDataRead, source.AccessKind);
+		Assert.Equal(previousFetch.RequestedCycle + 6, source.RequestedCycle);
+		Assert.Equal(new uint[] { 0x21FC, 0x1008 }, bus.CpuBusPhases.Select(phase => phase.Address));
+		Assert.Equal(0x12345678u, cpu.State.A[destination]);
+		Assert.Equal(destination == 0 ? 0x12345678u : 0x21FCu, cpu.State.A[0]);
+	}
+
+	[Theory]
 	[InlineData((int)M68kOpcodePlanDispatch.Scalar)]
 	[InlineData((int)M68kOpcodePlanDispatch.KindTable)]
 	[InlineData((int)M68kOpcodePlanDispatch.PackedPlan)]

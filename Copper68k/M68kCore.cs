@@ -14498,12 +14498,12 @@ namespace Copper68k
         {
             if (sourceMode == 4 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames &&
                 (size is M68kOperandSize.Byte or M68kOperandSize.Word ||
-                 (size == M68kOperandSize.Long && destinationMode == 0)))
+                 (size == M68kOperandSize.Long && destinationMode is 0 or 1)))
             {
                 // The 68000 forms the decremented address before requesting the source.
                 // A longword move to a data register also polls IPL between the data words.
                 AddPendingInternalCycles(2);
-                return size == M68kOperandSize.Long;
+                return size == M68kOperandSize.Long && destinationMode == 0;
             }
 
             var extensionWordCount = GetMoveSourcePrefetchCount(sourceMode, sourceRegister, size);
