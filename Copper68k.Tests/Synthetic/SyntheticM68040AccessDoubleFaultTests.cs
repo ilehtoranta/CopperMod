@@ -859,6 +859,104 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
     }
 
     [Theory]
+    [InlineData("interpreter", "header")]
+    [InlineData("classic", "header")]
+    [InlineData("v2", "header")]
+    [InlineData("interpreter", "payload")]
+    [InlineData("classic", "payload")]
+    [InlineData("v2", "payload")]
+    [InlineData("interpreter", "save")]
+    [InlineData("classic", "save")]
+    [InlineData("v2", "save")]
+    public void FpuFrameFaultPreservesStateAndLongwordWidth(string engine, string stage)
+    {
+        const uint data = 0x4200;
+        const uint instructionPc = 0x2002;
+        const uint nextPc = 0x2004;
+        const uint oldFpiar = 0x12345678;
+        const uint restoredFpiar = 0xabcdef00;
+        bool save = stage == "save";
+        bool header = stage == "header";
+        var oldKind = save ? M68040FpuFrameKind.Busy : M68040FpuFrameKind.Idle;
+        uint initialAddress = save ? data + 0x64 : data;
+        uint faultAddress = header ? data : data + 0x60;
+        var memory = new FaultBus();
+        memory.Initialize(0x2000, 0x72ff, 2); // MOVEQ #-1,D1
+        memory.Initialize(instructionPc, save ? 0xf320u : 0xf358u, 2); // FSAVE -(A0) / FRESTORE (A0)+
+        memory.Initialize(nextPc, 0x60fa, 2);
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(Handler, 0x4e73, 2);
+        var bus = new ImmutableCodeBus(memory, 0x2006);
+        using var cpu = engine == "interpreter"
+            ? M68kCoreFactory.Default.Create(M68kCpuModel.M68040, bus)
+            : M68kJitCore.CreateM68040ForTesting(bus, enableV2: engine == "v2");
+        cpu.Reset(engine == "interpreter" ? instructionPc : 0x2000, 0x4700);
+        if (cpu is M68kJitCore warm)
+        {
+            warm.State.CacheControlRegister = 0x8000;
+            for (int n = 0; n < 150; n++)
+            {
+                warm.State.A[0] = initialAddress;
+                warm.ExecuteInstructions(3, warm.State.Cycles + 1000, new Boundary());
+            }
+            warm.ResetForBenchmark(0x2000, 0x4700);
+        }
+        cpu.State.A[0] = initialAddress;
+        cpu.State.CacheControlRegister = 0x8000;
+        var fpu = cpu.State.M68040Fpu;
+        fpu.RestoreStateFrame(oldKind);
+        fpu.Fpiar = oldFpiar;
+        fpu.LastStateFrameAddress = 0x1900;
+        memory.Initialize(data, header || save ? 0u : 0x41600000u, 4);
+        memory.Initialize(data + 0x28, restoredFpiar, 4);
+        memory.Accesses.Clear();
+        memory.Arm(header ? data + 2 : faultAddress, save ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead);
+        var sequence = cpu.State.ExceptionSequence;
+        if (cpu is M68kJitCore jit)
+        {
+            var v2Hits = jit.Counters.V2TraceHits;
+            var fallbacks = jit.Counters.FallbackInstructions;
+            var boundary = new Boundary(() => cpu.State.ExceptionSequence == sequence);
+            Assert.Equal(2, jit.ExecuteInstructions(2, jit.State.Cycles + 1000, boundary));
+            Assert.Equal(2, boundary.Instructions);
+            Assert.Equal(fallbacks, jit.Counters.FallbackInstructions);
+            Assert.Equal(engine == "v2", jit.Counters.V2TraceHits > v2Hits);
+        }
+        else
+        {
+            cpu.ExecuteInstruction();
+        }
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        var rejected = Assert.Single(memory.Rejected);
+        Assert.Equal((faultAddress, 4), (rejected.Address, rejected.Width));
+        Assert.Equal(initialAddress, cpu.State.A[0]);
+        Assert.Equal(oldKind, fpu.StateFrameKind);
+        Assert.Equal(oldFpiar, fpu.Fpiar);
+        Assert.Equal(0x1900u, fpu.LastStateFrameAddress);
+        if (save)
+        {
+            Assert.Equal(0x41600000u, memory.Peek(data, 4));
+            return; // Physical FSAVE errors may leave a partial frame in memory.
+        }
+
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
+        Assert.Equal(instructionPc, memory.Peek(frame + 2, 4));
+        Assert.Equal(0x0105u, memory.Peek(frame + 12, 2));
+        Assert.Equal(faultAddress, memory.Peek(frame + 20, 4));
+        Execute(cpu); // RTE
+        Assert.Equal(instructionPc, cpu.State.ProgramCounter);
+        Execute(cpu);
+        Assert.Equal(nextPc, cpu.State.ProgramCounter);
+        Assert.Equal(data + (header ? 4u : 0x64u), cpu.State.A[0]);
+        Assert.Equal(header ? M68040FpuFrameKind.Null : M68040FpuFrameKind.Busy, fpu.StateFrameKind);
+        Assert.Equal(header ? 0u : restoredFpiar, fpu.Fpiar);
+        Assert.Equal(data, fpu.LastStateFrameAddress);
+    }
+
+    [Theory]
     [InlineData(false, 0)] [InlineData(false, 1)] [InlineData(false, 2)] [InlineData(false, 3)]
     [InlineData(true, 0)] [InlineData(true, 1)] [InlineData(true, 2)] [InlineData(true, 3)]
     public void WarmMove16FaultKeepsBurstOrderAndWritebackData(bool write, int faultBeat)

@@ -12794,26 +12794,28 @@ namespace Copper68k
             var stateFrame = M68040FpuHelpers.CurrentStateFrame(State.M68040Fpu);
             var header = (ushort)(stateFrame >> 16);
             var size = M68040FpuHelpers.StateFrameSize(header);
-            var address = ResolveM68040FpuStateFrameAddress(ea, size, applySideEffects: true);
-            State.M68040Fpu.LastStateFrameAddress = address;
-            State.M68040Fpu.LastStateFrameHeader = header;
-            State.M68040Fpu.LastStateFrameSize = size;
-            State.M68040Fpu.LastStateFrameRestore = false;
+            var address = ResolveM68040FpuStateFrameAddress(ea, size);
             for (var offset = 0u; offset < size; offset += 4)
             {
                 WriteMemoryValue(
-                    address + offset,
+                    unchecked(address + offset),
                     M68040FpuHelpers.GetStateFrameLong(State.M68040Fpu, offset),
                     M68kOperandSize.Long);
             }
 
+            if (ea.Kind == M68kJitEaKind.AddressPredecrement)
+                SetAddressRegister(ea.Register, address);
+            State.M68040Fpu.LastStateFrameAddress = address;
+            State.M68040Fpu.LastStateFrameHeader = header;
+            State.M68040Fpu.LastStateFrameSize = size;
+            State.M68040Fpu.LastStateFrameRestore = false;
             State.M68040Fpu.ConsumeSavedStateFrame();
         }
 
         private bool RestoreM68040FpuStateFrame(M68kDecodedEa ea)
         {
-            var address = ResolveM68040FpuStateFrameAddress(ea, M68040FpuHelpers.IdleStateFrameSize, applySideEffects: false);
-            var header = (ushort)ReadMemoryValue(address, M68kOperandSize.Word);
+            var address = ResolveM68040FpuStateFrameAddress(ea, M68040FpuHelpers.IdleStateFrameSize);
+            var header = (ushort)(ReadMemoryValue(address, M68kOperandSize.Long) >> 16);
             if (!M68040FpuHelpers.TryGetStateFrameKind(header, out var kind))
             {
                 RaiseM68040Format0Exception(14, State.LastInstructionProgramCounter, 34);
@@ -12821,41 +12823,23 @@ namespace Copper68k
             }
 
             var size = M68040FpuHelpers.StateFrameSize(header);
-            if (kind == M68040FpuFrameKind.Null)
-            {
-                State.M68040Fpu.Reset();
-            }
-            else
-            {
-                State.M68040Fpu.RestoreStateFrame(kind);
-                for (var offset = 4u; offset < size; offset += 4)
-                {
-                    M68040FpuHelpers.RestoreStateFrameLong(
-                        State.M68040Fpu,
-                        offset,
-                        ReadMemoryValue(address + offset, M68kOperandSize.Long));
-                }
-            }
+            Span<uint> payload = stackalloc uint[(int)(size / 4) - 1];
+            for (int i = 0; i < payload.Length; i++)
+                payload[i] = ReadMemoryValue(unchecked(address + (uint)(i + 1) * 4), M68kOperandSize.Long);
 
-            State.M68040Fpu.LastStateFrameAddress = address;
-            State.M68040Fpu.LastStateFrameHeader = header;
-            State.M68040Fpu.LastStateFrameSize = size;
-            State.M68040Fpu.LastStateFrameRestore = true;
+            M68040FpuHelpers.CommitRestoredStateFrame(State.M68040Fpu, address, header, kind, payload);
             if (ea.Kind == M68kJitEaKind.AddressPostincrement)
-            {
-                State.A[ea.Register] = address + size;
-            }
+                SetAddressRegister(ea.Register, unchecked(address + size));
 
             return false;
         }
 
-        private uint ResolveM68040FpuStateFrameAddress(M68kDecodedEa ea, uint byteSize, bool applySideEffects)
+        private uint ResolveM68040FpuStateFrameAddress(M68kDecodedEa ea, uint byteSize)
         {
             return ea.Kind switch
             {
-                M68kJitEaKind.AddressIndirect => State.A[ea.Register],
-                M68kJitEaKind.AddressPostincrement => ResolveM68040FpuPostincrement(ea.Register, byteSize, applySideEffects),
-                M68kJitEaKind.AddressPredecrement => ResolveM68040FpuPredecrement(ea.Register, byteSize, applySideEffects),
+                M68kJitEaKind.AddressIndirect or M68kJitEaKind.AddressPostincrement => State.A[ea.Register],
+                M68kJitEaKind.AddressPredecrement => unchecked(State.A[ea.Register] - byteSize),
                 M68kJitEaKind.AddressDisplacement => unchecked((uint)(State.A[ea.Register] + (int)(short)ea.Extension0)),
                 M68kJitEaKind.AbsoluteLong => ((uint)ea.Extension0 << 16) | ea.Extension1,
                 _ => throw new M68kEmulationException("MC68040 FPU state-frame address is not memory-addressable.")

@@ -671,7 +671,25 @@ namespace Copper68k
             };
         }
 
-        public static void RestoreStateFrameLong(M68040FpuState fpu, uint offset, uint value)
+        internal static void CommitRestoredStateFrame(
+            M68040FpuState fpu, uint address, ushort header, M68040FpuFrameKind kind, ReadOnlySpan<uint> payload)
+        {
+            if (kind == M68040FpuFrameKind.Null)
+                fpu.Reset();
+            else
+            {
+                fpu.RestoreStateFrame(kind);
+                for (int i = 0; i < payload.Length; i++)
+                    RestoreStateFrameLong(fpu, (uint)(i + 1) * 4, payload[i]);
+            }
+
+            fpu.LastStateFrameAddress = address;
+            fpu.LastStateFrameHeader = header;
+            fpu.LastStateFrameSize = (uint)(payload.Length + 1) * 4;
+            fpu.LastStateFrameRestore = true;
+        }
+
+        private static void RestoreStateFrameLong(M68040FpuState fpu, uint offset, uint value)
         {
             if (offset == 0)
             {
@@ -1960,6 +1978,46 @@ namespace Copper68k
 
         private bool CrossesPage(uint address, uint bytes)
             => !_mmu.DirectIdentityAccessEnabled && (address & _mmu.OffsetMask) + bytes > _mmu.OffsetMask + 1;
+
+        internal void ValidateFsavePages(uint address, uint size, ref long cycle)
+        {
+            if (_mmu.BypassTranslation || !CrossesPage(address, size))
+                return;
+
+            // MC68040UM 7.6.2: validate both pages before the first frame write.
+            // Only translation is checked here. The real transfers see bus errors.
+            _translationCycle = cycle;
+            _timedTranslation = true;
+            try
+            {
+                ValidateFsavePage(address, 4);
+                uint firstPageBytes = _mmu.OffsetMask - (address & _mmu.OffsetMask) + 1;
+                uint nextPage = unchecked(address + firstPageBytes);
+                int splitBytes = (int)(firstPageBytes & 3);
+                try
+                {
+                    ValidateFsavePage(nextPage, 4 - splitBytes);
+                }
+                catch (M68040MmuFaultException ex) when (splitBytes != 0)
+                {
+                    throw WithSplitOperand(ex, unchecked(nextPage - (uint)splitBytes), 4, null);
+                }
+            }
+            finally
+            {
+                cycle = _translationCycle;
+                _timedTranslation = false;
+            }
+        }
+
+        private void ValidateFsavePage(uint address, int byteCount)
+        {
+            const M68kBusAccessKind kind = M68kBusAccessKind.CpuDataWrite;
+            if (!_mmu.TryTranslate(address, kind, write: true, supervisor: true,
+                _readPhysicalLong, out _, out var fault, _writePhysicalLong))
+                throw new M68040MmuFaultException(
+                    WithStackedProgramCounter(fault with { ByteCount = byteCount, TranslationFault = true }, address, kind));
+        }
 
         private M68040MmuFaultException WithSplitOperand(M68040MmuFaultException ex, uint address, int byteCount, uint? writeValue)
             => new(ex.Fault with
@@ -3522,20 +3580,18 @@ namespace Copper68k
             var header = (ushort)(stateFrame >> 16);
             var size = M68040FpuHelpers.StateFrameSize(header);
             var address = GetFpuStateFrameAddress(mode, register, size, restore: false);
+            _timedBus.ValidateFsavePages(address, size);
+            for (var offset = 0u; offset < size; offset += 4)
+            {
+                WriteLong(unchecked(address + offset), M68040FpuHelpers.GetStateFrameLong(State.M68040Fpu, offset));
+            }
+
+            if (mode == 4)
+                WriteGeneralRegister(true, register, address);
             State.M68040Fpu.LastStateFrameAddress = address;
             State.M68040Fpu.LastStateFrameHeader = header;
             State.M68040Fpu.LastStateFrameSize = size;
             State.M68040Fpu.LastStateFrameRestore = false;
-            for (var offset = 0u; offset < size; offset += 4)
-            {
-                WriteLong(address + offset, M68040FpuHelpers.GetStateFrameLong(State.M68040Fpu, offset));
-            }
-
-            if (mode == 3)
-            {
-                State.A[register] = address + size;
-            }
-
             State.M68040Fpu.ConsumeSavedStateFrame();
             return false;
         }
@@ -3561,7 +3617,7 @@ namespace Copper68k
                 register,
                 M68040FpuHelpers.IdleStateFrameSize,
                 restore: true);
-            var header = ReadWord(address);
+            var header = (ushort)(ReadLong(address) >> 16);
             if (!M68040FpuHelpers.TryGetStateFrameKind(header, out var kind))
             {
                 RaiseFormat0Exception(14, State.LastInstructionProgramCounter, M68kInstructionTimingKey.FormatError);
@@ -3569,30 +3625,13 @@ namespace Copper68k
             }
 
             var size = M68040FpuHelpers.StateFrameSize(header);
-            if (kind == M68040FpuFrameKind.Null)
-            {
-                State.M68040Fpu.Reset();
-            }
-            else
-            {
-                State.M68040Fpu.RestoreStateFrame(kind);
-                for (var offset = 4u; offset < size; offset += 4)
-                {
-                    M68040FpuHelpers.RestoreStateFrameLong(
-                        State.M68040Fpu,
-                        offset,
-                        ReadLong(address + offset));
-                }
-            }
+            Span<uint> payload = stackalloc uint[(int)(size / 4) - 1];
+            for (int i = 0; i < payload.Length; i++)
+                payload[i] = ReadLong(unchecked(address + (uint)(i + 1) * 4));
 
-            State.M68040Fpu.LastStateFrameAddress = address;
-            State.M68040Fpu.LastStateFrameHeader = header;
-            State.M68040Fpu.LastStateFrameSize = size;
-            State.M68040Fpu.LastStateFrameRestore = true;
+            M68040FpuHelpers.CommitRestoredStateFrame(State.M68040Fpu, address, header, kind, payload);
             if (mode == 3)
-            {
-                State.A[register] = address + size;
-            }
+                WriteGeneralRegister(true, register, unchecked(address + size));
 
             return false;
         }
@@ -4422,7 +4461,7 @@ namespace Copper68k
             {
                 2 => State.A[register],
                 3 when restore => State.A[register],
-                4 when !restore => PredecrementAddress(register, byteSize),
+                4 when !restore => unchecked(State.A[register] - byteSize),
                 5 => unchecked((uint)(State.A[register] + (int)(short)FetchWord())),
                 6 => GetFpuIndexedAddress(State.A[register]),
                 7 when register == 0 => unchecked((uint)(int)(short)FetchWord()),

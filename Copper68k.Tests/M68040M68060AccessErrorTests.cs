@@ -649,6 +649,95 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
+    [InlineData(0x2fc0u, 0x3000u, 0x0405u, 0u)]
+    [InlineData(0x2fc2u, 0x2ffeu, 0x0c05u, 0u)]
+    [InlineData(0x2fc0u, 0x3000u, 0x0405u, 0xb005u)]
+    [InlineData(0x2fc2u, 0x2ffeu, 0x0c05u, 0xb005u)]
+    public void FsaveChecksBothPagesBeforeWritingAnyFrameLongword(
+        uint address, uint faultAddress, uint status, uint blockedDescriptor)
+    {
+        const uint frameSize = 0x64;
+        const uint sentinel = 0xaabbccdd;
+        var bus = NewBus(0xf320, 0x4e71); // FSAVE -(A0)
+        bus.Initialize(0x6000, 0x4e73, 2);
+        bus.Initialize(address + 0x7000, sentinel, 4);
+        bus.Initialize(0x440c, blockedDescriptor, 4);
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.A[0] = address + frameSize;
+        var fpu = cpu.State.M68040Fpu;
+        fpu.RestoreStateFrame(M68040FpuFrameKind.Busy);
+        fpu.LastStateFrameAddress = 0x1230;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Equal(address + frameSize, cpu.State.A[0]);
+        Assert.Equal(sentinel, bus.Peek(address + 0x7000, 4));
+        Assert.DoesNotContain(bus.Accesses, access => access.Write &&
+            (access.Address >= address + 0x7000 && access.Address < 0xa000 ||
+             access.Address >= 0xb000 && access.Address < 0xb000 + frameSize));
+        Assert.Equal(M68040FpuFrameKind.Busy, fpu.StateFrameKind);
+        Assert.Equal(0x1230u, fpu.LastStateFrameAddress);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(status, bus.Peek(frame + 12, 2));
+        Assert.Equal(0u, bus.Peek(frame + 18, 2));
+        Assert.Equal(faultAddress, bus.Peek(frame + 20, 4));
+
+        bus.Initialize(0x440c, 0xb001, 4);
+        cpu.State.M68040Mmu.Flush();
+        cpu.ExecuteInstruction(); // RTE returns to FSAVE after the mapping repair.
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+        Assert.Equal(address, cpu.State.A[0]);
+        Assert.Equal(address, fpu.LastStateFrameAddress);
+        Assert.Equal(0x41600000u, bus.Peek(address + 0x7000, 4));
+        Assert.Equal(M68040FpuFrameKind.Idle, fpu.StateFrameKind);
+    }
+
+    [Fact]
+    public void FrestoreNullHeaderReadsAcrossBothPagesBeforeClearingFpuState()
+    {
+        const uint address = 0x2ffe;
+        var bus = NewBus(0xf358, 0x4e71); // FRESTORE (A0)+
+        bus.Initialize(0x6000, 0x4e73, 2);
+        bus.Initialize(0x9ffe, 0, 2);
+        bus.Initialize(0xb000, 0x1234, 2); // Low half of header is not a format field.
+        bus.Initialize(0x440c, 0, 4);
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.A[0] = address;
+        var fpu = cpu.State.M68040Fpu;
+        fpu.RestoreStateFrame(M68040FpuFrameKind.Idle);
+        fpu.Fpiar = 0x12345678;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        Assert.Equal(0x6000u, cpu.State.ProgramCounter);
+        Assert.Equal(address, cpu.State.A[0]);
+        Assert.Equal(M68040FpuFrameKind.Idle, fpu.StateFrameKind);
+        Assert.Equal(0x12345678u, fpu.Fpiar);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x0d05u, bus.Peek(frame + 12, 2));
+        Assert.Equal(address, bus.Peek(frame + 20, 4));
+
+        bus.Initialize(0x440c, 0xb001, 4);
+        cpu.State.M68040Mmu.Flush();
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+        Assert.Equal(address + 4, cpu.State.A[0]);
+        Assert.Equal(M68040FpuFrameKind.Null, fpu.StateFrameKind);
+        Assert.Equal(0u, fpu.Fpiar);
+    }
+
+    [Theory]
     [InlineData(M68kCpuModel.M68040, 0x0e98, false, false)]
     [InlineData(M68kCpuModel.M68040, 0x0ea0, false, false)]
     [InlineData(M68kCpuModel.M68040, 0x0e98, true, false)]

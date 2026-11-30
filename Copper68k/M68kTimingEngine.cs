@@ -1997,6 +1997,24 @@ namespace Copper68k
             return result;
         }
 
+        internal void ValidateFsavePages(uint address, uint size)
+        {
+            if (_m68040LogicalBus is not { IsM68040: true } logicalBus)
+                return;
+
+            var start = GetBusRequestMachineCycle();
+            var cycle = start;
+            try
+            {
+                logicalBus.ValidateFsavePages(address, size, ref cycle);
+            }
+            finally
+            {
+                if (cycle > start)
+                    _timing.CompleteBlockingBusAccess(cycle);
+            }
+        }
+
         public byte ReadByte(uint address, M68kBusAccessKind accessKind)
         {
             if (_fastMemoryBus is not null &&
