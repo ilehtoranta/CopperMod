@@ -117,6 +117,76 @@ public sealed class M68040FastRamLoopTests
         Assert.Equal(count, compiled.GetJitStatistics().CompiledInstructions - before);
     }
 
+    [Theory]
+    [InlineData(M68kBusAccessKind.CpuDataRead, false, 4, false)]
+    [InlineData(M68kBusAccessKind.CpuDataRead, false, 4, true)]
+    [InlineData(M68kBusAccessKind.CpuDataRead, true, 2, false)]
+    [InlineData(M68kBusAccessKind.CpuDataWrite, true, 2, false)]
+    [InlineData(M68kBusAccessKind.CpuInstructionFetch, false, 2, false)]
+    public void FastRamLoopPreservesFaultsAfterABusMapChange(
+        M68kBusAccessKind kind, bool unaligned, int width, bool resume)
+    {
+        uint stackTop = kind == M68kBusAccessKind.CpuDataWrite ? Stack + 2 : Stack;
+        var controlBus = new FastRamBus(stackTop: stackTop);
+        var compiledBus = new FastRamBus(stackTop: stackTop);
+        using var control = CreateCpu(controlBus, jit: false);
+        using var compiled = CreateCpu(compiledBus, jit: true);
+        const uint vectors = Code + 0x800;
+        const uint handler = Callee + 0x40;
+        foreach (var (cpu, bus) in new[] { (control, controlBus), (compiled, compiledBus) })
+        {
+            cpu.State.VectorBaseRegister = vectors;
+            if (kind == M68kBusAccessKind.CpuDataRead && unaligned)
+                cpu.State.A[0] = Operand + 2;
+            var cycle = cpu.State.Cycles;
+            bus.WriteLong(vectors + 8, handler, ref cycle, M68kBusAccessKind.CpuDataWrite);
+            bus.PatchWord(handler, 0x4e72); // STOP #$2700
+            bus.PatchWord(handler + 2, 0x2700);
+        }
+
+        const int warmup = LoopLength * 4;
+        Assert.Equal(warmup, control.ExecuteInstructions(warmup, warmup, new SliceBoundary(true)));
+        Assert.Equal(warmup, compiled.ExecuteInstructions(warmup, warmup, new SliceBoundary(true)));
+        Assert.Equal(Code, control.State.ProgramCounter);
+        AssertSameState(control, controlBus, compiled, compiledBus);
+        if (!unaligned)
+            Assert.True(compiled.Counters.V2BoundLapInstructions > 0, DescribeExecution(compiled));
+        if (resume)
+        {
+            const int count = LoopLength + 2;
+            var stopAtCallee = control.State.Cycles + count;
+            var partial = new SliceBoundary(true);
+            Assert.Equal(count, control.ExecuteInstructions(count, stopAtCallee, new SliceBoundary(true)));
+            Assert.Equal(count, compiled.ExecuteInstructions(count, stopAtCallee, partial));
+            Assert.Equal(count, partial.LargestBusBatch);
+            Assert.Equal(Callee, compiled.State.ProgramCounter);
+            AssertSameState(control, controlBus, compiled, compiledBus);
+        }
+
+        uint denied = kind switch
+        {
+            M68kBusAccessKind.CpuInstructionFetch => Callee + 4,
+            M68kBusAccessKind.CpuDataWrite => stackTop - 2,
+            _ => unaligned ? Operand + 4 : stackTop - 4,
+        };
+        controlBus.DenyTransfer(denied, width, kind);
+        var boundary = new SliceBoundary(true);
+        if (unaligned)
+            compiledBus.DenyTransfer(denied, width, kind);
+        else
+            boundary.AtBatchEntry = () => compiledBus.DenyTransfer(denied, width, kind);
+        var deadline = control.State.Cycles + LoopLength;
+        control.ExecuteInstructions(LoopLength, deadline, new SliceBoundary(true));
+        compiled.ExecuteInstructions(LoopLength, deadline, boundary);
+
+        Assert.Null(boundary.AtBatchEntry);
+        Assert.Equal(2, control.State.LastExceptionVector);
+        Assert.Equal(2, compiled.State.LastExceptionVector);
+        Assert.Equal(control.State.LastExceptionStackedProgramCounter, compiled.State.LastExceptionStackedProgramCounter);
+        Assert.Equal(control.State.LastExceptionStatusRegister, compiled.State.LastExceptionStatusRegister);
+        AssertSameState(control, controlBus, compiled, compiledBus);
+    }
+
     [Fact]
     public void AHotFastRamLoopMatchesTheInterpreterAtTheSameDeadline()
     {
@@ -421,7 +491,7 @@ public sealed class M68040FastRamLoopTests
     private static M68kJitCore CreateCpu(FastRamBus bus, bool jit)
     {
         var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: jit, enableUncachedFastRamTraces: jit);
-        cpu.Reset(Code, Stack);
+        cpu.Reset(Code, bus.StackTop);
         cpu.State.A[0] = Operand;
         cpu.State.A[4] = Timer;
         cpu.State.D[2] = 100;
@@ -485,18 +555,33 @@ public sealed class M68040FastRamLoopTests
         public void AfterPureCpuTraceBatch(long previousCycle, long currentCycle, int instructionCount) { }
     }
 
-    private sealed class FastRamBus : IM68kBus, IM68kCodeReader, IM68kJitBus, IM68kJitFastMemoryBus
+    private sealed class FastRamBus
+        : IM68kBus, IM68kCodeReader, IM68kJitBus, IM68kJitFastMemoryBus, IM68kStablePhysicalAddressMap
     {
         internal byte[] Memory { get; }
         private readonly uint _stack;
+        private (uint Address, int Width, M68kBusAccessKind Kind)? _denied;
+        internal uint StackTop => _stack;
+        public uint CpuPhysicalAddressMapGeneration { get; private set; }
+
+        internal void DenyTransfer(uint address, int width, M68kBusAccessKind kind)
+        {
+            _denied = (address, width, kind);
+            CpuPhysicalAddressMapGeneration++;
+        }
+
+        public bool IsCpuPhysicalAddressMapped(uint address, int byteCount, M68kBusAccessKind kind)
+            => _denied is not { } denied || kind != denied.Kind ||
+                unchecked(denied.Address - address) >= (uint)byteCount ||
+                (byteCount != denied.Width && byteCount < 256);
         internal bool StackObserved { get; set; }
         private readonly uint[] _generations = new uint[16];
         public event Action<uint, int>? JitCodeRangeWritten;
 
-        internal FastRamBus(bool fusionFixture = false, bool mappedFixture = false)
+        internal FastRamBus(bool fusionFixture = false, bool mappedFixture = false, uint stackTop = Stack)
         {
             Memory = new byte[mappedFixture ? 0x6000 : 0x1000];
-            _stack = mappedFixture ? MappedStack : Stack;
+            _stack = mappedFixture ? MappedStack : stackTop;
             if (mappedFixture)
             {
                 BinaryPrimitives.WriteUInt32BigEndian(At(RootTable, 4), PointerTable | 2);

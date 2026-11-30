@@ -468,7 +468,9 @@ namespace Copper68k
                             M68kJitEaKind.AbsoluteWord => unchecked((uint)(short)source.Extension0),
                             _ => throw Unsupported(instruction),
                         };
-                        if ((address & 1) != 0 || address >= 0x01000000)
+                        // A misaligned 040 longword can fault on an individual
+                        // bus fragment, which an elided read cannot represent.
+                        if ((address & 3) != 0 || address >= 0x01000000)
                             throw Unsupported(instruction);
                         var slot = readAddresses.IndexOf(address);
                         if (slot < 0)
@@ -509,7 +511,7 @@ namespace Copper68k
                 var stackStart = _entryAddress[7] - (uint)stackSize;
                 _stackAddress = stackStart;
                 _stackLength = stackSize;
-                if ((stackStart & 1) != 0 || stackStart >= 0x01000000 ||
+                if ((stackStart & 3) != 0 || stackStart >= 0x01000000 ||
                     !bus.TryGetJitUnwatchedFastRam(stackStart, stackSize, out var stackMemory, out var stackOffset))
                     throw new InvalidOperationException("Stack writes are outside exclusive, unwatched Fast RAM.");
                 foreach (var address in readAddresses)
@@ -568,7 +570,8 @@ namespace Copper68k
                 var bus = cpu._fastMemoryBus!;
                 foreach (var pair in _codePages)
                 {
-                    if (!cpu.CanUseFastRamLoopAddress(pair.Key, 256, M68kBusAccessKind.CpuInstructionFetch))
+                    if (!cpu.CanUseFastRamLoopAddress(pair.Key, 256, M68kBusAccessKind.CpuInstructionFetch) ||
+                        !cpu.IsM68040PhysicalAddressMapped(pair.Key, 256, M68kBusAccessKind.CpuInstructionFetch))
                         return false;
                     if (cpu._jitBus!.GetJitCodePageGeneration(pair.Key) != pair.Value)
                     {
@@ -580,10 +583,21 @@ namespace Copper68k
                 }
                 if (!cpu.CanUseFastRamLoopAddress(_stackAddress, _stackLength, M68kBusAccessKind.CpuDataWrite) ||
                     !cpu.CanUseFastRamLoopAddress(_stackAddress, _stackLength, M68kBusAccessKind.CpuDataRead) ||
-                    !cpu.IsM68040PhysicalAddressMapped(_stackAddress, _stackLength, M68kBusAccessKind.CpuDataWrite) ||
                     !bus.TryGetJitUnwatchedFastRam(_stackAddress, _stackLength, out var stack, out var offset) ||
                     !ReferenceEquals(stack, _memory.Stack) || offset + _stackLength != _memory.StackStart)
                     return false;
+                // Both the BSR write and the RTS read must remain valid even
+                // though the loop can elide the physical access to a return word.
+                if (cpu._physicalAddressMap != null)
+                {
+                    for (int slot = 0; slot < _stackLength; slot += 4)
+                    {
+                        uint address = _stackAddress + (uint)slot;
+                        if (!cpu.IsM68040PhysicalAddressMapped(address, 4, M68kBusAccessKind.CpuDataWrite) ||
+                            !cpu.IsM68040PhysicalAddressMapped(address, 4, M68kBusAccessKind.CpuDataRead))
+                            return false;
+                    }
+                }
                 for (var i = 0; i < _reads.Length; i++)
                 {
                     if (!cpu.CanUseFastRamLoopAddress(_reads[i], 4, M68kBusAccessKind.CpuDataRead) ||
