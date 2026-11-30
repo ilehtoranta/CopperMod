@@ -12341,6 +12341,7 @@ namespace Copper68k
                         fpu.Fpsr = previousFpsr;
                         if (destination.Kind is M68kJitEaKind.AddressPredecrement or M68kJitEaKind.AddressPostincrement)
                             SetAddressRegister(destination.Register, originalAddressRegister);
+                        ex.RetainLongwordWriteback();
                         throw;
                     }
 

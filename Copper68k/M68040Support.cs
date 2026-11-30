@@ -1664,11 +1664,14 @@ namespace Copper68k
         uint? IntegerWriteSource = null,
         bool CompletedFlowChange = false,
         (int Vector, uint EffectiveAddress)? FpuPostInstructionException = null,
-        bool ReadOnlyOperand = false)
+        bool ReadOnlyOperand = false,
+        bool PendingLongwordWriteback = false)
     {
         internal const uint TransparentTranslationHit = 0x04; // MC68060 FSLW TTR.
         internal uint OperandAddress => SplitOperand?.Address ?? LogicalAddress;
         internal int OperandByteCount => SplitOperand?.ByteCount ?? ByteCount;
+        internal bool HasLongwordWriteValue => Write && OperandByteCount == 4 &&
+            AccessKind == M68kBusAccessKind.CpuDataWrite && WriteValue.HasValue;
     }
 
     internal sealed class UnsupportedM68040InstructionException : M68kEmulationException
@@ -1725,12 +1728,17 @@ namespace Copper68k
 
         internal bool TryCompleteNormalLongWrite(uint nextPc, bool changesFlow = false)
         {
-            if (!Fault.Write || Fault.OperandByteCount != 4 ||
-                Fault.AccessKind != M68kBusAccessKind.CpuDataWrite || !Fault.WriteValue.HasValue)
+            if (!Fault.HasLongwordWriteValue)
                 return false;
 
             CompleteNormalWrite(nextPc, changesFlow);
             return true;
+        }
+
+        internal void RetainLongwordWriteback()
+        {
+            if (Fault.HasLongwordWriteValue)
+                Fault = Fault with { PendingLongwordWriteback = true };
         }
 
         internal void CompleteFaultedFpuLongWrite(
@@ -2721,7 +2729,7 @@ namespace Copper68k
                 return true;
             }
 
-            if (fault.MovemEffectiveAddress.HasValue)
+            if (fault.PendingLongwordWriteback || fault.MovemEffectiveAddress.HasValue)
             {
                 RaiseMmuFault(fault with
                 {
@@ -3843,6 +3851,8 @@ namespace Copper68k
                     ex.TryCompleteNormalLongWrite(State.ProgramCounter, changesFlow: true);
                 if (completed && mode is 3 or 4)
                     WriteGeneralRegister(true, register, updatedAddressRegister);
+                else if (!completed)
+                    ex.RetainLongwordWriteback();
                 throw;
             }
 
@@ -3945,9 +3955,9 @@ namespace Copper68k
                 bool completed = finalSlot && ex.Fault.OperandAddress == unchecked(slotAddress + 8) &&
                     ex.TryCompleteNormalLongWrite(State.ProgramCounter, changesFlow: true); // FMOVEM triggers T0.
                 if (completed && predecrementEa)
-                {
                     WriteGeneralRegister(true, register, slotAddress);
-                }
+                else if (!completed)
+                    ex.RetainLongwordWriteback();
                 throw;
             }
 
@@ -3995,6 +4005,8 @@ namespace Copper68k
                 fpu.Fpsr = previousFpsr;
                 if (((opcode >> 3) & 7) is 3 or 4)
                     WriteGeneralRegister(true, register, originalAddressRegister);
+                if (_profile.Model == M68kAcceleratorModel.M68040)
+                    ex.RetainLongwordWriteback();
                 throw;
             }
 
@@ -4638,8 +4650,8 @@ namespace Copper68k
                     return;
                 }
                 bool movem = fault.MovemEffectiveAddress.HasValue;
-                if (fault.CompletedNormalWrite || fault.CompletedMovesWrite ||
-                    (movem && fault.Write && !fault.TranslationFault && fault.WriteValue.HasValue))
+                if (fault.CompletedNormalWrite || fault.CompletedMovesWrite || fault.PendingLongwordWriteback ||
+                    (movem && fault.Write && fault.WriteValue.HasValue))
                 {
                     RaiseNormalWriteAccessFault(fault, pc);
                     return;
@@ -4724,7 +4736,8 @@ namespace Copper68k
             // MC68040UM 8.4.6.5/7: WB1 holds a physical fault's bus-aligned
             // data. WB2 holds a page fault's register-aligned data before address
             // translation. Completed stores resume after the guest's writeback.
-            // MOVEM retains its original EA for continuation.
+            // Incomplete transfers retain the instruction PC. MOVEM also keeps
+            // its calculated EA so RTE can start at the operand stage.
             var savedSr = State.StatusRegister;
             var bytes = fault.OperandByteCount;
             var address = fault.OperandAddress;
