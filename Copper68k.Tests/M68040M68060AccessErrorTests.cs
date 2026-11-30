@@ -766,8 +766,9 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal(address, cpu.State.A[0]);
         Assert.Equal(value >> 16, bus.Peek(firstHalf, 2));
         Assert.Equal(0u, bus.Peek(secondHalf, 2));
-        Assert.Equal(7, FirstPageWrites());
-        Assert.Equal(2, bus.Accesses.Count(access => access.Write && access.Address == firstHalf && access.Width == 2));
+        var expectedFirstPageWrites = Enumerable.Range(0, 11).Select(i => (0x9feau + (uint)i * 2, 2))
+            .Append((firstHalf, 2)).ToArray();
+        Assert.Equal(expectedFirstPageWrites, FirstPageWrites());
 
         if (translationFault)
         {
@@ -792,10 +793,12 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal(0x1004u, cpu.State.ProgramCounter);
         Assert.Equal(address, cpu.State.A[0]);
         Assert.Equal(value & 0xffff, bus.Peek(secondHalf, 2));
-        Assert.Equal(translationFault ? 14 : 7, FirstPageWrites());
+        Assert.Equal(translationFault ? expectedFirstPageWrites.Concat(expectedFirstPageWrites) : expectedFirstPageWrites,
+            FirstPageWrites());
 
-        int FirstPageWrites() => bus.Accesses.Count(access =>
-            access.Write && access.Address >= 0x9fea && access.Address <= firstHalf);
+        IEnumerable<(uint Address, int Width)> FirstPageWrites() => bus.Accesses
+            .Where(access => access.Write && access.Address >= 0x9fea && access.Address <= firstHalf)
+            .Select(access => (access.Address, access.Width));
     }
 
     [Theory]
@@ -2093,22 +2096,30 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
-    [InlineData(false, false, 0)]
-    [InlineData(true,  false, 0)]
-    [InlineData(false, false, 1)]
-    [InlineData(true,  false, 1)]
-    [InlineData(false, true,  2)]
-    [InlineData(true,  true,  2)]
-    [InlineData(false, true,  3)]
-    [InlineData(true,  true,  3)]
-    public void Mc68060LongwordUsesAlignedBusTransfers(bool write, bool paged, int offset)
+    [InlineData(M68kCpuModel.M68040, false, false, 0)]
+    [InlineData(M68kCpuModel.M68040, true,  false, 0)]
+    [InlineData(M68kCpuModel.M68040, false, false, 1)]
+    [InlineData(M68kCpuModel.M68040, true,  false, 1)]
+    [InlineData(M68kCpuModel.M68040, false, true,  2)]
+    [InlineData(M68kCpuModel.M68040, true,  true,  2)]
+    [InlineData(M68kCpuModel.M68040, false, true,  3)]
+    [InlineData(M68kCpuModel.M68040, true,  true,  3)]
+    [InlineData(M68kCpuModel.M68060, false, false, 0)]
+    [InlineData(M68kCpuModel.M68060, true,  false, 0)]
+    [InlineData(M68kCpuModel.M68060, false, false, 1)]
+    [InlineData(M68kCpuModel.M68060, true,  false, 1)]
+    [InlineData(M68kCpuModel.M68060, false, true,  2)]
+    [InlineData(M68kCpuModel.M68060, true,  true,  2)]
+    [InlineData(M68kCpuModel.M68060, false, true,  3)]
+    [InlineData(M68kCpuModel.M68060, true,  true,  3)]
+    public void LongwordUsesAlignedBusTransfers(M68kCpuModel model, bool write, bool paged, int offset)
     {
         const uint value = 0x12345678;
         uint address = 0x2000u + (uint)offset;
         uint physical = paged ? address + 0x7000u : address;
         var bus = NewBus(write ? (ushort)0x2080 : (ushort)0x2010, 0x4e71);
         bus.Initialize(physical, write ? 0u : value, 4);
-        using var cpu = Create(bus, M68kCpuModel.M68060, paged);
+        using var cpu = Create(bus, model, paged);
         cpu.State.A[0] = address;
         cpu.State.D[0] = write ? value : 0;
         var kind = write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead;
@@ -2126,6 +2137,67 @@ public sealed class M68040M68060AccessErrorTests
             .Where(a => a.Kind == kind && unchecked(a.Address - physical) < 4)
             .Select(a => (a.Address, a.Width, a.Value)));
         Assert.Equal(value, write ? bus.Peek(physical, 4) : cpu.State.D[0]);
+    }
+
+    [Theory]
+    [InlineData(false, false, 0, 1)]
+    [InlineData(false, true,  1, 2)]
+    [InlineData(false, false, 3, 1)]
+    [InlineData(true,  true,  0, 1)]
+    [InlineData(true,  false, 1, 2)]
+    [InlineData(true,  true,  3, 1)]
+    public void Mc68040SamePageLongwordPhysicalFaultKeepsTheOriginalOperandInFormat7(
+        bool write, bool paged, uint faultOffset, int faultWidth)
+    {
+        const uint value = 0x12345678;
+        const uint address = 0x2001;
+        uint physical = paged ? 0x9001u : address;
+        var bus = NewBus(write ? (ushort)0x2080 : (ushort)0x2010, 0x4e71);
+        bus.Initialize(0x6000, 0x4e73, 2); // RTE
+        bus.Initialize(physical, write ? 0u : value, 4);
+        using var cpu = Create(bus, M68kCpuModel.M68040, paged);
+        cpu.State.A[0] = address;
+        cpu.State.D[0] = write ? value : 0x89abcdefu;
+        var kind = write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead;
+        bus.Arm(physical + faultOffset, kind);
+
+        cpu.ExecuteInstruction();
+
+        var rejected = Assert.Single(bus.Rejected);
+        Assert.Equal((physical + faultOffset, faultWidth, kind), (rejected.Address, rejected.Width, rejected.Kind));
+        Assert.Equal(2, cpu.State.LastExceptionVector);
+        uint frame = cpu.State.A[7];
+        Assert.Equal(write ? 0x1002u : 0x1000u, bus.Peek(frame + 2, 4));
+        Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+        Assert.Equal(write ? 5u : 0x105u, bus.Peek(frame + 12, 2));
+        Assert.Equal(write ? 0x85u : 0u, bus.Peek(frame + 18, 2));
+        Assert.Equal(address, bus.Peek(frame + 20, 4));
+        int accepted = faultOffset == 0 ? 0 : faultOffset == 1 ? 1 : 2;
+        Assert.Equal(accepted, OperandTransfers());
+        if (write)
+        {
+            uint partial = faultOffset == 0 ? 0u : faultOffset == 1 ? 0x12000000u : 0x12345600u;
+            Assert.Equal(partial, bus.Peek(physical, 4));
+            Assert.Equal(address, bus.Peek(frame + 40, 4));
+            uint data = bus.Peek(frame + 44, 4);
+            Assert.Equal(0x78123456u, data);
+            bus.Initialize(physical, (data << 8) | (data >> 24), 4); // Guest completes WB1.
+        }
+        else
+        {
+            Assert.Equal(0x89abcdefu, cpu.State.D[0]);
+        }
+
+        cpu.ExecuteInstruction(); // RTE
+        Assert.Equal(write ? 0x1002u : 0x1000u, cpu.State.ProgramCounter);
+        if (!write)
+            cpu.ExecuteInstruction();
+        Assert.Equal(0x1002u, cpu.State.ProgramCounter);
+        Assert.Equal(value, write ? bus.Peek(physical, 4) : cpu.State.D[0]);
+        Assert.Equal(accepted + (write ? 0 : 3), OperandTransfers());
+
+        int OperandTransfers() => bus.Accesses.Count(a =>
+            a.Kind == kind && unchecked(a.Address - physical) < 4);
     }
 
     [Theory]
@@ -2182,18 +2254,23 @@ public sealed class M68040M68060AccessErrorTests
     }
 
     [Theory]
-    [InlineData(false, 3)]
-    [InlineData(true,  3)]
-    [InlineData(false, 5)]
-    [InlineData(true,  5)]
-    public void Mc68060MisalignedMovesLongwordPreservesAlternateSpaceForEveryTransfer(bool write, byte functionCode)
+    [InlineData(M68kCpuModel.M68040, false, 3)]
+    [InlineData(M68kCpuModel.M68040, true, 3)]
+    [InlineData(M68kCpuModel.M68040, false, 5)]
+    [InlineData(M68kCpuModel.M68040, true, 5)]
+    [InlineData(M68kCpuModel.M68060, false, 3)]
+    [InlineData(M68kCpuModel.M68060, true, 3)]
+    [InlineData(M68kCpuModel.M68060, false, 5)]
+    [InlineData(M68kCpuModel.M68060, true, 5)]
+    public void MisalignedMovesLongwordPreservesAlternateSpaceForEveryTransfer(
+        M68kCpuModel model, bool write, byte functionCode)
     {
         const uint value = 0x12345678;
         const uint address = 0x2003;
         uint physical = functionCode == 3 ? address : 0x9003u;
         var bus = NewBus(0x0e90, write ? (ushort)0x0800 : (ushort)0x0000); // MOVES.L (A0),D0 or D0,(A0)
         bus.Initialize(physical, write ? 0u : value, 4);
-        using var cpu = Create(bus, M68kCpuModel.M68060, true);
+        using var cpu = Create(bus, model, true);
         cpu.State.A[0] = address;
         cpu.State.D[0] = write ? value : 0;
         cpu.State.SourceFunctionCode = functionCode;
@@ -2207,9 +2284,24 @@ public sealed class M68040M68060AccessErrorTests
         Assert.Equal((physical + 1, 2, kind), (rejected.Address, rejected.Width, rejected.Kind));
         Assert.Equal(2, cpu.State.LastExceptionVector);
         uint frame = cpu.State.A[7];
-        Assert.Equal(address, bus.Peek(frame + 8, 4));
-        uint transfer = functionCode == 3 ? 0x00130000u : 0x00050000u;
-        Assert.Equal((write ? 0x08c00010u : 0x09400020u) | transfer, bus.Peek(frame + 12, 4));
+        uint transfer = functionCode == 3 ? 0x13u : 0x05u;
+        if (model == M68kCpuModel.M68040)
+        {
+            Assert.Equal(0x7008u, bus.Peek(frame + 6, 2));
+            Assert.Equal((write ? 0u : 0x0100u) | transfer, bus.Peek(frame + 12, 2));
+            Assert.Equal(address, bus.Peek(frame + 20, 4));
+            if (write)
+            {
+                Assert.Equal(0x80u | transfer, bus.Peek(frame + 18, 2));
+                Assert.Equal(address, bus.Peek(frame + 40, 4));
+                Assert.Equal(0x34567812u, bus.Peek(frame + 44, 4));
+            }
+        }
+        else
+        {
+            Assert.Equal(address, bus.Peek(frame + 8, 4));
+            Assert.Equal((write ? 0x08c00010u : 0x09400020u) | (transfer << 16), bus.Peek(frame + 12, 4));
+        }
         var first = Assert.Single(bus.Accesses.Where(a =>
             a.Kind == kind && unchecked(a.Address - physical) < 4));
         Assert.Equal((physical, 1, 0x12u), (first.Address, first.Width, first.Value));
@@ -2406,6 +2498,36 @@ public sealed class M68040M68060AccessErrorTests
         }
         Assert.DoesNotContain(bus.Accesses, a => a.Address == (mmu ? 0x9000u : 0x2000u));
         Assert.Equal(mmu ? 0 : 1, bus.Rejected.Count);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void Mc68040LockedCasLongUsesAlignedBusTransfers(int lane)
+    {
+        uint address = 0x2000u + (uint)lane;
+        uint physical = 0x9000u + (uint)lane;
+        const uint oldValue = 0x12345678;
+        const uint newValue = 0x89abcdef;
+        var bus = NewBus(0x0ed0, 0x0080); // CAS.L D0,D2,(A0)
+        bus.Initialize(physical, oldValue, 4);
+        using var cpu = Create(bus, M68kCpuModel.M68040, true);
+        cpu.State.A[0] = address;
+        cpu.State.D[0] = oldValue;
+        cpu.State.D[2] = newValue;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(0x1004u, cpu.State.ProgramCounter);
+        Assert.Equal(newValue, bus.Peek(physical, 4));
+        Assert.Empty(bus.Rejected);
+        (uint Address, int Width)[] transfers = lane == 2
+            ? [(physical, 2), (physical + 2, 2)]
+            : [(physical, 1), (physical + 1, 2), (physical + 3, 1)];
+        Assert.Equal(transfers.Select(t => (t.Address, t.Width, false))
+            .Concat(transfers.Select(t => (t.Address, t.Width, true))),
+            bus.Accesses.Where(a => unchecked(a.Address - physical) < 4)
+                .Select(a => (a.Address, a.Width, a.Write)));
     }
 
     [Fact]

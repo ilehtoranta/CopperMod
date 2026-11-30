@@ -9037,6 +9037,18 @@ namespace Copper68k
             context.EmitStoreAddressRegister(ea.Register, updated);
         }
 
+        private static void EmitM68040LongwordAlignmentGuard(
+            ILGenerator il, V2EmitContext context, LocalBuilder address, M68kOperandSize size, Label slowPath)
+        {
+            if (!context.UseM68020BriefIndexedAddressing || size != M68kOperandSize.Long)
+                return;
+
+            il.Emit(OpCodes.Ldloc, address);
+            il.Emit(OpCodes.Ldc_I4_3);
+            il.Emit(OpCodes.And);
+            il.Emit(OpCodes.Brtrue, slowPath);
+        }
+
         private static void EmitV2ReadMemoryValueFromAddress(
             ILGenerator il,
             V2EmitContext context,
@@ -9048,6 +9060,7 @@ namespace Copper68k
             if (context.ZeroWaitProbeEnabled)
             {
                 context.EmitBranchToSlowForM68040Translation(address, write: false, slowRead);
+                EmitM68040LongwordAlignmentGuard(il, context, address, size, slowRead);
                 if (context.M68040DirectRamEnabled)
                 {
                     var directValue = il.DeclareLocal(typeof(uint));
@@ -9200,6 +9213,7 @@ namespace Copper68k
             if (context.ZeroWaitProbeEnabled)
             {
                 context.EmitBranchToSlowForM68040Translation(address, write: true, slowWrite);
+                EmitM68040LongwordAlignmentGuard(il, context, address, size, slowWrite);
                 if (context.M68040DirectRamEnabled)
                 {
                     var directMiss = il.DefineLabel();
@@ -14244,7 +14258,7 @@ namespace Copper68k
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool TryReadM68040DirectRamLong(ref long cycles, uint address, out uint value)
         {
-            if ((address & 1) != 0 ||
+            if ((address & 3) != 0 ||
                 !TryResolveM68040DirectRam(address, 4, out var memory, out var offset, out var kind))
             {
                 _counters.M68040DirectRamReadMisses++;
@@ -14289,7 +14303,7 @@ namespace Copper68k
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool TryWriteM68040DirectRamLong(ref long cycles, uint address, uint value)
         {
-            if ((address & 1) != 0 ||
+            if ((address & 3) != 0 ||
                 !TryResolveM68040DirectRam(address, 4, out var memory, out var offset, out var kind))
             {
                 _counters.M68040DirectRamWriteMisses++;
@@ -14537,6 +14551,9 @@ namespace Copper68k
 
         private uint ReadMemoryValueForV2Batch(uint address, M68kOperandSize size)
         {
+            if (size == M68kOperandSize.Long && (address & 3) != 0 && _fallback is M68040Interpreter accelerator)
+                return ReadCompiledMisalignedLongword(accelerator, address);
+
             address = TranslateM68040DataAddress(address, write: false, size);
             if (TryReadM68040MaxSpeedCiaAPortA(address, size, out var ciaValue))
             {
@@ -14564,6 +14581,9 @@ namespace Copper68k
 
         private uint ReadMemoryValueForV2BatchSlowRef(ref long cycles, uint address, M68kOperandSize size)
         {
+            if (size == M68kOperandSize.Long && (address & 3) != 0 && _fallback is M68040Interpreter accelerator)
+                return accelerator.LogicalBus.ReadLong(address, ref cycles, M68kBusAccessKind.CpuDataRead);
+
             address = TranslateM68040DataAddress(address, write: false, size);
             if (TryReadM68040MaxSpeedCiaAPortA(address, size, out var value))
             {
@@ -14675,6 +14695,12 @@ namespace Copper68k
 
         private void WriteMemoryValueForV2Batch(uint address, uint value, M68kOperandSize size)
         {
+            if (size == M68kOperandSize.Long && (address & 3) != 0 && _fallback is M68040Interpreter accelerator)
+            {
+                WriteCompiledMisalignedLongword(accelerator, address, value);
+                return;
+            }
+
             address = TranslateM68040DataAddress(address, write: true, size, value);
             if (TryWriteM68040MaxSpeedCiaAPortA(address, value, size))
             {
@@ -14696,6 +14722,12 @@ namespace Copper68k
 
         private void WriteMemoryValueForV2BatchSlowRef(ref long cycles, uint address, uint value, M68kOperandSize size)
         {
+            if (size == M68kOperandSize.Long && (address & 3) != 0 && _fallback is M68040Interpreter accelerator)
+            {
+                accelerator.LogicalBus.WriteLong(address, value, ref cycles, M68kBusAccessKind.CpuDataWrite);
+                return;
+            }
+
             address = TranslateM68040DataAddress(address, write: true, size, value);
             if (TryWriteM68040MaxSpeedCiaAPortA(address, value, size))
             {
@@ -15023,8 +15055,37 @@ namespace Copper68k
             return value;
         }
 
+        private uint ReadCompiledMisalignedLongword(M68040Interpreter accelerator, uint address)
+        {
+            var cycles = State.Cycles;
+            try
+            {
+                return accelerator.LogicalBus.ReadLong(address, ref cycles, M68kBusAccessKind.CpuDataRead);
+            }
+            finally
+            {
+                State.Cycles = cycles;
+            }
+        }
+
+        private void WriteCompiledMisalignedLongword(M68040Interpreter accelerator, uint address, uint value)
+        {
+            var cycles = State.Cycles;
+            try
+            {
+                accelerator.LogicalBus.WriteLong(address, value, ref cycles, M68kBusAccessKind.CpuDataWrite);
+            }
+            finally
+            {
+                State.Cycles = cycles;
+            }
+        }
+
         private uint ReadLong(uint address)
         {
+            if ((address & 3) != 0 && _fallback is M68040Interpreter accelerator)
+                return ReadCompiledMisalignedLongword(accelerator, address);
+
             if (_cpuModel == M68kJitCpuModel.M68000 && (address & 1) != 0)
             {
                 throw new M68kEmulationException($"Odd MC68000 long read at 0x{address:X8}.");
@@ -15119,6 +15180,12 @@ namespace Copper68k
 
         private void WriteLong(uint address, uint value)
         {
+            if ((address & 3) != 0 && _fallback is M68040Interpreter accelerator)
+            {
+                WriteCompiledMisalignedLongword(accelerator, address, value);
+                return;
+            }
+
             if (_cpuModel == M68kJitCpuModel.M68000 && (address & 1) != 0)
             {
                 throw new M68kEmulationException($"Odd MC68000 long write at 0x{address:X8}.");
@@ -15194,7 +15261,7 @@ namespace Copper68k
         private bool TryPushZeroWaitReturn(uint stackPointer, uint value)
         {
             var address = unchecked(stackPointer - 4);
-            if ((address & 1) != 0 || address > uint.MaxValue - 3 || _fastMemoryBus == null ||
+            if ((address & 3) != 0 || address > uint.MaxValue - 3 || _fastMemoryBus == null ||
                 !_hasStablePhysicalMapping || !State.M68040Mmu.DirectIdentityAccessEnabled ||
                 !_fastMemoryBus.TryGetJitZeroWaitWriteMemory(address, 4, out var memory, out var offset, out _) ||
                 memory == null || offset < 0 || offset > memory.Length - 4 ||
@@ -15209,7 +15276,7 @@ namespace Copper68k
         private bool TryPullZeroWaitReturn(uint address, out uint value)
         {
             value = 0;
-            return (address & 1) == 0 && address <= uint.MaxValue - 3 && _fastMemoryBus != null &&
+            return (address & 3) == 0 && address <= uint.MaxValue - 3 && _fastMemoryBus != null &&
                 _hasStablePhysicalMapping && State.M68040Mmu.DirectIdentityAccessEnabled &&
                 IsM68040PhysicalAddressMapped(address, 4, M68kBusAccessKind.CpuDataRead) &&
                 _fastMemoryBus.TryReadJitZeroWaitMemory(address, M68kOperandSize.Long, out value);

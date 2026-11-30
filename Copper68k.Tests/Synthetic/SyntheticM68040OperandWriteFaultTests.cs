@@ -165,13 +165,17 @@ public sealed class SyntheticM68040OperandWriteFaultTests(ITestOutputHelper outp
             }
             bus.Arm(addresses[0], M68kBusAccessKind.CpuDataWrite);
             ExecuteCore(m, batch);
-            if (bus.Rejected.Count != 1 || bus.Rejected[0].Address != addresses[0] ||
-                bus.Rejected[0].Width != fixture.Width && !(fixture.Width == 4 && bus.Rejected[0].Width == 2))
-                throw new InvalidOperationException("Rejected operand width/address changed");
+            int firstWidth = fixture.Width == 4 ? (addresses[0] & 3) switch { 0 => 4, 2 => 2, _ => 1 } : fixture.Width;
+            if (bus.Rejected.Count != 1 || bus.Rejected[0].Address != addresses[0])
+                throw new InvalidOperationException("Rejected operand address changed");
+            var priorWrites = bus.Accesses.Take(bus.Rejected[0].AccessCount).Where(a => a.Write);
+            bool descendingLong = fixture.Width == 4 && priorWrites.Any(a => a.Address == addresses[0] + 2 && a.Width == 2);
+            if (bus.Rejected[0].Width != (descendingLong ? 2 : firstWidth))
+                throw new InvalidOperationException($"Rejected width {bus.Rejected[0].Width} at {addresses[0]:X8}, expected {(descendingLong ? 2 : firstWidth)}");
             // Some existing fallback routes retain descending word transfers.
             // A completed low word before rejection is an independent partial
             // store, not a whole-instruction retry or an atomic bus guarantee.
-            foreach (var access in bus.Accesses.Take(bus.Rejected[0].AccessCount).Where(a => a.Write))
+            foreach (var access in priorWrites)
             {
                 var offset = unchecked(access.Address - addresses[0]);
                 if (fixture.Width != 4 || access.Width != 2 || offset != 2 || access.Value != (fixture.OperandValue & 0xffff))

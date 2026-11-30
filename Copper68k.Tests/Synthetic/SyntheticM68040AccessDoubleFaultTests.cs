@@ -309,6 +309,60 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
         Assert.Equal(value, memory.Peek(0xc000, 4));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true,  false)]
+    [InlineData(true,  true)]
+    public void CompiledMisalignedM68040LongwordReportsTheFailedBusFragment(bool v2, bool write)
+    {
+        const uint address = 0x4201;
+        const uint value = 0x12345678;
+        var memory = new FaultBus();
+        memory.Initialize(0x2000, write ? 0x2080u : 0x2010u, 2); // MOVE.L D0,(A0) or (A0),D0.
+        memory.Initialize(0x2002, 0x60fc, 2);
+        memory.Initialize(8, Handler, 4);
+        memory.Initialize(Handler, 0x4e73, 2);
+        using var cpu = M68kJitCore.CreateM68040ForTesting(new ImmutableCodeBus(memory), enableV2: v2);
+        cpu.Reset(0x2000, 0x4700);
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.A[0] = address;
+        for (var n = 0; n < 150; n++)
+            cpu.ExecuteInstructions(2, cpu.State.Cycles + 1000, new Boundary());
+
+        cpu.ResetForBenchmark(0x2000, 0x4700);
+        cpu.State.CacheControlRegister = 0x8000;
+        cpu.State.A[0] = address;
+        cpu.State.D[0] = write ? value : 0x89abcdefu;
+        memory.Initialize(address, write ? 0u : value, 4);
+        memory.Accesses.Clear();
+        var kind = write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead;
+        memory.Arm(address + 1, kind);
+        var fallbacks = cpu.Counters.FallbackInstructions;
+        var v2Hits = cpu.Counters.V2TraceHits;
+
+        Execute(cpu);
+
+        Assert.Equal(Handler, cpu.State.ProgramCounter);
+        Assert.Equal(fallbacks, cpu.Counters.FallbackInstructions);
+        Assert.Equal(v2, cpu.Counters.V2TraceHits > v2Hits);
+        var rejected = Assert.Single(memory.Rejected);
+        Assert.Equal((address + 1, 2, kind), (rejected.Address, rejected.Width, rejected.Kind));
+        var first = Assert.Single(memory.Accesses.Where(a => a.Kind == kind && unchecked(a.Address - address) < 4));
+        Assert.Equal((address, 1, 0x12u), (first.Address, first.Width, first.Value));
+        uint frame = cpu.State.A[7];
+        Assert.Equal(0x7008u, memory.Peek(frame + 6, 2));
+        Assert.Equal(write ? 0x2002u : 0x2000u, memory.Peek(frame + 2, 4));
+        Assert.Equal(address, memory.Peek(frame + 20, 4));
+        if (write)
+        {
+            Assert.Equal(address, memory.Peek(frame + 40, 4));
+            Assert.Equal(0x78123456u, memory.Peek(frame + 44, 4));
+        }
+        else
+            Assert.Equal(0x89abcdefu, cpu.State.D[0]);
+    }
+
     [Fact]
     public void CompiledM68040ClrLongWritesWithoutReadingItsDestination()
     {
@@ -1522,7 +1576,8 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
                 if (!core.State.Halted || core.State.Stopped || bus.Rejected.Count != 2 ||
                     bus.Accesses.Count != bus.Rejected[^1].AccessCount || core.State.ExceptionSequence != sequence + 1)
                     throw new InvalidOperationException($"Fatal entry: halted={core.State.Halted}, stopped={core.State.Stopped}, rejections={bus.Rejected.Count}, accesses={bus.Accesses.Count}, fatalAt={(bus.Rejected.Count > 0 ? bus.Rejected[^1].AccessCount : -1)}, sequence={core.State.ExceptionSequence - sequence}");
-                var operandWidth = form == "RTE" || form.Contains(".W.") ? 2 : form.Contains(".B.") ? 1 : 4;
+                var operandWidth = form == "RTE" || form.Contains(".W.") ? 2 :
+                    form.Contains(".B.") || alignment == 1 ? 1 : 4;
                 if (bus.Rejected[0].Width != operandWidth || bus.Rejected[0].Kind !=
                     (write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead))
                     throw new InvalidOperationException("Original operand access width/direction differs");
@@ -1678,8 +1733,10 @@ public sealed class SyntheticM68040AccessDoubleFaultTests(ITestOutputHelper outp
                 for (uint n = 20; n < 24; n++) e.MemoryMasks[nested + n] = 0xff;
                 m.Core.ExecuteInstruction();
                 var mismatch = e.Verify(m);
+                uint faultAddress = frame - 60 + offset;
+                int firstWidth = offset is 2 or 8 ? (faultAddress & 3) switch { 0 => 4, 2 => 2, _ => 1 } : 2;
                 if (mismatch == null && (m.Core.State.LastExceptionStatusRegister != (before.Sr & ~0xc000) ||
-                    bus.Rejected[^1].Width != (offset is 2 or 8 ? 4 : 2)))
+                    bus.Rejected[^1].Width != firstWidth))
                     mismatch = "Nested validation fault saved the wrong SR or used the wrong width";
                 report.Record(id, mismatch == null ? "passing" : "mismatching", mismatch);
             }
