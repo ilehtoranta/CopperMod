@@ -262,7 +262,8 @@ namespace Copper68k
     internal readonly record struct M68000InterruptSample(
         long Cycle,
         ulong DeferredFetchToken = 0,
-        bool Immediate = false)
+        bool Immediate = false,
+        bool IncludeSetupBoundary = false)
     {
         // Zero denotes an already-physical sample. Equal cycle numbers do not
         // associate that sample with an unrelated deferred transfer.
@@ -276,7 +277,7 @@ namespace Copper68k
 
             return resolution.ReadyCycle == long.MinValue
                 ? this
-                : new M68000InterruptSample(resolution.ReadyCycle, Immediate: Immediate);
+                : this with { Cycle = resolution.ReadyCycle, DeferredFetchToken = 0 };
         }
 
         public M68000InterruptSample ResolveDeferredFetch(ulong token, long readyCycle)
@@ -953,6 +954,7 @@ namespace Copper68k
             long pinChangeCycle,
             long sampleCycle,
             bool immediate,
+            bool includeSetupBoundary,
             out int sampledLevel)
         {
             pinLevel &= 7;
@@ -992,7 +994,7 @@ namespace Copper68k
                 state.PinChangeCycle,
                 sampleCycle,
                 CurrentPinSetupCycles,
-                strictBoundary: true))
+                strictBoundary: !includeSetupBoundary))
             {
                 latchedLevel = state.PinLevel;
             }
@@ -1130,6 +1132,7 @@ namespace Copper68k
         public ulong LastBusReadyTimingToken { get; init; }
         public ulong LastInterruptSampleTimingToken { get; init; }
         public bool LastInterruptSampleImmediate { get; init; }
+        public bool LastInterruptSampleIncludesSetupBoundary { get; init; }
         public bool PendingPrefetchAddressPhaseIssued { get; init; }
     }
 
@@ -4816,7 +4819,8 @@ namespace Copper68k
                 CompleteFixedBatchDataAccess(
                     ref context, GetCpuBusAddress(unchecked(address + 2)), M68kOperandSize.Word,
                     M68kBusAccessKind.CpuDataWrite, isWrite: true, BeginFixedBatchDataAccess(ref context));
-                context.InstructionInterruptSample = new M68000InterruptSample(context.ReadyBusCycle);
+                context.InstructionInterruptSample = new M68000InterruptSample(
+                    context.ReadyBusCycle, IncludeSetupBoundary: true);
             }
             else
             {
@@ -4949,16 +4953,20 @@ namespace Copper68k
             context.InstructionEntryReadyCycle1 += advancedCycles;
             if (context.InstructionInterruptSampleCycle != long.MinValue)
             {
-                context.InstructionInterruptSample = new M68000InterruptSample(
-                    context.InstructionInterruptSampleCycle + advancedCycles,
-                    Immediate: context.InstructionInterruptSample.Immediate);
+                context.InstructionInterruptSample = context.InstructionInterruptSample with
+                {
+                    Cycle = context.InstructionInterruptSampleCycle + advancedCycles,
+                    DeferredFetchToken = 0
+                };
             }
 
             if (context.LastInterruptSampleCycle != long.MinValue)
             {
-                context.LastInterruptSample = new M68000InterruptSample(
-                    context.LastInterruptSampleCycle + advancedCycles,
-                    Immediate: context.LastInterruptSample.Immediate);
+                context.LastInterruptSample = context.LastInterruptSample with
+                {
+                    Cycle = context.LastInterruptSampleCycle + advancedCycles,
+                    DeferredFetchToken = 0
+                };
             }
 
             RegisterDeferredInterruptSamples(in context);
@@ -9665,6 +9673,7 @@ namespace Copper68k
                 pinChangeCycle,
                 _lastInterruptSampleCycle,
                 _lastInterruptSample.Immediate,
+                _lastInterruptSample.IncludeSetupBoundary,
                 out var sampledLevel);
             return sampledLevel > (interruptMask & 7);
         }
@@ -9810,6 +9819,7 @@ namespace Copper68k
                 LastBusReadyTimingToken = _cpuBusReadyTimingToken,
                 LastInterruptSampleTimingToken = _lastInterruptSample.DeferredFetchToken,
                 LastInterruptSampleImmediate = _lastInterruptSample.Immediate,
+                LastInterruptSampleIncludesSetupBoundary = _lastInterruptSample.IncludeSetupBoundary,
                 PendingPrefetchAddressPhaseIssued =
                     _pendingPrefetchAddressPhaseIssued
             };
@@ -9856,7 +9866,8 @@ namespace Copper68k
             _lastInterruptSample = new M68000InterruptSample(
                 state.LastInterruptSampleCycle,
                 state.LastInterruptSampleTimingToken,
-                state.LastInterruptSampleImmediate);
+                state.LastInterruptSampleImmediate,
+                state.LastInterruptSampleIncludesSetupBoundary);
             RegisterDeferredInterruptSamples();
         }
 
@@ -14653,18 +14664,18 @@ namespace Copper68k
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool M68000MoveRefillsAfterAbsoluteLongWrite(
             int sourceMode, int sourceRegister, int destinationMode, int destinationRegister, M68kOperandSize size)
-            => destinationMode == 7 && destinationRegister == 1 &&
-                (IsTimedM68000LongMove(size)
-                    ? sourceMode >= 2 && !(sourceMode == 7 && sourceRegister == 4)
-                    : size == M68kOperandSize.Word && _m68000BusCycleTiming is not null &&
-                        !UsesFormatWordExceptionFrames && (sourceMode is 5 or 6 || (sourceMode == 7 && sourceRegister == 2)));
+            => destinationMode == 7 && destinationRegister == 1 && _m68000BusCycleTiming is not null &&
+                (size == M68kOperandSize.Long
+                    ? !_useM68020BriefIndexedAddressing && sourceMode >= 2 && !(sourceMode == 7 && sourceRegister == 4)
+                    : size == M68kOperandSize.Word && !UsesFormatWordExceptionFrames &&
+                        (sourceMode is 5 or 6 || (sourceMode == 7 && sourceRegister == 2)));
 
         private void CompleteM68000MovePrefetchAfterAbsoluteLongWrite(bool sampleIplAfterWriteback)
         {
             // These forms use the queued low address word without a replacement fetch.
             // Both instruction queue words are fetched after the writeback.
-            if (sampleIplAfterWriteback)
-                SampleM68000IplAtCurrentBusPhase();
+            if (sampleIplAfterWriteback || UsesFormatWordExceptionFrames)
+                SampleM68000IplAtCurrentBusPhase(immediate: UsesFormatWordExceptionFrames);
             PrefetchFallthroughAfterMemoryWriteback();
             CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
         }
@@ -14920,7 +14931,7 @@ namespace Copper68k
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void SampleM68000IplAtCurrentBusPhase(bool immediate = false)
+        private void SampleM68000IplAtCurrentBusPhase(bool immediate = false, bool includeSetupBoundary = false)
         {
             if (_useM68020BriefIndexedAddressing ||
                 _instructionInterruptSampleCycle != long.MinValue)
@@ -14931,7 +14942,8 @@ namespace Copper68k
             _instructionInterruptSample = new M68000InterruptSample(
                 _cpuBusReadyCycle,
                 _cpuBusReadyTimingToken,
-                Immediate: immediate);
+                Immediate: immediate,
+                IncludeSetupBoundary: includeSetupBoundary);
             RegisterDeferredInterruptSamples();
         }
 
@@ -15289,7 +15301,13 @@ namespace Copper68k
                     SampleM68000IplAtCurrentBusPhase(immediate: true);
                 WriteWord(unchecked(address + 2), (ushort)value);
                 if (moveIplSample is M68000LongMoveIplSample.AfterWrites or M68000LongMoveIplSample.ImmediatelyAfterWrites)
-                    SampleM68000IplAtCurrentBusPhase(immediate: moveIplSample == M68000LongMoveIplSample.ImmediatelyAfterWrites);
+                {
+                    // This poll uses the physical write completion. The pin can
+                    // meet its setup time exactly at this boundary.
+                    SampleM68000IplAtCurrentBusPhase(
+                        immediate: moveIplSample == M68000LongMoveIplSample.ImmediatelyAfterWrites,
+                        includeSetupBoundary: moveIplSample == M68000LongMoveIplSample.AfterWrites);
+                }
                 return;
             }
 

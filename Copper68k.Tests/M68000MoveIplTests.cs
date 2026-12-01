@@ -215,6 +215,74 @@ public sealed class M68000MoveIplTests
         Assert.True(recognition.HasRecognizedInterrupt(3, pinChange, 0));
     }
 
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    public void AbsoluteLongWriteFromRegisterOrImmediateAcceptsIplAtTheSetupBoundary(int dispatch, bool immediate)
+    {
+        var bus = new WaitedWriteBus { WriteWait = 0 };
+        ushort[] program = immediate
+            ? [0x23FC, 0x1234, 0xABCD, 0, 0x2000, 0x4E71, 0x4E71]
+            : [0x23C0, 0, 0x2000, 0x4E71, 0x4E71];
+        bus.Words[0x1000] = 0x6002;
+        for (var index = 0; index < program.Length; index++)
+            bus.Words[0x1004 + (uint)index * 2] = program[index];
+
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.D[0] = 0x1234ABCD;
+        cpu.State.StatusRegister = 0x2000;
+        cpu.ExecuteInstruction();
+        bus.Accesses.Clear();
+
+        cpu.ExecuteInstruction();
+
+        var highWrite = Assert.Single(bus.Accesses, access => access.Address == 0x2000);
+        var lowWrite = Assert.Single(bus.Accesses, access => access.Address == 0x2002);
+        Assert.Equal(4, lowWrite.Cycle - highWrite.Cycle);
+        var recognition = (IM68000InterruptRecognition)cpu;
+        Assert.Equal(lowWrite.Cycle, recognition.LastInterruptSampleCycle);
+
+        var transfer = (IM68000PipelineStateTransfer)cpu;
+        var pipeline = transfer.ExportM68000PipelineState();
+        Assert.True(recognition.HasRecognizedInterrupt(3, highWrite.Cycle, 0));
+        transfer.ImportM68000PipelineState(pipeline);
+        Assert.False(recognition.HasRecognizedInterrupt(3, lowWrite.Cycle, 0));
+    }
+
+    [Fact]
+    public void M68010IndirectLongToAbsoluteLongPollsAfterLowWriteBeforeBothRefills()
+    {
+        var bus = new WaitedWriteBus { WriteWait = 0 };
+        bus.Words[0x1000] = 0x6002;
+        bus.Words[0x1004] = 0x23D0; // MOVE.L (A0),$2000.L
+        bus.Words[0x1006] = 0x0000;
+        bus.Words[0x1008] = 0x2000;
+        bus.Words[0x100A] = 0x4E71;
+        bus.Words[0x100C] = 0x4E71;
+        bus.Words[0x2400] = 0x1234;
+        bus.Words[0x2402] = 0xABCD;
+        using var cpu = new M68010Interpreter(bus);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[0] = 0x2400;
+        cpu.State.StatusRegister = 0x2000;
+        cpu.ExecuteInstruction();
+        bus.Accesses.Clear();
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(new uint[] { 0x2400, 0x2402, 0x1008, 0x2000, 0x2002, 0x100A, 0x100C },
+            bus.Accesses.Select(access => access.Address));
+        var recognition = (IM68000InterruptRecognition)cpu;
+        var lowWrite = bus.Accesses[4];
+        Assert.Equal(lowWrite.Cycle, recognition.LastInterruptSampleCycle);
+        Assert.True(recognition.HasRecognizedInterrupt(3, lowWrite.Cycle, 0));
+    }
+
     private sealed class WaitedWriteBus : IM68kBus, IM68000BusCycleTiming
     {
         internal Dictionary<uint, ushort> Words { get; } = [];

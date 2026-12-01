@@ -5089,8 +5089,12 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		Assert.True(boundary.BusAccessBatchCalls > 0);
 		Assert.Equal((0x3000u, true), Assert.Single(bus.FastLongAccesses));
 		Assert.Equal(1u, ReadLong(bus.Memory, 0x3000));
+		var highWrite = Assert.Single(scalarBus.CpuBusPhases, phase => phase.IsWrite && phase.Address == 0x3000);
 		var lowWrite = Assert.Single(scalarBus.CpuBusPhases, phase => phase.IsWrite && phase.Address == 0x3002);
-		Assert.Equal(lowWrite.CompletedCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+		var recognition = (IM68000InterruptRecognition)cpu;
+		Assert.Equal(4, lowWrite.CompletedCycle - highWrite.CompletedCycle);
+		Assert.Equal(lowWrite.CompletedCycle, recognition.LastInterruptSampleCycle);
+		Assert.True(recognition.HasRecognizedInterrupt(3, highWrite.CompletedCycle, 0));
 		Assert.Equal(scalar.State.Cycles, cpu.State.Cycles);
 	}
 
