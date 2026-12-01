@@ -57,14 +57,7 @@ public sealed class SyntheticM68040MovesFaultDiscoveryTests(ITestOutputHelper ou
                 var address = 0x4200 + lane;
                 var accessKind = write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead;
                 var faultAddress = address + (uint)faultByte;
-                // MC68040UM Table 7-3 and Figure 7-5: a misaligned longword
-                // reaches the physical bus as two words or a byte, word, and byte.
-                (uint Address, int Width)[] transfers = (width, lane) switch
-                {
-                    (4, 1 or 3) => [(address, 1), (address + 1, 2), (address + 3, 1)],
-                    (4, 2) => [(address, 2), (address + 2, 2)],
-                    _ => [(address, width)]
-                };
+                var transfers = M68040BusTransfers.Parts(address, width);
                 if (fault) bus.Arm(faultAddress, accessKind);
                 if (batch)
                 {

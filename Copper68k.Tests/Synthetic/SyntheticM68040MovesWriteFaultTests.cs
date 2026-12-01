@@ -102,19 +102,16 @@ public sealed class SyntheticM68040MovesWriteFaultTests(ITestOutputHelper output
             }
             bus.Arm(addresses[0] + (uint)faultByte, M68kBusAccessKind.CpuDataWrite);
             ExecuteCore(m, batch);
-            if (bus.Rejected.Count != 1 || bus.Rejected[0].Address != addresses[0] ||
-                bus.Rejected[0].Width != fixture.Width && !(fixture.Width == 4 && bus.Rejected[0].Width == 2))
-                throw new InvalidOperationException("Rejected operand width/address changed");
-            // Some existing fallback routes retain descending word transfers.
-            // A completed low word before rejection is an independent partial
-            // store, not a whole-instruction retry or an atomic bus guarantee.
-            foreach (var access in bus.Accesses.Take(bus.Rejected[0].AccessCount).Where(a => a.Write))
+            var rejected = M68040BusTransfers.RejectedPart(addresses[0], fixture.Width, faultByte);
+            if (bus.Rejected.Count != 1 || bus.Rejected[0].Address != rejected.Address || bus.Rejected[0].Width != rejected.Width)
+                throw new InvalidOperationException("Rejected physical operand address or width differed");
+            var operandWrites = M68040BusTransfers.Writes(addresses[0], fixture.OperandValue, fixture.Width).ToArray();
+            var acceptedWrites = operandWrites.TakeWhile(write => write.Address != rejected.Address).ToArray();
+            if (!bus.Accesses.Take(bus.Rejected[0].AccessCount).Where(a => a.Write).SequenceEqual(acceptedWrites))
+                throw new InvalidOperationException("Writes completed before operand rejection differed");
+            foreach (var access in acceptedWrites)
             {
-                var offset = unchecked(access.Address - addresses[0]);
-                if (fixture.Width != 4 || access.Width != 2 || offset != 2 || access.Value != (fixture.OperandValue & 0xffff))
-                    throw new InvalidOperationException("Unexpected store before operand rejection");
-                if (access.Address < frame || access.Address >= frame + 60)
-                    e.Write(access.Address, fixture.OperandValue & 0xffff, 2, m.Model);
+                e.Write(access.Address, access.Value, access.Width, m.Model);
             }
             mismatch = e.Verify(m);
             if (mismatch == null && bus.Accesses.Skip(bus.Rejected[0].AccessCount).Any(a => a.Write &&
@@ -158,8 +155,11 @@ public sealed class SyntheticM68040MovesWriteFaultTests(ITestOutputHelper output
                 stacks[exceptionBank] = frame + 60; M68040StackFixture.SetStacks(e, stacks, savedSr); e.Pc = fixture.NextPc;
                 mismatch = Execute(m, e, batch); if (mismatch != null) throw new InvalidOperationException("trace RTE: " + mismatch);
             }
-            var completedStores = bus.Accesses.Count(a => a.Write && a.Address == fixture.DestinationAddress && a.Kind == M68kBusAccessKind.CpuDataWrite);
-            if (completedStores != 1 || bus.Rejected.Count != 1) throw new InvalidOperationException("Original MOVES was repeated or pending write not completed exactly once");
+            var completedStores = bus.Accesses.Where(a => a.Write && a.Kind == M68kBusAccessKind.CpuDataWrite &&
+                unchecked(a.Address - fixture.DestinationAddress) < fixture.Width);
+            var expectedStores = acceptedWrites.Concat(operandWrites);
+            if (!completedStores.SequenceEqual(expectedStores) || bus.Rejected.Count != 1)
+                throw new InvalidOperationException("Original MOVES was repeated or the handler replay differed");
             e.D[7] = 0x55; e.Sr = (ushort)(savedSr & 0xfff0); e.Pc = fixture.NextPc + 2;
             if (trace == 0x8000)
             {
@@ -174,7 +174,7 @@ public sealed class SyntheticM68040MovesWriteFaultTests(ITestOutputHelper output
                 e.ControlChecks["saved PC"] = (s => s.LastExceptionStackedProgramCounter, fixture.NextPc + 2);
             }
             mismatch = Execute(m, e, batch); if (mismatch != null) throw new InvalidOperationException("following MOVEQ: " + mismatch);
-            if (bus.Accesses.Count(a => a.Write && a.Address == fixture.DestinationAddress && a.Kind == M68kBusAccessKind.CpuDataWrite) != 1)
+            if (!completedStores.SequenceEqual(expectedStores))
                 throw new InvalidOperationException("Following sentinel repeated the original store");
 
             void WriteDefined(uint offset, uint data, int width)

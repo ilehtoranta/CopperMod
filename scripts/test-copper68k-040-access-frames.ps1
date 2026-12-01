@@ -8,6 +8,30 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'copper68k-040-operand-write-keys.ps1')
 $output = [IO.Path]::GetFullPath($OutputDirectory, $repo)
+$fixturePaths = @(
+    'Copper68k.Tests/Synthetic/SyntheticM68040AccessFrameAuditTests.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040MovemContinuationTests.cs',
+    'scripts/test-copper68k-040-access-frames.ps1',
+    'Copper68k.Tests/Synthetic/SyntheticM68040FpuContinuationTests.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040ThrowawayTests.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040OddReturnTests.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040ChainedOddReturnTests.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040RteValidationFaultTests.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040AccessDoubleFaultTests.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040BatchFaultTests.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040RteRepairTests.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040SoftwareTraceProgram.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040InstructionFaultTests.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040HandlerPrefetchTests.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040UserRteFaultTests.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040WritebackTests.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040WritebackProgram.cs',
+    'Copper68k.Tests/Synthetic/SyntheticM68040OperandWriteFaultTests.cs',
+    'Copper68k.Tests/Synthetic/MoveSpecification.cs',
+    'Copper68k.Tests/Synthetic/AddressingFixtures.cs',
+    'scripts/copper68k-040-operand-write-keys.ps1',
+    'Copper68k.Tests/Synthetic/M68040BusTransfers.cs'
+)
 $expected = [ordered]@{
     'rte-access-controls' = @{cases=6912; combinations=108}
     'rte-access-normal' = @{cases=9216; combinations=144}
@@ -120,12 +144,12 @@ if (-not $ValidateReportsOnly) {
     }
     $identity = [ordered]@{
         schema=1; reference='MC68040UM'; url='https://www.nxp.com/docs/en/reference-manual/MC68040UM.pdf'
-        sections=@('2.2.2.1','7.6.1','7.6.3','8.1 figure 8-1','8.2.1','8.2.2','8.2.5','8.2.6','8.3','8.4','8.4.1','8.4.2','8.4.3','8.4.4','8.4.6.2','8.4.6.3','8.4.6.5','8.4.6.7 table 8-6','9.6 table 9-9','9.6.2'); softwareReferenceExecuted=$false
+        sections=@('2.2.2.1','7.3','7.6.1','7.6.3','8.1 figure 8-1','8.2.1','8.2.2','8.2.5','8.2.6','8.3','8.4','8.4.1','8.4.2','8.4.3','8.4.4','8.4.6.2','8.4.6.3','8.4.6.5','8.4.6.7 table 8-6','9.6 table 9-9','9.6.2'); softwareReferenceExecuted=$false
         sourceCommit=(& git -C $repo rev-parse HEAD); cpuCommittedTree=(& git -C $repo rev-parse HEAD:Copper68k)
         cpuSourceFiles=@(& git -C $repo ls-files --cached --others --exclude-standard 'Copper68k/*') | ForEach-Object {
             @{file=$_; sha256=(Get-FileHash -LiteralPath (Join-Path $repo $_) -Algorithm SHA256).Hash.ToLowerInvariant()}
         }
-        inputs=@('Copper68k.Tests/Synthetic/SyntheticM68040AccessFrameAuditTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040MovemContinuationTests.cs','scripts/test-copper68k-040-access-frames.ps1','Copper68k.Tests/Synthetic/SyntheticM68040FpuContinuationTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040ThrowawayTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040OddReturnTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040ChainedOddReturnTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040RteValidationFaultTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040AccessDoubleFaultTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040BatchFaultTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040RteRepairTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040SoftwareTraceProgram.cs','Copper68k.Tests/Synthetic/SyntheticM68040InstructionFaultTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040HandlerPrefetchTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040UserRteFaultTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040WritebackTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040WritebackProgram.cs','Copper68k.Tests/Synthetic/SyntheticM68040OperandWriteFaultTests.cs','Copper68k.Tests/Synthetic/MoveSpecification.cs','Copper68k.Tests/Synthetic/AddressingFixtures.cs','scripts/copper68k-040-operand-write-keys.ps1') | ForEach-Object {
+        inputs=$fixturePaths | ForEach-Object {
             @{file=$_; sha256=(Get-FileHash -LiteralPath (Join-Path $repo $_) -Algorithm SHA256).Hash.ToLowerInvariant()}
         }
         assemblies=@('Copper68k/bin/Release/net11.0/Copper68k.dll','Copper68k.Tests/bin/Release/net11.0/Copper68k.Tests.dll') | ForEach-Object {
@@ -148,11 +172,11 @@ if (-not $ValidateReportsOnly) {
 $identity = Get-Content -LiteralPath (Join-Path $output 'identities.json') -Raw | ConvertFrom-Json
 if ($identity.schema -ne 1 -or $identity.reference -cne 'MC68040UM' -or $identity.softwareReferenceExecuted -ne $false -or
     $identity.sourceCommit -notmatch '^[a-f0-9]{40}$' -or $identity.cpuCommittedTree -notmatch '^[a-f0-9]{40}$' -or
-    @($identity.cpuSourceFiles).Count -eq 0 -or @($identity.inputs).Count -ne 17 -or @($identity.inputs.file | Sort-Object -Unique).Count -ne 17 -or
+    @($identity.cpuSourceFiles).Count -eq 0 -or @($identity.inputs).Count -ne $fixturePaths.Count -or @($identity.inputs.file | Sort-Object -Unique).Count -ne $fixturePaths.Count -or
     @($identity.assemblies).Count -ne 2) { throw '040 access-frame input identity is missing or incomplete' }
 foreach ($input in $identity.inputs) {
     $path = Join-Path $repo $input.file
-    if ($input.file -notin @('Copper68k.Tests/Synthetic/SyntheticM68040AccessFrameAuditTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040MovemContinuationTests.cs','scripts/test-copper68k-040-access-frames.ps1','Copper68k.Tests/Synthetic/SyntheticM68040FpuContinuationTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040ThrowawayTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040OddReturnTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040ChainedOddReturnTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040RteValidationFaultTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040AccessDoubleFaultTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040BatchFaultTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040RteRepairTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040SoftwareTraceProgram.cs','Copper68k.Tests/Synthetic/SyntheticM68040InstructionFaultTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040HandlerPrefetchTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040UserRteFaultTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040WritebackTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040WritebackProgram.cs','Copper68k.Tests/Synthetic/SyntheticM68040OperandWriteFaultTests.cs','Copper68k.Tests/Synthetic/MoveSpecification.cs','Copper68k.Tests/Synthetic/AddressingFixtures.cs','scripts/copper68k-040-operand-write-keys.ps1') -or
+    if ($input.file -notin $fixturePaths -or
         $input.sha256 -cne (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()) { throw '040 access-frame fixture/command identity differs' }
 }
 $cpuFiles = @(& git -C $repo ls-files --cached --others --exclude-standard 'Copper68k/*')

@@ -13,6 +13,7 @@ $source=[IO.Path]::GetFullPath($ReferenceDirectory,$repo)
 $output=[IO.Path]::GetFullPath($OutputDirectory,$repo)
 $pin='5d22d33632646efc3f747f03e82d28353e52722e'
 $fixtures=@('Copper68k.Tests/Synthetic/SyntheticM68040ChainedOddReturnTests.cs',
+    'Copper68k.Tests/Synthetic/M68040BusTransfers.cs',
     'Copper68k.Tests/Synthetic/SyntheticM68040ThrowawayTests.cs','Copper68k.Tests/Synthetic/SyntheticM68040AccessFrameAuditTests.cs',
     'Copper68k.Tests/Synthetic/SyntheticMachine.cs','Copper68k.Tests/Synthetic/SyntheticExecution.cs',
     'Copper68k.Tests/Synthetic/ArchitecturalExpectation.cs','Copper68k.Tests/Synthetic/SyntheticMoveTests.cs',

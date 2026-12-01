@@ -162,8 +162,9 @@ public sealed class SyntheticM68040UserRteFaultTests(ITestOutputHelper output)
             e.ControlChecks["FPIAR preserved"] = (s => s.M68040Fpu.Fpiar, 0x1234abcd);
         }
         e.ControlChecks["one rejection"] = (_ => (uint)bus.Rejected.Count, 1);
-        e.ControlChecks["original read address"] = (_ => bus.Rejected.Count == 1 ? bus.Rejected[0].Address : uint.MaxValue, frame + offset);
-        e.ControlChecks["original read width"] = (_ => bus.Rejected.Count == 1 ? (uint)bus.Rejected[0].Width : 0, (uint)width);
+        var rejected = M68040BusTransfers.RejectedPart(frame + offset, width, faultByte);
+        e.ControlChecks["rejected physical address"] = (_ => bus.Rejected.Count == 1 ? bus.Rejected[0].Address : uint.MaxValue, rejected.Address);
+        e.ControlChecks["rejected physical width"] = (_ => bus.Rejected.Count == 1 ? (uint)bus.Rejected[0].Width : 0, (uint)rejected.Width);
         e.ControlChecks["discarded PCs not fetched"] = (_ => bus.Accesses.Any(a => a.Address is 0xdead0001 or 0xdead0003 or 0xdead0005) ? 1u : 0u, 0);
         e.ControlChecks["sentinel not executed"] = (s => s.D[7], e.D[7]);
         if (unimplemented || post) e.ControlChecks["pending delivery"] = (s => s.M68040PendingFpuExceptions.Find(unimplemented ? 2 : 3) == null ? 0u : 1u, 1);
@@ -206,8 +207,8 @@ public sealed class SyntheticM68040UserRteFaultTests(ITestOutputHelper output)
             if (!Step()) return;
         }
         if (repair)
-            e.ControlChecks["seven exact repair stores"] = (_ => bus.Accesses.Skip(repairStart).Where(a => a.Write).SequenceEqual(
-                stores.Select(s => new BusAccess(s.At, s.Width, true, s.Value, M68kBusAccessKind.CpuDataWrite))) ? 1u : 0u, 1);
+            e.ControlChecks["exact repair write fragments"] = (_ => bus.Accesses.Skip(repairStart).Where(a => a.Write).SequenceEqual(
+                stores.SelectMany(s => M68040BusTransfers.Writes(s.At, s.Value, s.Width))) ? 1u : 0u, 1);
         pointers[exceptionBank] = bridge; SetStacks(e, pointers, repair ? retrySr : priorSr);
         e.Write(accessFrame, repair ? retrySr : priorSr, 2, m.Model); e.Pc = SyntheticMachine.Code; e.ExceptionVector = null;
         if (!Step()) return;
@@ -219,7 +220,7 @@ public sealed class SyntheticM68040UserRteFaultTests(ITestOutputHelper output)
             for (uint n = 0; n < 8; n++) e.MemoryMasks[bridge - 8 + n] = 255;
             Step(); return;
         }
-        e.ControlChecks.Remove("seven exact repair stores");
+        e.ControlChecks.Remove("exact repair write fragments");
         var retryStart = bus.Accesses.Count;
         e.ControlChecks["old throwaways not reread"] = (_ => bus.Accesses.Skip(retryStart).Any(a => !a.Write && a.Kind == M68kBusAccessKind.CpuDataRead &&
             discarded.Any(at => unchecked(a.Address - at) < 8)) ? 1u : 0u, 0);

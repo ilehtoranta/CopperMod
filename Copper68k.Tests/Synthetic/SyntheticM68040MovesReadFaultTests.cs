@@ -102,14 +102,21 @@ public sealed class SyntheticM68040MovesReadFaultTests(ITestOutputHelper output)
             }
             else m.Core.ExecuteInstruction();
             if (e.Verify(m) is { } mismatch) throw new InvalidOperationException(mismatch);
-            if (s.M68040Mmu.BypassTranslation || bus.Rejected.Count != 1 || bus.Rejected[0].Address != faultAddress ||
-                bus.Rejected[0].Width != faultWidth || bus.Rejected[0].Kind != kind)
+            var rejected = M68040BusTransfers.RejectedPart(faultAddress, faultWidth, rejectedByte);
+            if (s.M68040Mmu.BypassTranslation || bus.Rejected.Count != 1 || bus.Rejected[0].Address != rejected.Address ||
+                bus.Rejected[0].Width != rejected.Width || bus.Rejected[0].Kind != kind)
                 throw new InvalidOperationException("Rejection provenance/width or bypass state differs");
-            if (bus.Accesses.Any(x => x.Address == target && x.Kind is M68kBusAccessKind.CpuDataRead or M68kBusAccessKind.CpuDataWrite))
-                throw new InvalidOperationException("MOVES operand completed or was retried after rejection");
-            if (bus.Accesses.Count(x => x.Address == pointer && x.Kind == M68kBusAccessKind.CpuDataRead) !=
-                (stage == "operand" && form is "full-pre" or "full-post" ? 1 : 0))
-                throw new InvalidOperationException("Pointer was repeated or accessed before its extension fault");
+            var operandReads = stage == "operand" ? M68040BusTransfers.Parts(target, width).TakeWhile(r => r != rejected) : [];
+            if (!bus.Accesses.Where(x => unchecked(x.Address - target) < width &&
+                    x.Kind is M68kBusAccessKind.CpuDataRead or M68kBusAccessKind.CpuDataWrite)
+                .Select(x => (x.Address, x.Width, x.Kind))
+                .SequenceEqual(operandReads.Select(r => (r.Address, r.Width, M68kBusAccessKind.CpuDataRead))))
+                throw new InvalidOperationException("MOVES operand read fragments differed before or after rejection");
+            var pointerReads = stage == "pointer" ? M68040BusTransfers.Parts(pointer, 4).TakeWhile(r => r != rejected)
+                : stage == "operand" && form is "full-pre" or "full-post" ? M68040BusTransfers.Parts(pointer, 4) : [];
+            if (!bus.Accesses.Where(x => unchecked(x.Address - pointer) < 4 && x.Kind == M68kBusAccessKind.CpuDataRead)
+                .Select(x => (x.Address, x.Width)).SequenceEqual(pointerReads))
+                throw new InvalidOperationException("Pointer read fragments differed before or after rejection");
             report.Record(id + $"/op={opcode:X4}", "passing", null);
         }
         catch (Exception ex) { report.Record(id + "/op=fixture", "mismatching", ex.Message); }

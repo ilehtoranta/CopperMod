@@ -114,9 +114,9 @@ public sealed class SyntheticM68040ChainedOddReturnTests(ITestOutputHelper outpu
                 (a.Address == target || frames.Take(frames.Count - 1).Any(f => f.Pc == a.Address))) ? 1u : 0u, 0);
             var expectedReads = frames.SelectMany(f => new[] { (f.Address, 2), (f.Address + 2, 4), (f.Address + 6, 2) }).ToArray();
             var validationReads = expectedReads.Concat(access ? form == "CM" ? new[] { (tailFrame + 12, 2), (tailFrame + 8, 4) }
-                : [(tailFrame + 12, 2)] : []).ToArray();
-            var addresses = expectedReads.Select(r => r.Item1).ToHashSet();
-            var validationAddresses = validationReads.Select(r => r.Item1).ToHashSet();
+                : [(tailFrame + 12, 2)] : []).SelectMany(r => M68040BusTransfers.Parts(r.Item1, r.Item2)).ToArray();
+            var validationAddresses = validationReads.SelectMany(r =>
+                Enumerable.Range(0, r.Width).Select(offset => r.Address + (uint)offset)).ToHashSet();
             e.ControlChecks["frame validation read order"] = (_ => m.Bus.Accesses.Where(a => !a.Write && validationAddresses.Contains(a.Address))
                 .Select(a => (a.Address, a.Width)).SequenceEqual(validationReads) ? 0u : 1u, 0);
             if (access)
@@ -139,9 +139,17 @@ public sealed class SyntheticM68040ChainedOddReturnTests(ITestOutputHelper outpu
                 // treating them as normal. Extra validation reads above are
                 // checked independently by the architectural fixture.
                 if (access) input.AddRange([ssw, 0x4200]);
+                var headerAddresses = expectedReads.SelectMany(r =>
+                    Enumerable.Range(0, r.Item2).Select(offset => r.Item1 + (uint)offset)).ToHashSet();
+                var observedReads = m.Bus.Accesses.Where(a => !a.Write && headerAddresses.Contains(a.Address))
+                    .Select(a => (a.Address, a.Width)).ToArray();
+                // The independent reference reports logical header reads. Only
+                // combine fragments after the observed physical sequence matches.
+                if (observedReads.SequenceEqual(expectedReads.SelectMany(r => M68040BusTransfers.Parts(r.Item1, r.Item2))))
+                    observedReads = expectedReads;
                 var actual = new List<uint> { s.LastExceptionStatusRegister, s.StatusRegister, s.ProgramCounter, s.LastExceptionStackedProgramCounter,
-                    m.PeekPhysical(s.A[7] + 8, 4), s.UserStackPointer, s.InterruptStackPointer, s.MasterStackPointer, (uint)expectedReads.Length };
-                foreach (var a in m.Bus.Accesses.Where(a => !a.Write && addresses.Contains(a.Address))) actual.AddRange([a.Address, (uint)a.Width]);
+                    m.PeekPhysical(s.A[7] + 8, 4), s.UserStackPointer, s.InterruptStackPointer, s.MasterStackPointer, (uint)observedReads.Length };
+                foreach (var a in observedReads) actual.AddRange([a.Address, (uint)a.Width]);
                 rows.WriteLine(string.Join(' ', input.Select(Hex)) + " | " + string.Join(' ', actual.Select(Hex)));
             }
             index++;

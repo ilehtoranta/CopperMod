@@ -159,8 +159,9 @@ public sealed class SyntheticM68040RteValidationFaultTests(ITestOutputHelper out
         e.ControlChecks["saved RTE PC"] = (s => s.LastExceptionStackedProgramCounter, SyntheticMachine.Code);
         e.ControlChecks["saved pre-validation SR"] = (s => s.LastExceptionStatusRegister, priorSr);
         e.ControlChecks["fault rejected once"] = (_ => (uint)bus.Rejected.Count, 1);
-        e.ControlChecks["original access address"] = (_ => bus.Rejected.Count == 1 ? bus.Rejected[0].Address : uint.MaxValue, frame + offset);
-        e.ControlChecks["original access width"] = (_ => bus.Rejected.Count == 1 ? (uint)bus.Rejected[0].Width : 0, (uint)width);
+        var rejected = M68040BusTransfers.RejectedPart(frame + offset, width, faultByte);
+        e.ControlChecks["rejected physical address"] = (_ => bus.Rejected.Count == 1 ? bus.Rejected[0].Address : uint.MaxValue, rejected.Address);
+        e.ControlChecks["rejected physical width"] = (_ => bus.Rejected.Count == 1 ? (uint)bus.Rejected[0].Width : 0, (uint)rejected.Width);
         e.ControlChecks["discarded PCs never fetched"] = (_ => bus.Accesses.Any(a => a.Address is 0xdead0001 or 0xdead0003) ? 1u : 0u, 0);
         e.ControlChecks["handler sentinel never executed"] = (s => s.D[0], e.D[0]);
         if (form == "CU" || post) e.ControlChecks["pending delivery retained"] =

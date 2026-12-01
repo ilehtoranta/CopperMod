@@ -106,13 +106,18 @@ public sealed class SyntheticM68040MovemContinuationTests(ITestOutputHelper outp
         }
         if (mode is 3 or 4) e.A[register] = unchecked(address + (mode == 4 ? 0u - (uint)(transfers.Length * width) : (uint)(transfers.Length * width)));
         if (bank == "MSP") e.MasterStackPointer = e.A[7];
-        e.OperandAccessAddresses.UnionWith(targets);
-        e.ExpectedOperandTransfers = Enumerable.Repeat((!load, width), transfers.Length).ToList();
+        var physicalTransfers = targets.SelectMany(target => M68040BusTransfers.Parts(target, width)).ToArray();
+        var operandBytes = targets.SelectMany(target => Enumerable.Range(0, width).Select(offset => target + (uint)offset)).ToHashSet();
+        var accessKind = load ? M68kBusAccessKind.CpuDataRead : M68kBusAccessKind.CpuDataWrite;
+        e.ControlChecks["ordered physical MOVEM transfers"] = (_ => m.Bus.Accesses
+            .Where(a => operandBytes.Contains(a.Address) && a.Kind is M68kBusAccessKind.CpuDataRead or M68kBusAccessKind.CpuDataWrite)
+            .Select(a => (a.Address, a.Width, a.Kind))
+            .SequenceEqual(physicalTransfers.Select(t => (t.Address, t.Width, accessKind))) ? 1u : 0u, 1);
         if (index is { Full: true, Indirect: not 0 })
         {
             // Only reads at the saved operand addresses are allowed during MOVEM;
             // any reconstructed pointer read would add another data transfer.
-            e.ControlChecks["operand read count"] = (_ => (uint)m.Bus.Accesses.Count(x => !x.Write && x.Kind == M68kBusAccessKind.CpuDataRead), load ? (uint)transfers.Length : 0u);
+            e.ControlChecks["operand read count"] = (_ => (uint)m.Bus.Accesses.Count(x => !x.Write && x.Kind == M68kBusAccessKind.CpuDataRead), load ? (uint)physicalTransfers.Length : 0u);
         }
         m.Bus.Accesses.Clear();
         if (!Step(m, e, report, id + "/MOVEM"))
