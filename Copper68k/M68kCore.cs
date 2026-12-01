@@ -12427,10 +12427,11 @@ namespace Copper68k
                     ? -2
                     : 0;
             var timedLongMemoryOperand = PrepareM68000LongMemoryOperand(mode, eaReg, operandSize);
-            var indexedAddSubtract = !timedLongMemoryOperand && (line is 0x9 or 0xD) && !writesEffectiveAddress && mode == 6 &&
+            var timedIndexedSource = !timedLongMemoryOperand && !writesEffectiveAddress && mode == 6 &&
+                (line is 0x9 or 0xD || (line == 0x8 && operandSize == M68kOperandSize.Byte)) &&
                 _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var timedLongReadModifyWrite = writesEffectiveAddress && timedLongMemoryOperand;
-            var eaOperand = indexedAddSubtract
+            var eaOperand = timedIndexedSource
                 ? ResolveEaWithoutPrefetchTopUp(mode, eaReg, operandSize)
                 : ResolveEa(
                     mode,
@@ -12439,7 +12440,7 @@ namespace Copper68k
                     write: writesEffectiveAddress,
                     completeWordPostIncrementBeforeRead: operandSize == M68kOperandSize.Word,
                     addressErrorStackedProgramCounterOffset: addressErrorStackedProgramCounterOffset);
-            if (indexedAddSubtract)
+            if (timedIndexedSource)
             {
                 // The index calculation precedes the extension's replacement fetch.
                 AddPendingInternalCycles(2);
@@ -12581,7 +12582,7 @@ namespace Copper68k
             }
 
             if (m68000AbsoluteLongCompare || m68000WordMemoryCompare || postincrementAdd || pcDisplacementWordAdd ||
-                (indexedAddSubtract && operandSize != M68kOperandSize.Long) ||
+                (timedIndexedSource && operandSize != M68kOperandSize.Long) ||
                 (!_useM68020BriefIndexedAddressing && mode == 7 && eaReg == 4 && !writesEffectiveAddress))
             {
                 CommitRequiredSequentialFinalPrefetch();

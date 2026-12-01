@@ -3506,6 +3506,8 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	[InlineData(0xD030, 6)]
 	[InlineData(0x9030, 0)] // SUB.B (0,A0,D2.W),D0
 	[InlineData(0x9030, 6)]
+	[InlineData(0x8030, 0)] // OR.B (0,A0,D2.W),D0
+	[InlineData(0x8030, 6)]
 	[InlineData(0x3030, 0)] // MOVE.W (0,A0,D2.W),D0
 	[InlineData(0x3030, 6)]
 	public void M68000IndexedDataSourceKeepsTheRefillsOnEitherSideOfTheOperand(
