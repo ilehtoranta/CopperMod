@@ -11728,6 +11728,8 @@ namespace Copper68k
                 _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var timedAbsoluteWordClear = unary == 0x4200 &&
                 size == M68kOperandSize.Word && mode == 7 && reg == 1 && prefetchBeforeWriteback;
+            var timedLongReadModifyWrite = size == M68kOperandSize.Long &&
+                prefetchBeforeWriteback && !_useM68020BriefIndexedAddressing;
             var timedAbsoluteTest = unary == 0x4A00 && size is M68kOperandSize.Byte or M68kOperandSize.Word &&
                 mode == 7 && reg == 1 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var timedAbsoluteByteTest = timedAbsoluteTest && size == M68kOperandSize.Byte;
@@ -11738,6 +11740,12 @@ namespace Copper68k
                 mode is 4 or 5 or 6
                     ? -2
                     : 0;
+            if (timedLongReadModifyWrite && mode is 4 or 6 && _m68000BusCycleTiming is { } busTiming)
+            {
+                // Predecrement and brief indexed forms spend two clocks before
+                // their first transfer, including the indexed extension refill.
+                AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, 2);
+            }
             var ea = timedAbsoluteByteTest
                 ? ResolveEaWithoutPrefetchTopUp(mode, reg, size)
                 : ResolveEa(
@@ -11785,8 +11793,8 @@ namespace Copper68k
             if (timedDisplacementWordTest)
                 SampleM68000IplAtCurrentBusPhase(immediate: true);
 
-            var value = isMemoryTstLong
-                ? ea.ReadLongWithIplSampleBetweenWords()
+            var value = isMemoryTstLong || timedLongReadModifyWrite
+                ? ea.ReadLongWithIplSampleBetweenWords(immediateIpl: timedLongReadModifyWrite)
                 : clearWithoutRead ? 0u : ea.Read();
             switch (unary)
             {
