@@ -11232,9 +11232,25 @@ namespace Copper68k
                     return true;
                 }
 
-                var ea = ResolveEa(mode, reg, M68kOperandSize.Long, addressOnly: true);
+                var timedAbsoluteLongJump = mode == 7 && reg == 1 &&
+                    _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames &&
+                    !_useM68020BriefIndexedAddressing;
+                var ea = timedAbsoluteLongJump
+                    ? ResolveEaWithoutPrefetchTopUp(mode, reg, M68kOperandSize.Long, addressOnly: true)
+                    : ResolveEa(mode, reg, M68kOperandSize.Long, addressOnly: true);
+                if (timedAbsoluteLongJump)
+                {
+                    // The low target word supplies the last extension. Poll
+                    // IPL on that transfer before refilling at the jump target.
+                    SampleM68000IplAtCurrentBusPhase(immediate: true);
+                }
                 AddInstructionCycles(GetJmpCycles(mode, reg));
-                BranchTo(ea.Address, targetStackedProgramCounter);
+                var targetQueueReady = BranchTo(ea.Address, targetStackedProgramCounter);
+                if (timedAbsoluteLongJump)
+                {
+                    _cpuRetireBusCycle = Math.Max(_cpuRetireBusCycle, targetQueueReady);
+                    _exceptionEntryNotBeforeCycle = Math.Max(_exceptionEntryNotBeforeCycle, targetQueueReady);
+                }
                 return true;
             }
 
@@ -13744,7 +13760,7 @@ namespace Copper68k
             FlushPrefetch();
         }
 
-        private void BranchTo(uint target, uint stackedProgramCounter)
+        private long BranchTo(uint target, uint stackedProgramCounter)
         {
             if ((target & 1) != 0)
             {
@@ -13757,7 +13773,7 @@ namespace Copper68k
             }
 
             SetProgramCounterAndFlushPrefetch(target);
-            FullPrefetch(target);
+            return FullPrefetch(target);
         }
 
         private void BranchToAndPrimeTargetOpcode(uint target, uint stackedProgramCounter)

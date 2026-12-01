@@ -6747,6 +6747,31 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		Assert.Equal(1u, cpu.State.D[0]);
 		Assert.Equal(0x7001, cpu.State.LastOpcode);
 	}
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public void AbsoluteLongJumpRefillsTargetWithoutFetchingFallthrough(bool enableOpcodePlan)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = 0x2002,
+			DelayedInstructionFetchCycles = 12
+		};
+		Write(bus.Memory, 0x1000, Words(0x4EF9, 0, 0x2000, 0x4E71));
+		Write(bus.Memory, 0x2000, Words(0x4E71, 0x4E71));
+		using var cpu = CreateCycleParityCpu(bus, enableOpcodePlan, M68kOpcodePlanDispatch.PackedPlan);
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		Assert.Equal(0x2000u, cpu.State.ProgramCounter);
+		Assert.Equal(new uint[] { 0x1000, 0x1002, 0x1004, 0x2000, 0x2002 },
+			bus.CpuBusPhases.Select(phase => phase.Address));
+		var target = ((IM68000PipelineStateTransfer)cpu).ExportM68000PipelineState();
+		Assert.Equal(target.ReadyCycle1, cpu.State.Cycles);
+		Assert.Equal(target.ReadyCycle1, target.ExceptionEntryNotBeforeCycle);
+	}
+
 	[Fact]
 	public void TakenJumpFlushesSelfModifiedPrefetchTarget()
 	{
