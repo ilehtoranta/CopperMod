@@ -7772,6 +7772,7 @@ namespace Copper68k
                 SampleM68000IplAtQueuedOpcode();
             }
             AddInstructionCycles(GetImmediateFetchCycles(size));
+            var timedLongReadModifyWrite = writesEffectiveAddress && PrepareM68000LongMemoryReadModifyWrite(mode, size);
             var addressErrorStackedProgramCounterOffset = writesEffectiveAddress &&
                 size == M68kOperandSize.Long &&
                 mode is 4 or 5 or 6
@@ -7795,7 +7796,7 @@ namespace Copper68k
             }
 
             var prefetchBeforeWriteback = writesEffectiveAddress && !destinationEa.IsRegister;
-            var destination = ReadPlannedEaValue(in destinationEa);
+            var destination = ReadPlannedEaValue(in destinationEa, timedLongReadModifyWrite);
             if (prefetchBeforeWriteback)
             {
                 PrefetchFallthroughBeforeMemoryWriteback();
@@ -8728,17 +8729,27 @@ namespace Copper68k
                 SampleM68000IplAtQueuedOpcode();
             }
             AddInstructionCycles(GetImmediateFetchCycles(plan.Size));
+            var timedLongReadModifyWrite = writesEffectiveAddress &&
+                PrepareM68000LongMemoryReadModifyWrite(plan.DestinationMode, plan.Size);
+            var longPredecrement = writesEffectiveAddress && plan.Size == M68kOperandSize.Long && plan.DestinationMode == 4;
+            var addressErrorStackedProgramCounterOffset = writesEffectiveAddress && plan.Size == M68kOperandSize.Long &&
+                plan.DestinationMode is 4 or 5 or 6 ? -2 : 0;
             var destinationEa = ResolvePlannedEa(
                 plan.DestinationMode,
                 plan.DestinationRegister,
                 plan.Size,
-                write: writesEffectiveAddress);
+                write: writesEffectiveAddress,
+                addressErrorStackedProgramCounterOffset: addressErrorStackedProgramCounterOffset);
+            if (longPredecrement)
+            {
+                SetAddressRegister(plan.DestinationRegister, destinationEa.Address);
+            }
             if (plan.Size != M68kOperandSize.Long && !destinationEa.IsRegister)
             {
                 AddInstructionCyclesFromBase(_instructionCycleFloor, 4);
             }
 
-            var destination = ReadPlannedEaValue(in destinationEa);
+            var destination = ReadPlannedEaValue(in destinationEa, timedLongReadModifyWrite);
             if (writesEffectiveAddress && !destinationEa.IsRegister)
             {
                 PrefetchFallthroughBeforeMemoryWriteback();
@@ -10506,6 +10517,7 @@ namespace Copper68k
                 SampleM68000IplAtQueuedOpcode();
             }
             AddInstructionCycles(GetImmediateFetchCycles(size));
+            var timedLongReadModifyWrite = writesEffectiveAddress && PrepareM68000LongMemoryReadModifyWrite(mode, size);
             var addressErrorStackedProgramCounterOffset = writesEffectiveAddress &&
                 size == M68kOperandSize.Long &&
                 mode is 4 or 5 or 6
@@ -10529,7 +10541,7 @@ namespace Copper68k
             }
 
             var prefetchBeforeWriteback = writesEffectiveAddress && !ea.IsRegister;
-            var destination = ea.Read();
+            var destination = timedLongReadModifyWrite ? ea.ReadLongWithIplSampleBetweenWords(immediateIpl: true) : ea.Read();
             if (prefetchBeforeWriteback)
             {
                 PrefetchFallthroughBeforeMemoryWriteback();
@@ -11354,6 +11366,7 @@ namespace Copper68k
                 return true;
             }
 
+            var timedLongReadModifyWrite = PrepareM68000LongMemoryReadModifyWrite(mode, size);
             var addressErrorStackedProgramCounterOffset = size == M68kOperandSize.Long &&
                 mode is 4 or 5 or 6
                     ? -2
@@ -11375,7 +11388,7 @@ namespace Copper68k
                 AddInstructionCyclesFromBase(_instructionCycleFloor, 4);
             }
 
-            var old = ea.Read();
+            var old = timedLongReadModifyWrite ? ea.ReadLongWithIplSampleBetweenWords(immediateIpl: true) : ea.Read();
             var result = subtract
                 ? Subtract(old, (uint)count, size, setExtend: true)
                 : Add(old, (uint)count, size, setExtend: true);
@@ -11728,8 +11741,7 @@ namespace Copper68k
                 _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var timedAbsoluteWordClear = unary == 0x4200 &&
                 size == M68kOperandSize.Word && mode == 7 && reg == 1 && prefetchBeforeWriteback;
-            var timedLongReadModifyWrite = size == M68kOperandSize.Long &&
-                prefetchBeforeWriteback && !_useM68020BriefIndexedAddressing;
+            var timedLongReadModifyWrite = writesEffectiveAddress && PrepareM68000LongMemoryReadModifyWrite(mode, size);
             var timedAbsoluteTest = unary == 0x4A00 && size is M68kOperandSize.Byte or M68kOperandSize.Word &&
                 mode == 7 && reg == 1 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var timedAbsoluteByteTest = timedAbsoluteTest && size == M68kOperandSize.Byte;
@@ -11740,12 +11752,6 @@ namespace Copper68k
                 mode is 4 or 5 or 6
                     ? -2
                     : 0;
-            if (timedLongReadModifyWrite && mode is 4 or 6 && _m68000BusCycleTiming is { } busTiming)
-            {
-                // Predecrement and brief indexed forms spend two clocks before
-                // their first transfer, including the indexed extension refill.
-                AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, 2);
-            }
             var ea = timedAbsoluteByteTest
                 ? ResolveEaWithoutPrefetchTopUp(mode, reg, size)
                 : ResolveEa(
@@ -12333,6 +12339,7 @@ namespace Copper68k
                     : 0;
             var indexedAddSubtract = (line is 0x9 or 0xD) && !writesEffectiveAddress && mode == 6 &&
                 _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
+            var timedLongReadModifyWrite = writesEffectiveAddress && PrepareM68000LongMemoryReadModifyWrite(mode, operandSize);
             var eaOperand = indexedAddSubtract
                 ? ResolveEaWithoutPrefetchTopUp(mode, eaReg, operandSize)
                 : ResolveEa(
@@ -12377,19 +12384,26 @@ namespace Copper68k
                 SampleM68000IplAtCurrentBusPhase(immediate: true);
             if (postincrementAdd)
                 SampleM68000IplAtCurrentBusPhase();
-            var eaValue = eaOperand.Read();
+            var eaValue = timedLongReadModifyWrite
+                ? eaOperand.ReadLongWithIplSampleBetweenWords(immediateIpl: true)
+                : eaOperand.Read();
             if (mode == 7 && eaReg == 4 && !writesEffectiveAddress)
             {
                 SampleM68000IplAtQueuedOpcode();
             }
             var regValue = State.D[reg] & M68kCpuState.Mask(operandSize);
             uint result;
-            void CompletePredecrementLongDestinationBeforeWrite()
+            void WriteAluDestination(uint value)
             {
+                if (timedLongReadModifyWrite)
+                {
+                    PrefetchFallthroughBeforeMemoryWriteback();
+                }
                 if (writesEffectiveAddress && operandSize == M68kOperandSize.Long && mode == 4)
                 {
                     SetAddressRegister(eaReg, eaOperand.Address);
                 }
+                eaOperand.Write(value, readModifyWrite: true);
             }
 
             switch (line)
@@ -12413,8 +12427,7 @@ namespace Copper68k
                             // The MC68000 refills between a postincrement operand read and its writeback.
                             CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
                         }
-                        CompletePredecrementLongDestinationBeforeWrite();
-                        eaOperand.Write(result, readModifyWrite: true);
+                        WriteAluDestination(result);
                     }
                     else
                     {
@@ -12427,8 +12440,7 @@ namespace Copper68k
                     if (registerToEa)
                     {
                         result = Subtract(eaValue, regValue, operandSize, setExtend: true);
-                        CompletePredecrementLongDestinationBeforeWrite();
-                        eaOperand.Write(result, readModifyWrite: true);
+                        WriteAluDestination(result);
                     }
                     else
                     {
@@ -12447,8 +12459,7 @@ namespace Copper68k
                             // The MC68000 refills between the postincrement read and write.
                             CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
                         }
-                        CompletePredecrementLongDestinationBeforeWrite();
-                        eaOperand.Write(result, readModifyWrite: true);
+                        WriteAluDestination(result);
                         SetLogicFlags(result, operandSize);
                     }
                     else
@@ -12468,8 +12479,7 @@ namespace Copper68k
                             // Refill IRC after the operand read and before the writeback.
                             CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
                         }
-                        CompletePredecrementLongDestinationBeforeWrite();
-                        eaOperand.Write(result, readModifyWrite: true);
+                        WriteAluDestination(result);
                     }
                     else
                     {
@@ -14317,6 +14327,24 @@ namespace Copper68k
             TopUpPrefetchAtRetirement();
         }
 
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool PrepareM68000LongMemoryReadModifyWrite(int mode, M68kOperandSize size)
+        {
+            if (size != M68kOperandSize.Long || mode < 2 || _m68000BusCycleTiming is not { } busTiming ||
+                UsesFormatWordExceptionFrames || _useM68020BriefIndexedAddressing)
+            {
+                return false;
+            }
+
+            if (mode is 4 or 6)
+            {
+                // Predecrement and brief indexed forms spend two clocks before
+                // their first transfer, including the indexed extension refill.
+                AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, 2);
+            }
+            return true;
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void PrefetchFallthroughBeforeMemoryWriteback()
