@@ -54,14 +54,26 @@ public sealed class SyntheticM68040MovesFaultDiscoveryTests(ITestOutputHelper ou
                 s.SourceFunctionCode = (uint)(write ? 7 - fc : fc);
                 s.DestinationFunctionCode = (uint)(write ? fc : 7 - fc);
                 var before = ArchitecturalExpectation.Capture(m); var sequence = s.ExceptionSequence;
-                if (fault) bus.Arm(0x4200 + lane + (uint)faultByte,
-                    write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead);
+                var address = 0x4200 + lane;
+                var accessKind = write ? M68kBusAccessKind.CpuDataWrite : M68kBusAccessKind.CpuDataRead;
+                var faultAddress = address + (uint)faultByte;
+                // MC68040UM Table 7-3 and Figure 7-5: a misaligned longword
+                // reaches the physical bus as two words or a byte, word, and byte.
+                (uint Address, int Width)[] transfers = (width, lane) switch
+                {
+                    (4, 1 or 3) => [(address, 1), (address + 1, 2), (address + 3, 1)],
+                    (4, 2) => [(address, 2), (address + 2, 2)],
+                    _ => [(address, width)]
+                };
+                if (fault) bus.Arm(faultAddress, accessKind);
                 if (batch)
                 {
                     if (((IM68kBatchCore)m.Core).ExecuteInstructions(1, s.Cycles + 1000, new Boundary()) != 1)
                         throw new InvalidOperationException("Expected exactly one batch instruction boundary");
                 }
                 else m.Core.ExecuteInstruction();
+                var operand = bus.Accesses.Where(a => unchecked(a.Address - address) < width && a.Kind is
+                    M68kBusAccessKind.CpuDataRead or M68kBusAccessKind.CpuDataWrite).ToArray();
                 if (!fault)
                 {
                     before.Pc = 0x1004;
@@ -70,19 +82,23 @@ public sealed class SyntheticM68040MovesFaultDiscoveryTests(ITestOutputHelper ou
                     if (before.Verify(m) is { } mismatch) throw new InvalidOperationException(mismatch);
                     if (s.ExceptionSequence != sequence || bus.Rejected.Count != 0)
                         throw new InvalidOperationException("Fault-free fixture generated an exception");
-                    var operand = bus.Accesses.Where(a => a.Address == 0x4200 + lane && a.Kind is
-                        M68kBusAccessKind.CpuDataRead or M68kBusAccessKind.CpuDataWrite).ToArray();
-                    if (operand.Length != 1 || operand[0].Write != write || operand[0].Width != width)
-                        throw new InvalidOperationException("Fixture operand width/direction/count differs");
+                    if (!operand.Select(a => (a.Address, a.Width)).SequenceEqual(transfers) || operand.Any(a => a.Kind != accessKind))
+                        throw new InvalidOperationException("Fixture operand transfer sequence differs");
                 }
                 else
                 {
                     var stack = bank == "MSP" ? 0x7400u : 0x4700u;
                     var frame = stack - 60;
+                    var failedTransferIndex = Array.FindIndex(transfers, transfer =>
+                        unchecked(faultAddress - transfer.Address) < transfer.Width);
+                    var failedTransfer = transfers[failedTransferIndex];
                     if (s.LastExceptionVector != 2 || s.ExceptionSequence != sequence + 1 ||
                         s.ProgramCounter != Handler || s.Halted || s.Stopped || bus.Rejected.Count != 1 ||
-                        bus.Rejected[0].Address != 0x4200 + lane || bus.Rejected[0].Width != width)
+                        bus.Rejected[0].Address != failedTransfer.Address || bus.Rejected[0].Width != failedTransfer.Width)
                         throw new InvalidOperationException("Physical operand rejection did not enter exactly one access error");
+                    if (!operand.Select(a => (a.Address, a.Width)).SequenceEqual(transfers.Take(failedTransferIndex)) ||
+                        operand.Any(a => a.Kind != accessKind))
+                        throw new InvalidOperationException("Operand transfers differ before or after rejection");
                     var actualFormat = bus.Peek(s.A[7] + 6, 2);
                     if (s.A[7] != frame || actualFormat != 0x7008)
                         throw new InvalidOperationException($"format 7 required: SP={s.A[7]:X8}, frame={actualFormat:X4}");
@@ -109,9 +125,14 @@ public sealed class SyntheticM68040MovesFaultDiscoveryTests(ITestOutputHelper ou
                             if (bus.Peek(frame + 44 + ((lane + (uint)n) & 3)) != (byte)(0x89abcdefu >> (8 * (width - 1 - n))))
                                 throw new InvalidOperationException("Memory-aligned WB1 data lane differs");
                     }
-                    if (bus.Accesses.Any(a => a.Address == 0x4200 + lane && a.Kind is
-                        M68kBusAccessKind.CpuDataRead or M68kBusAccessKind.CpuDataWrite))
-                        throw new InvalidOperationException("Rejected operand was retried or completed implicitly");
+                    if (write)
+                    {
+                        foreach (var transfer in transfers.Take(failedTransferIndex))
+                        {
+                            var shift = (width - (int)(transfer.Address - address) - transfer.Width) * 8;
+                            before.Write(transfer.Address, 0x89abcdefu >> shift, transfer.Width, m.Model);
+                        }
+                    }
                     foreach (var at in before.Memory.Keys.Concat(bus.Memory.Keys).Distinct())
                         if ((at < frame || at >= stack) && before.Memory.GetValueOrDefault(at) != bus.Peek(at))
                             throw new InvalidOperationException($"Unrelated memory changed at {at:X8}");
