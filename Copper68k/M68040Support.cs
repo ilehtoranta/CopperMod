@@ -313,6 +313,15 @@ namespace Copper68k
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void CommitCanonicalQuietNaN(int destination, ExtF80 value)
+        {
+            MarkInstructionExecuted();
+            Fpsr = (Fpsr & ~(ConditionMask | ExceptionMask)) | ConditionNan |
+                (value.Sign ? ConditionNegative : 0u);
+            FP[destination] = value;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void CommitCanonicalCondition(bool negative)
         {
             HasExecutedNonConditionalInstruction = true;
@@ -902,6 +911,35 @@ namespace Copper68k
                 source,
                 FloatingPointExceptionFlags.None,
                 unsupportedSource: false);
+
+        // The bound register loop only emits FMOVE, FADD and FSUB here. For
+        // canonical quiet NaNs these operations preserve the full payload and
+        // sign, with the old destination winning a binary tie. Neither operand
+        // can raise a floating-point exception on this path.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool TryApplyRegisterQuietNaN(M68040FpuState fpu, int destination, int opmode, ExtF80 source)
+        {
+            if (!IsCanonicalQuietNaN(source))
+                return false;
+
+            var result = source;
+            if (opmode != 0x00)
+            {
+                var previous = fpu.FP[destination];
+                if (!IsCanonicalQuietNaN(previous))
+                    return false;
+
+                if (previous.Significand >= source.Significand)
+                    result = previous;
+            }
+
+            fpu.CommitCanonicalQuietNaN(destination, result);
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsCanonicalQuietNaN(ExtF80 value)
+            => value.BiasedExponent == 0x7FFF && value.Significand >= 0xC000_0000_0000_0000UL;
 
         public static M68040FpuExecutionResult ApplyRegisterMove(
             M68040FpuState fpu,

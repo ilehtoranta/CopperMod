@@ -5,14 +5,17 @@
 
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
 
 namespace Copper68k
 {
     internal sealed partial class M68kJitCore
     {
         private const int FastRamLoopPromotionHits = 96;
+        private const int MappedFastRamLoopPromotionHits = 4;
         private FastRamResume? _fastRamResume;
         private readonly bool _canPromoteFastRamLoops;
         private HashSet<uint>? _fastRamLoopEntryProbes;
@@ -48,9 +51,55 @@ namespace Copper68k
                 return TryResumeFastRamLoop(remaining, target, boundary);
 
             var root = State.ProgramCounter;
-            return _fastRamLoops != null && _fastRamLoops.TryGetValue(root, out var loop)
+            return _fastRamLoops != null && _fastRamLoops.TryGetValue(root, out var loop) && loop.TryUseCompiledCode()
                 ? ExecuteFastRamLoopBatch(loop, root, remaining, target.Value, batch)
                 : 0;
+        }
+
+        private static readonly MethodInfo ExecuteBoundM68040FpuRegisterMethod =
+            typeof(M68kJitCore).GetMethod(nameof(TryExecuteBoundM68040FpuRegister),
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+        private static readonly MethodInfo RetireQuietNaNFpuLapsMethod =
+            typeof(M68kJitCore).GetMethod(nameof(TryRetireQuietNaNFpuLaps),
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        private bool TryExecuteBoundM68040FpuRegister(
+            int sourceRegister, int destinationRegister, int opmode, uint instructionPc)
+        {
+            var fpu = State.M68040Fpu;
+            var source = fpu.FP[sourceRegister];
+            if (!M68040FpuHelpers.TryApplyRegisterQuietNaN(fpu, destinationRegister, opmode, source))
+            {
+                // FPCR exception enables were checked at the slice boundary.
+                // An unsupported encoding can still trap before the operation.
+                if (M68040FpuHelpers.IsUnsupportedDataType(source) ||
+                    (opmode != 0 && M68040FpuHelpers.IsUnsupportedDataType(fpu.FP[destinationRegister])))
+                    return false;
+
+                _ = M68040FpuHelpers.ApplyRegisterOperation(fpu, destinationRegister, opmode, source);
+            }
+            fpu.Fpiar = instructionPc;
+            _counters.NativeM68040FpuIlInstructions++;
+            return true;
+        }
+
+        private bool TryRetireQuietNaNFpuLaps(int registerMask, int lastDestination, int operations, int extraLaps)
+        {
+            var fpu = State.M68040Fpu;
+            var value = fpu.FP[lastDestination];
+            if (!M68040FpuHelpers.IsCanonicalQuietNaN(value))
+                return false;
+
+            for (var register = 0; register < 8; register++)
+                if ((registerMask & (1 << register)) != 0 && fpu.FP[register] != value)
+                    return false;
+
+            // All touched registers already hold the same quiet NaN, and the
+            // last operation's FPIAR is current. A further lap only refreshes
+            // the condition and clears the current exception bits.
+            fpu.CommitCanonicalQuietNaN(lastDestination, value);
+            _counters.NativeM68040FpuIlInstructions += (long)operations * extraLaps;
+            return true;
         }
 
         // A promoted loop borrows the current V2 batch. Every instruction
@@ -73,10 +122,14 @@ namespace Copper68k
                     kind != M68kJitMemoryKind.FastRam)
                     return;
             }
-            if (visits >= FastRamLoopPromotionHits)
+            // Mapped code stays in the interpreter until this tier can prove
+            // the loop. A few completed laps warm its required ATC entries.
+            var promotionHits = State.M68040Mmu.CanGuardIdentityAtc
+                ? MappedFastRamLoopPromotionHits : FastRamLoopPromotionHits;
+            if (visits >= promotionHits)
                 return;
             entries[target] = ++visits;
-            if (visits != FastRamLoopPromotionHits)
+            if (visits != promotionHits)
                 return;
 
             TryPromoteFastRamLoop(target, new FastRamLoopCodeReader(this, _jitBus, _fastMemoryBus!), boundary);
@@ -132,17 +185,63 @@ namespace Copper68k
         private bool TryPromoteFastRamLoop(
             uint target, FastRamLoopCodeReader reader, IM68kBusAccessTraceBatchBoundary boundary)
         {
-            if (!TryPlanFastRamLoop(reader, target, out var plan) || plan.Count < 64)
+            if (!TryPlanFastRamLoop(reader, target, out var plan))
+                return false;
+            var usesFpu = plan.Exists(instruction => instruction.Operation == M68kJitOperation.M68040Fpu);
+            var counted = plan[^1].Operation == M68kJitOperation.Dbcc;
+            if (counted ? !CanFoldCountedRegisterLoop(plan) : plan.Count < (usesFpu ? 32 : 64))
+                return false;
+            if ((usesFpu || counted) && (!_minimalCycleTiming || !State.M68040Mmu.CanGuardIdentityAtc))
                 return false;
             try
             {
-                var loop = new FastRamLoop(this, [.. plan], boundary.PreservesBusDeadlineOnEarlyReturn);
+                var loop = new FastRamLoop(this, [.. plan], boundary.PreservesBusDeadlineOnEarlyReturn, usesFpu, counted);
                 return (_fastRamLoops ??= new()).TryAdd(target, loop);
             }
             catch (InvalidOperationException)
             {
                 return false;
             }
+        }
+
+        private static bool CanFoldCountedRegisterLoop(List<M68kDecodedInstruction> plan)
+        {
+            if (plan.Count is < 8 or > 32 || plan[0].Operation != M68kJitOperation.Move)
+                return false;
+
+            var counter = 1 << plan[^1].Register;
+            var writes = 0;
+            for (var i = 0; i < plan.Count - 1; i++)
+            {
+                var instruction = plan[i];
+                if (instruction.Source.Kind != M68kJitEaKind.DataRegister)
+                    return false;
+                if (instruction.Operation == M68kJitOperation.Move &&
+                    instruction.Size == M68kOperandSize.Long &&
+                    instruction.Destination.Kind == M68kJitEaKind.DataRegister)
+                    writes |= 1 << instruction.Destination.Register;
+                else if (instruction.Operation is M68kJitOperation.Divu or M68kJitOperation.Divs)
+                    writes |= 1 << instruction.Register;
+                else
+                    return false;
+            }
+            if ((writes & counter) != 0)
+                return false;
+
+            // No instruction may depend on the counter or on a previous lap's
+            // writes. The first MOVE establishes NZVC and leaves X alone.
+            var ready = 0xFF & ~(writes | counter);
+            for (var i = 0; i < plan.Count - 1; i++)
+            {
+                var instruction = plan[i];
+                if ((ready & (1 << instruction.Source.Register)) == 0)
+                    return false;
+                if (instruction.Operation == M68kJitOperation.Move)
+                    ready |= 1 << instruction.Destination.Register;
+                else if ((ready & (1 << instruction.Register)) == 0)
+                    return false;
+            }
+            return true;
         }
 
         private sealed class FastRamLoopCodeReader(M68kJitCore cpu, IM68kJitBus code, IM68kJitFastMemoryBus bus) : IM68kCodeReader
@@ -248,6 +347,11 @@ namespace Copper68k
                         break;
                     case M68kJitOperation.Bcc:
                         return depth == 0 && target == entry;
+                    case M68kJitOperation.Dbcc:
+                        return instruction.Condition == 1 && depth == 0 && target == entry;
+                    case M68kJitOperation.M68040Fpu when instruction.Variant == (int)M68040FpuJitKind.Operation &&
+                        instruction.Displacement == 0 && instruction.Condition is (0x00 or 0x22 or 0x28):
+                    case M68kJitOperation.M68040Fbcc when instruction.Opcode == 0xF280:
                     case M68kJitOperation.Add:
                     case M68kJitOperation.Addi:
                     case M68kJitOperation.Addq:
@@ -379,26 +483,32 @@ namespace Copper68k
             private readonly uint[] _entryAddress;
             private readonly int _addressInputs;
             private readonly uint[] _reads;
-            private readonly Func<M68kJitCore, int, long, FastRamLoopMemory, int> _trace;
+            private Func<M68kJitCore, int, long, FastRamLoopMemory, int>? _trace;
             private readonly FastRamLoopMemory _memory;
             private readonly int _length;
             private FastRamFragmentPlan? _fragmentPlan;
             private FastRamFragment? _fragment;
+            private Task<(Func<M68kJitCore, int, long, FastRamLoopMemory, int> Trace, FastRamFragment? Fragment)>? _compilation;
 
             private readonly KeyValuePair<uint, uint>[] _codePages;
             private readonly uint _stackAddress;
             private readonly int _stackLength;
+            private readonly bool _usesFpu;
+            private readonly bool _counted;
             internal uint Root { get; }
 
-            internal FastRamLoop(M68kJitCore cpu, M68kDecodedInstruction[] plan, bool prepareFragment)
+            internal FastRamLoop(M68kJitCore cpu, M68kDecodedInstruction[] plan, bool prepareFragment,
+                bool usesFpu, bool counted)
             {
                 var bus = cpu._fastMemoryBus!;
                 Root = plan[0].ProgramCounter;
                 _entryAddress = (uint[])cpu.State.A.Clone();
                 _length = plan.Length;
+                _usesFpu = usesFpu;
+                _counted = counted;
                 var addresses = (uint[])_entryAddress.Clone();
                 var constantAddressRegisters = 0;
-                var addressInputs = 1 << 7;
+                var addressInputs = usesFpu || counted ? 0 : 1 << 7;
                 var constants = new uint?[8];
                 var deepestStack = 0;
                 var stack = new Stack<uint>();
@@ -419,6 +529,8 @@ namespace Copper68k
                     switch (instruction.Operation)
                     {
                         case M68kJitOperation.Bsr:
+                            if (usesFpu)
+                                throw Unsupported(instruction);
                             stack.Push(Normalize(instruction.ProgramCounter + (uint)instruction.Length));
                             deepestStack = Math.Max(deepestStack, stack.Count);
                             stackOffsets[i] = -stack.Count * 4;
@@ -428,7 +540,13 @@ namespace Copper68k
                                 throw Unsupported(instruction);
                             continue;
                         case M68kJitOperation.Bra:
+                            if (usesFpu)
+                                throw Unsupported(instruction);
+                            continue;
                         case M68kJitOperation.Bcc:
+                        case M68kJitOperation.Dbcc:
+                        case M68kJitOperation.M68040Fpu:
+                        case M68kJitOperation.M68040Fbcc:
                             continue;
                         case M68kJitOperation.Lea:
                             if (instruction.Register == 7 || source.Kind != M68kJitEaKind.AbsoluteLong)
@@ -445,6 +563,8 @@ namespace Copper68k
                             continue;
                         case M68kJitOperation.Divu:
                         case M68kJitOperation.Divs:
+                            if (counted)
+                                continue;
                             if (source.Kind != M68kJitEaKind.DataRegister ||
                                 constants[source.Register] is not uint divisor || (divisor & 0xFFFF) == 0)
                                 throw Unsupported(instruction);
@@ -503,20 +623,26 @@ namespace Copper68k
                 }
 
                 _addressInputs = addressInputs;
-                if (stack.Count != 0 || deepestStack == 0 || !MatchesAddressInputs(addresses))
+                if (stack.Count != 0 || (!usesFpu && !counted && deepestStack == 0) || !MatchesAddressInputs(addresses))
                     throw new InvalidOperationException("A memory address input is not invariant around the loop.");
                 var stackSize = 4 * deepestStack;
-                if (_entryAddress[7] < (uint)stackSize)
-                    throw new InvalidOperationException("Stack is below the required range.");
-                var stackStart = _entryAddress[7] - (uint)stackSize;
+                uint stackStart = 0;
+                byte[] stackMemory = [];
+                var stackOffset = 0;
+                if (stackSize != 0)
+                {
+                    if (_entryAddress[7] < (uint)stackSize)
+                        throw new InvalidOperationException("Stack is below the required range.");
+                    stackStart = _entryAddress[7] - (uint)stackSize;
+                    if ((stackStart & 3) != 0 || stackStart >= 0x01000000 ||
+                        !bus.TryGetJitUnwatchedFastRam(stackStart, stackSize, out stackMemory, out stackOffset))
+                        throw new InvalidOperationException("Stack writes are outside exclusive, unwatched Fast RAM.");
+                }
                 _stackAddress = stackStart;
                 _stackLength = stackSize;
-                if ((stackStart & 3) != 0 || stackStart >= 0x01000000 ||
-                    !bus.TryGetJitUnwatchedFastRam(stackStart, stackSize, out var stackMemory, out var stackOffset))
-                    throw new InvalidOperationException("Stack writes are outside exclusive, unwatched Fast RAM.");
                 foreach (var address in readAddresses)
                 {
-                    if (address < (ulong)stackStart + (uint)stackSize && (ulong)address + 4 > stackStart ||
+                    if ((stackSize != 0 && address < (ulong)stackStart + (uint)stackSize && (ulong)address + 4 > stackStart) ||
                         !bus.TryGetJitZeroWaitReadMemory(address, 4, out _, out _, out var kind) ||
                         kind != M68kJitMemoryKind.FastRam)
                         throw new InvalidOperationException("A read is outside Fast RAM or aliases a stack write.");
@@ -524,9 +650,39 @@ namespace Copper68k
                 _reads = [.. readAddresses];
                 _memory = new FastRamLoopMemory(new uint[_reads.Length], stackMemory, stackOffset + stackSize);
                 _codePages = CaptureCodePages(cpu._jitBus!, plan);
-                _trace = CompileFastRamLoop(plan, readSlots, stackOffsets, divideConstants);
                 if (prepareFragment)
                     _fragmentPlan = new(plan, readSlots, stackOffsets, divideConstants);
+
+                if (cpu._asyncJitEnabled && cpu.State.M68040Mmu.CanGuardIdentityAtc && plan.Length >= 64)
+                {
+                    // Validation and RAM bindings belong to the owner. The
+                    // worker sees only the immutable instruction and slot plan.
+                    var fragmentPlan = _fragmentPlan;
+                    _fragmentPlan = null;
+                    _compilation = Task.Run(() =>
+                        (CompileFastRamLoop(plan, readSlots, stackOffsets, divideConstants, usesFpu, counted),
+                            fragmentPlan is null ? null : CompileFastRamFragment(fragmentPlan)));
+                }
+                else
+                {
+                    _trace = CompileFastRamLoop(plan, readSlots, stackOffsets, divideConstants, usesFpu, counted);
+                }
+            }
+
+            internal bool TryUseCompiledCode()
+            {
+                if (_trace is not null)
+                    return true;
+                if (_compilation is not { IsCompleted: true } compilation)
+                    return false;
+                _compilation = null;
+                if (!compilation.IsCompletedSuccessfully)
+                {
+                    _ = compilation.Exception;
+                    return false;
+                }
+                (_trace, _fragment) = compilation.Result;
+                return true;
             }
 
             internal int Execute(M68kJitCore cpu, int allowance, long target, bool allowFragment,
@@ -534,7 +690,7 @@ namespace Copper68k
             {
                 wholeLapInstructions = 0;
                 var budget = Math.Min(allowance, target - cpu.State.Cycles);
-                if (budget <= 0 ||
+                if (_trace is null || budget <= 0 ||
                     (budget < _length && (!allowFragment || cpu.State.M68040Mmu.DirectIdentityAccessEnabled)) ||
                     !MatchesAddressInputs(cpu.State.A) || !TryBindMemory(cpu))
                     return 0;
@@ -567,6 +723,10 @@ namespace Copper68k
 
             private bool TryBindMemory(M68kJitCore cpu)
             {
+                // An enabled FP exception must take the timed interpreter path.
+                if (_usesFpu && (!cpu.State.M68040Mmu.CanGuardIdentityAtc ||
+                    (cpu.State.M68040Fpu.Fpcr & 0xFF00) != 0))
+                    return false;
                 var bus = cpu._fastMemoryBus!;
                 foreach (var pair in _codePages)
                 {
@@ -581,10 +741,11 @@ namespace Copper68k
                         return false;
                     }
                 }
-                if (!cpu.CanUseFastRamLoopAddress(_stackAddress, _stackLength, M68kBusAccessKind.CpuDataWrite) ||
-                    !cpu.CanUseFastRamLoopAddress(_stackAddress, _stackLength, M68kBusAccessKind.CpuDataRead) ||
-                    !bus.TryGetJitUnwatchedFastRam(_stackAddress, _stackLength, out var stack, out var offset) ||
-                    !ReferenceEquals(stack, _memory.Stack) || offset + _stackLength != _memory.StackStart)
+                if (_stackLength != 0 &&
+                    (!cpu.CanUseFastRamLoopAddress(_stackAddress, _stackLength, M68kBusAccessKind.CpuDataWrite) ||
+                     !cpu.CanUseFastRamLoopAddress(_stackAddress, _stackLength, M68kBusAccessKind.CpuDataRead) ||
+                     !bus.TryGetJitUnwatchedFastRam(_stackAddress, _stackLength, out var stack, out var offset) ||
+                     !ReferenceEquals(stack, _memory.Stack) || offset + _stackLength != _memory.StackStart))
                     return false;
                 // Both the BSR write and the RTS read must remain valid even
                 // though the loop can elide the physical access to a return word.
@@ -612,9 +773,9 @@ namespace Copper68k
                 out int wholeLapInstructions, out int nextIndex)
             {
                 nextIndex = 0;
-                wholeLapInstructions = allowance >= _length && target - cpu.State.Cycles >= _length
-                    ? _trace(cpu, allowance, target, _memory) : 0;
-                var executed = wholeLapInstructions;
+                var executed = allowance >= _length && target - cpu.State.Cycles >= _length
+                    ? _trace!(cpu, allowance, target, _memory) : 0;
+                wholeLapInstructions = _usesFpu || _counted ? executed - executed % _length : executed;
                 if (allowFragment && cpu.State.ProgramCounter == Root)
                 {
                     var remaining = Math.Min(allowance - executed, target - cpu.State.Cycles);
@@ -628,13 +789,15 @@ namespace Copper68k
             {
                 if (executed == 0)
                     return;
-                cpu.State.SetActiveStackPointer(cpu.State.A[7]);
+                if (_stackLength != 0)
+                    cpu.State.SetActiveStackPointer(cpu.State.A[7]);
                 if (nextIndex != 0)
                 {
                     var resume = cpu._fastRamResume ??= new();
                     resume.Save(this, nextIndex, cpu.State, ActiveStack(_fragment!.Exits[nextIndex - 1].StackDisplacement));
                 }
-                cpu._fastMemoryBus!.CompleteJitZeroWaitWrite(_stackAddress, _stackLength);
+                if (_stackLength != 0)
+                    cpu._fastMemoryBus!.CompleteJitZeroWaitWrite(_stackAddress, _stackLength);
             }
 
             private ReadOnlySpan<byte> ActiveStack(int displacement) =>
@@ -655,6 +818,12 @@ namespace Copper68k
                 var destination = _fragment.Run(cpu, start, end, _memory);
                 if (destination == int.MinValue)
                     return 0;
+                if (destination < -1)
+                {
+                    // This instruction must be retried by the interpreter.
+                    end = -destination - 2;
+                    count = end - start;
+                }
                 var exit = _fragment.Exits[end - 1];
                 cpu.State.ProgramCounter = destination == 0 ? Root : exit.ProgramCounter;
                 cpu.State.LastInstructionProgramCounter = exit.LastProgramCounter;
@@ -810,12 +979,57 @@ namespace Copper68k
             return !dependsOnCounter;
         }
 
+        private readonly record struct QuietNaNFpuLoop(
+            (int Register, int Delta) Counter, int RegisterMask, int LastDestination, int Operations);
+
+        private static QuietNaNFpuLoop? PlanQuietNaNFpuLoop(M68kDecodedInstruction[] instructions, int[] readSlots)
+        {
+            // A stable bound CMP determines the last branch and overwrites
+            // NZVC every lap. Only a single independent ADDQ can set X.
+            var compare = instructions[^2];
+            if (compare.Operation != M68kJitOperation.Cmp || readSlots[^2] < 0 ||
+                instructions[^1].Operation != M68kJitOperation.Bcc)
+                return null;
+
+            (int Register, int Delta)? counter = null;
+            var registerMask = 0;
+            var lastDestination = 0;
+            var operations = 0;
+            foreach (var instruction in instructions.AsSpan(0, instructions.Length - 2))
+            {
+                if (instruction.Operation == M68kJitOperation.M68040Fpu)
+                {
+                    lastDestination = instruction.Register;
+                    registerMask |= (1 << instruction.QuickValue) | (1 << lastDestination);
+                    operations++;
+                }
+                else if (instruction.Opcode == 0xF280 && instruction.Operation == M68kJitOperation.M68040Fbcc)
+                {
+                    continue;
+                }
+                else if (counter is null && instruction.Operation == M68kJitOperation.Addq &&
+                    IsFastRamLoopCounterUpdate(instruction) &&
+                    instruction.Destination.Register != compare.Register)
+                {
+                    counter = (instruction.Destination.Register, instruction.QuickValue);
+                }
+                else
+                {
+                    return null;
+                }
+            }
+
+            return counter is { } isolated && operations > 0
+                ? new(isolated, registerMask, lastDestination, operations) : null;
+        }
+
         private static Func<M68kJitCore, int, long, FastRamLoopMemory, int> CompileFastRamLoop(
             M68kDecodedInstruction[] instructions, int[] readSlots, int[] stackOffsets,
-            uint[] divideConstants)
+            uint[] divideConstants, bool usesFpu, bool counted)
         {
             var root = instructions[0].ProgramCounter;
-            var induction = FindFastRamLoopInduction(instructions);
+            var quietNaNLaps = usesFpu ? PlanQuietNaNFpuLoop(instructions, readSlots) : null;
+            var induction = usesFpu ? quietNaNLaps?.Counter : counted ? null : FindFastRamLoopInduction(instructions);
             var method = new DynamicMethod(
                 (induction.HasValue ? "M68kV2FastRamLoopInduction_" : "M68kV2FastRamLoop_") + root.ToString("X6"),
                 typeof(int),
@@ -828,7 +1042,7 @@ namespace Copper68k
             context.EmitLoadState(root, returnZero, 0xFF, 0xFF);
             var budget = il.DeclareLocal(typeof(long));
             LocalBuilder? entryStatus = null;
-            if (induction.HasValue)
+            if (induction.HasValue && !quietNaNLaps.HasValue)
             {
                 entryStatus = il.DeclareLocal(typeof(int));
                 il.Emit(OpCodes.Ldloc, context.StatusRegister);
@@ -843,7 +1057,10 @@ namespace Copper68k
             il.Emit(OpCodes.Ldc_I8, (long)instructions.Length);
             il.Emit(OpCodes.Blt, exit);
             context.EmitRegisterRun = true;
-            var (dead, flagNeeds) = GetFastRamLoopLiveResults(instructions);
+            // An unsupported FP operand or zero divisor can leave mid-lap, so all
+            // earlier integer results must be available at those side exits.
+            var (dead, flagNeeds) = usesFpu || counted ? (null, null) : GetFastRamLoopLiveResults(instructions);
+            var retries = new List<(Label Retry, int Index)>();
             var targets = new Dictionary<uint, int>();
             var finalStackValues = new Dictionary<int, uint>();
             for (var i = 0; i < instructions.Length; i++)
@@ -860,13 +1077,14 @@ namespace Copper68k
                     case M68kJitOperation.Rts:
                     case M68kJitOperation.Bra:
                     case M68kJitOperation.Bcc:
+                    case M68kJitOperation.Dbcc:
                         continue;
                 }
-                if (dead[i])
+                if (dead != null && dead[i])
                     continue;
 
-                context.OmitRegisterRunArithmeticFlags = (flagNeeds[i] & 0xF) == 0;
-                context.OmitRegisterRunExtend = (flagNeeds[i] & M68kCpuState.Extend) == 0;
+                context.OmitRegisterRunArithmeticFlags = flagNeeds != null && (flagNeeds[i] & 0xF) == 0;
+                context.OmitRegisterRunExtend = flagNeeds != null && (flagNeeds[i] & M68kCpuState.Extend) == 0;
                 if (divideConstants[i] != 0)
                 {
                     EmitBoundNonzeroDivide(il, context, instruction, divideConstants[i]);
@@ -877,7 +1095,18 @@ namespace Copper68k
                     EmitFastRamLoopRead(il, context, instruction, reads[readSlots[i]]);
                     continue;
                 }
-                EmitV2Instruction(il, context, instruction, [], targets, exit, root,
+                var instructionExit = exit;
+                if (instruction.Operation == M68kJitOperation.M68040Fpu || IsCountedLoopDivide(counted, instruction))
+                {
+                    instructionExit = il.DefineLabel();
+                    retries.Add((instructionExit, i));
+                }
+                if (IsCountedLoopDivide(counted, instruction))
+                {
+                    EmitBoundNonzeroDivide(il, context, instruction, 0, instructionExit);
+                    continue;
+                }
+                EmitV2Instruction(il, context, instruction, [], targets, instructionExit, root,
                     root, 0, recordOutOfBlockSideExit: false);
             }
             context.OmitRegisterRunArithmeticFlags = false;
@@ -885,15 +1114,29 @@ namespace Copper68k
             context.EmitRegisterRun = false;
             var final = instructions[^1];
             context.EmitRetireRegisterRun(final, instructions.Length);
-            if (final.Operation == M68kJitOperation.Bcc)
+            if (counted)
             {
-                context.EmitCheckCondition(final.Condition);
-                il.Emit(OpCodes.Brfalse, exit);
+                EmitCountedRegisterLaps(il, context, final, root, budget, instructions.Length, exit);
             }
-            context.EmitSetProgramCounter(root);
-            if (induction is { } counter)
-                EmitFastRamLoopInduction(il, context, budget, entryStatus!, counter, instructions.Length, nextLap, exit);
-            il.Emit(OpCodes.Br, nextLap);
+            else
+            {
+                if (final.Operation == M68kJitOperation.Bcc)
+                {
+                    context.EmitCheckCondition(final.Condition);
+                    il.Emit(OpCodes.Brfalse, exit);
+                }
+                context.EmitSetProgramCounter(root);
+                if (induction is { } counter)
+                    EmitFastRamLoopInduction(il, context, budget, entryStatus, counter, instructions.Length, nextLap, exit, quietNaNLaps);
+                il.Emit(OpCodes.Br, nextLap);
+            }
+            foreach (var (retry, index) in retries)
+            {
+                il.MarkLabel(retry);
+                if (index != 0)
+                    context.EmitRetireRegisterRun(instructions[index - 1], index);
+                il.Emit(OpCodes.Br, exit);
+            }
             il.MarkLabel(exit);
             context.EmitReturnZeroIfNoInstructions(returnZero);
             foreach (var pair in finalStackValues)
@@ -909,10 +1152,64 @@ namespace Copper68k
             return trace;
         }
 
+        private static bool IsCountedLoopDivide(bool counted, M68kDecodedInstruction instruction) =>
+            counted && instruction.Operation is M68kJitOperation.Divu or M68kJitOperation.Divs;
+
+        private static void EmitCountedRegisterLaps(ILGenerator il, V2EmitContext context,
+            M68kDecodedInstruction last, uint root, LocalBuilder budget, int length, Label exit)
+        {
+            // The body has run once. Its register outputs and flags now repeat
+            // until the independent low-word DBF counter expires.
+            var counter = il.DeclareLocal(typeof(uint));
+            var laps = il.DeclareLocal(typeof(int));
+            var extra = il.DeclareLocal(typeof(int));
+            context.EmitLoadDataRegister(last.Register, M68kOperandSize.Word);
+            il.Emit(OpCodes.Stloc, counter);
+            il.Emit(OpCodes.Ldloc, counter);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Ldloc, budget);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Ldc_I4, length);
+            il.Emit(OpCodes.Div);
+            il.Emit(OpCodes.Call, typeof(Math).GetMethod(nameof(Math.Min), [typeof(int), typeof(int)])!);
+            il.Emit(OpCodes.Stloc, laps);
+
+            il.Emit(OpCodes.Ldloc, counter);
+            il.Emit(OpCodes.Ldloc, laps);
+            il.Emit(OpCodes.Sub);
+            il.Emit(OpCodes.Conv_U2);
+            il.Emit(OpCodes.Stloc, counter);
+            context.EmitStoreDataRegister(last.Register, counter, M68kOperandSize.Word);
+
+            il.Emit(OpCodes.Ldloc, laps);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Sub);
+            il.Emit(OpCodes.Ldc_I4, length);
+            il.Emit(OpCodes.Mul);
+            il.Emit(OpCodes.Stloc, extra);
+            il.Emit(OpCodes.Ldloc, context.Executed);
+            il.Emit(OpCodes.Ldloc, extra);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, context.Executed);
+            il.Emit(OpCodes.Ldloc, context.Cycles);
+            il.Emit(OpCodes.Ldloc, extra);
+            il.Emit(OpCodes.Conv_I8);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, context.Cycles);
+
+            il.Emit(OpCodes.Ldloc, counter);
+            EmitLoadUIntConstant(il, 0xFFFF);
+            il.Emit(OpCodes.Beq, exit);
+            context.EmitSetProgramCounter(root);
+            il.Emit(OpCodes.Br, exit);
+        }
+
         private static FastRamFragment CompileFastRamFragment(FastRamFragmentPlan plan)
         {
             var instructions = plan.Instructions;
             var root = instructions[0].ProgramCounter;
+            var counted = instructions[^1].Operation == M68kJitOperation.Dbcc;
             var method = new DynamicMethod(
                 "M68kV2FastRamFragment_" + root.ToString("X6"), typeof(int),
                 [typeof(M68kJitCore), typeof(int), typeof(int), typeof(FastRamLoopMemory)],
@@ -930,6 +1227,7 @@ namespace Copper68k
             var exits = new FastRamFragmentExit[instructions.Length];
             var labels = new Label[instructions.Length];
             var continuation = il.DeclareLocal(typeof(int));
+            var retries = new List<(Label Retry, int Index)>();
             for (var i = 0; i < labels.Length; i++)
                 labels[i] = il.DefineLabel();
             il.Emit(OpCodes.Ldarg_1);
@@ -966,14 +1264,28 @@ namespace Copper68k
                         context.EmitCheckCondition(instruction.Condition);
                         il.Emit(OpCodes.Brfalse, branchNotTaken);
                         break;
+                    case M68kJitOperation.Dbcc:
+                        EmitV2DecrementBranchCounter(il, context, instruction.Register, branchNotTaken);
+                        break;
                     default:
                         if (plan.DivideConstants[i] != 0)
                             EmitBoundNonzeroDivide(il, context, instruction, plan.DivideConstants[i]);
                         else if (plan.ReadSlots[i] >= 0)
                             EmitFastRamLoopRead(il, context, instruction, reads[plan.ReadSlots[i]]);
                         else
-                            EmitV2Instruction(il, context, instruction, [], targets, exit, root, root, 0,
-                                recordOutOfBlockSideExit: false);
+                        {
+                            var instructionExit = exit;
+                            if (instruction.Operation == M68kJitOperation.M68040Fpu || IsCountedLoopDivide(counted, instruction))
+                            {
+                                instructionExit = il.DefineLabel();
+                                retries.Add((instructionExit, i));
+                            }
+                            if (IsCountedLoopDivide(counted, instruction))
+                                EmitBoundNonzeroDivide(il, context, instruction, 0, instructionExit);
+                            else
+                                EmitV2Instruction(il, context, instruction, [], targets, instructionExit, root, root, 0,
+                                    recordOutOfBlockSideExit: false);
+                        }
                         break;
                 }
                 var next = i + 1 < instructions.Length
@@ -990,6 +1302,19 @@ namespace Copper68k
             il.MarkLabel(exit);
             il.Emit(OpCodes.Ldarg_2);
             il.Emit(OpCodes.Stloc, continuation);
+            il.Emit(OpCodes.Br, writeBack);
+            foreach (var (retry, index) in retries)
+            {
+                il.MarkLabel(retry);
+                // With no retired instruction, preserve the current PC and
+                // retirement metadata for the timed interpreter.
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldc_I4, index);
+                il.Emit(OpCodes.Beq, returnZero);
+                il.Emit(OpCodes.Ldc_I4, -index - 2);
+                il.Emit(OpCodes.Stloc, continuation);
+                il.Emit(OpCodes.Br, writeBack);
+            }
             il.MarkLabel(writeBack);
             context.EmitRegisterRun = false;
             context.EmitWriteback(0xFF, 0xFF);
@@ -1032,8 +1357,8 @@ namespace Copper68k
         }
 
         private static void EmitFastRamLoopInduction(
-            ILGenerator il, V2EmitContext context, LocalBuilder budget, LocalBuilder entryStatus,
-            (int Register, int Delta) counter, int length, Label nextLap, Label exit)
+            ILGenerator il, V2EmitContext context, LocalBuilder budget, LocalBuilder? entryStatus,
+            (int Register, int Delta) counter, int length, Label nextLap, Label exit, QuietNaNFpuLoop? quietNaNLaps)
         {
             // Check the first taken lap against its entry. Memory and return
             // addresses stay fixed within the batch. Once the rest of the CPU
@@ -1044,16 +1369,19 @@ namespace Copper68k
             il.Emit(OpCodes.Ldloc, budget);
             il.Emit(OpCodes.Ldc_I8, 2L * length);
             il.Emit(OpCodes.Blt, exit);
-            for (var register = 0; register < 8; register++)
+            if (entryStatus is not null)
             {
-                if (register != counter.Register)
-                    EmitCompareRegister(context.DataRegisters[register], context.DataRegisterArray, register);
-                EmitCompareRegister(context.AddressRegisters[register], context.AddressRegisterArray, register);
+                for (var register = 0; register < 8; register++)
+                {
+                    if (register != counter.Register)
+                        EmitCompareRegister(context.DataRegisters[register], context.DataRegisterArray, register);
+                    EmitCompareRegister(context.AddressRegisters[register], context.AddressRegisterArray, register);
+                }
+                context.EmitMaterializePendingFlags();
+                il.Emit(OpCodes.Ldloc, context.StatusRegister);
+                il.Emit(OpCodes.Ldloc, entryStatus);
+                il.Emit(OpCodes.Bne_Un, nextLap);
             }
-            context.EmitMaterializePendingFlags();
-            il.Emit(OpCodes.Ldloc, context.StatusRegister);
-            il.Emit(OpCodes.Ldloc, entryStatus);
-            il.Emit(OpCodes.Bne_Un, nextLap);
 
             var extraLaps = il.DeclareLocal(typeof(int));
             var extraRetired = il.DeclareLocal(typeof(int));
@@ -1065,6 +1393,17 @@ namespace Copper68k
             il.Emit(OpCodes.Sub);
             il.Emit(OpCodes.Stloc, extraLaps);
 
+            if (quietNaNLaps is { } fpu)
+            {
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldc_I4, fpu.RegisterMask);
+                il.Emit(OpCodes.Ldc_I4, fpu.LastDestination);
+                il.Emit(OpCodes.Ldc_I4, fpu.Operations);
+                il.Emit(OpCodes.Ldloc, extraLaps);
+                il.Emit(OpCodes.Call, RetireQuietNaNFpuLapsMethod);
+                il.Emit(OpCodes.Brfalse, nextLap);
+            }
+
             var inductionRegister = context.DataRegisters[counter.Register];
             il.Emit(OpCodes.Ldloc, inductionRegister);
             il.Emit(OpCodes.Ldloc, extraLaps);
@@ -1072,6 +1411,23 @@ namespace Copper68k
             il.Emit(OpCodes.Mul);
             il.Emit(OpCodes.Add);
             il.Emit(OpCodes.Stloc, inductionRegister);
+
+            if (quietNaNLaps.HasValue)
+            {
+                // CMP leaves X alone. Reconstruct the last counter update's
+                // carry from its wrapped unsigned result.
+                context.EmitMaterializePendingFlags();
+                il.Emit(OpCodes.Ldloc, context.StatusRegister);
+                il.Emit(OpCodes.Ldc_I4, ~M68kCpuState.Extend);
+                il.Emit(OpCodes.And);
+                il.Emit(OpCodes.Ldloc, inductionRegister);
+                il.Emit(OpCodes.Ldc_I4, counter.Delta);
+                il.Emit(OpCodes.Clt_Un);
+                il.Emit(OpCodes.Ldc_I4, M68kCpuState.Extend);
+                il.Emit(OpCodes.Mul);
+                il.Emit(OpCodes.Or);
+                il.Emit(OpCodes.Stloc, context.StatusRegister);
+            }
 
             il.Emit(OpCodes.Ldloc, extraLaps);
             il.Emit(OpCodes.Ldc_I4, length);
@@ -1132,13 +1488,26 @@ namespace Copper68k
         }
 
         private static void EmitBoundNonzeroDivide(
-            ILGenerator il, V2EmitContext context, M68kDecodedInstruction instruction, uint divisor)
+            ILGenerator il, V2EmitContext context, M68kDecodedInstruction instruction, uint divisor,
+            Label? retry = null)
         {
             var packed = il.DeclareLocal(typeof(ulong));
             var value = il.DeclareLocal(typeof(uint));
             context.EmitMaterializePendingFlags();
+            LocalBuilder? dynamicDivisor = null;
+            if (retry is { } zeroDivisor)
+            {
+                dynamicDivisor = il.DeclareLocal(typeof(uint));
+                context.EmitLoadDataRegister(instruction.Source.Register, M68kOperandSize.Word);
+                il.Emit(OpCodes.Stloc, dynamicDivisor);
+                il.Emit(OpCodes.Ldloc, dynamicDivisor);
+                il.Emit(OpCodes.Brfalse, zeroDivisor);
+            }
             context.EmitLoadDataRegister(instruction.Register, M68kOperandSize.Long);
-            EmitLoadUIntConstant(il, divisor);
+            if (dynamicDivisor is null)
+                EmitLoadUIntConstant(il, divisor);
+            else
+                il.Emit(OpCodes.Ldloc, dynamicDivisor);
             il.Emit(OpCodes.Ldloc, context.StatusRegister);
             il.Emit(instruction.Operation == M68kJitOperation.Divs ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
             il.Emit(OpCodes.Call, DivideV2RegisterMethod);

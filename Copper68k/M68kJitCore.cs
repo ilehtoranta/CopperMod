@@ -2603,7 +2603,7 @@ namespace Copper68k
             if (opcodeAvailable && _cpuModel == M68kJitCpuModel.M68040)
             {
                 RecordM68040FpuFallback(opcode);
-                if (_canPromoteFastRamLoops && opcode >= 0x6200 && opcode < 0x7000 &&
+                if (_canPromoteFastRamLoops && (opcode is >= 0x6200 and < 0x7000 || (opcode & 0xFFF8) == 0x51C8) &&
                     State.LastInstructionProgramCounter == root && State.M68040Mmu.CanGuardIdentityAtc &&
                     boundary is IM68kBusAccessTraceBatchBoundary batch)
                     ObserveFastRamLoopBackedge(root, State.ProgramCounter, batch);
@@ -8171,6 +8171,13 @@ namespace Copper68k
             M68kDecodedInstruction instruction,
             Label exit)
         {
+            if (context.EmitRegisterRun)
+            {
+                EmitV2M68040FpuRegisterCall(il, instruction, ExecuteBoundM68040FpuRegisterMethod);
+                il.Emit(OpCodes.Brfalse, exit);
+                return;
+            }
+
             if ((M68040FpuJitKind)instruction.Variant == M68040FpuJitKind.Operation &&
                 instruction.Displacement == 0)
             {
@@ -8180,12 +8187,7 @@ namespace Copper68k
                 var complete = il.DefineLabel();
                 if (fastMethod != null)
                 {
-                    il.Emit(OpCodes.Ldarg_0);
-                    il.Emit(OpCodes.Ldc_I4, instruction.QuickValue);
-                    il.Emit(OpCodes.Ldc_I4, instruction.Register);
-                    il.Emit(OpCodes.Ldc_I4, instruction.Condition);
-                    EmitLoadUIntConstant(il, instruction.ProgramCounter);
-                    il.Emit(OpCodes.Call, fastMethod);
+                    EmitV2M68040FpuRegisterCall(il, instruction, fastMethod);
                     il.Emit(OpCodes.Brfalse, authoritative);
                     context.EmitAddCycles(4);
                     il.Emit(OpCodes.Br, complete);
@@ -8240,6 +8242,17 @@ namespace Copper68k
             context.EmitReloadState();
         }
 
+        private static void EmitV2M68040FpuRegisterCall(
+            ILGenerator il, M68kDecodedInstruction instruction, MethodInfo method)
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldc_I4, instruction.QuickValue);
+            il.Emit(OpCodes.Ldc_I4, instruction.Register);
+            il.Emit(OpCodes.Ldc_I4, instruction.Condition);
+            EmitLoadUIntConstant(il, instruction.ProgramCounter);
+            il.Emit(OpCodes.Call, method);
+        }
+
         private static void EmitV2M68040Fbcc(
             ILGenerator il,
             V2EmitContext context,
@@ -8252,6 +8265,10 @@ namespace Copper68k
             int byteLength,
             bool recordOutOfBlockSideExit)
         {
+            // FBF has no FPSR side effects. The fixed loop charges it at retirement.
+            if (context.EmitRegisterRun && instruction.Condition == 0)
+                return;
+
             var evaluation = il.DeclareLocal(typeof(int));
             var notExceptional = il.DefineLabel();
             var notTaken = il.DefineLabel();
@@ -8928,7 +8945,6 @@ namespace Copper68k
             var conditionFalse = il.DefineLabel();
             var expired = il.DefineLabel();
             var done = il.DefineLabel();
-            var counter = il.DeclareLocal(typeof(uint));
             var target = GetBranchTarget(instruction);
             context.EmitCheckCondition(instruction.Condition);
             il.Emit(OpCodes.Brfalse, conditionFalse);
@@ -8936,16 +8952,7 @@ namespace Copper68k
             il.Emit(OpCodes.Br, done);
 
             il.MarkLabel(conditionFalse);
-            context.EmitLoadDataRegister(instruction.Register, M68kOperandSize.Word);
-            il.Emit(OpCodes.Ldc_I4_1);
-            il.Emit(OpCodes.Sub);
-            EmitLoadUIntConstant(il, 0xFFFF);
-            il.Emit(OpCodes.And);
-            il.Emit(OpCodes.Stloc, counter);
-            context.EmitStoreDataRegister(instruction.Register, counter, M68kOperandSize.Word);
-            il.Emit(OpCodes.Ldloc, counter);
-            EmitLoadUIntConstant(il, 0xFFFF);
-            il.Emit(OpCodes.Beq, expired);
+            EmitV2DecrementBranchCounter(il, context, instruction.Register, expired);
             context.EmitAddCycles(10);
             context.EmitSetProgramCounter(target);
             EmitV2BranchToTarget(
@@ -8964,6 +8971,21 @@ namespace Copper68k
             il.MarkLabel(expired);
             context.EmitAddCycles(14);
             il.MarkLabel(done);
+        }
+
+        private static void EmitV2DecrementBranchCounter(
+            ILGenerator il, V2EmitContext context, int register, Label expired)
+        {
+            var counter = il.DeclareLocal(typeof(uint));
+            context.EmitLoadDataRegister(register, M68kOperandSize.Word);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Sub);
+            il.Emit(OpCodes.Conv_U2);
+            il.Emit(OpCodes.Stloc, counter);
+            context.EmitStoreDataRegister(register, counter, M68kOperandSize.Word);
+            il.Emit(OpCodes.Ldloc, counter);
+            EmitLoadUIntConstant(il, 0xFFFF);
+            il.Emit(OpCodes.Beq, expired);
         }
 
         private static void EmitV2BranchToTarget(

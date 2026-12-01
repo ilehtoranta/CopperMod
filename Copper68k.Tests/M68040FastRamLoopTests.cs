@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using CopperFloat;
 
 namespace Copper68k.Tests;
 
@@ -20,6 +21,261 @@ public sealed class M68040FastRamLoopTests
     private const uint RootTable = Code + 0x1000;
     private const uint PointerTable = Code + 0x2000;
     private const uint PageTable = Code + 0x3000;
+    private const int FpuPairs = 16;
+    private const int FpuLoopLength = 2 * FpuPairs + 3;
+    private const uint FpuVectorTable = Code + 0x800;
+    private const uint FpuHandler = Code + 0xA00;
+    private const int CountedLoopLength = 16;
+
+    [Theory]
+    [InlineData(false, 65535u, 65535u, true)]
+    [InlineData(true, 65535u, 65535u, true)]
+    [InlineData(false, 0xFFFF_FFDBu, 6u, true)]
+    [InlineData(true, 37u, 6u, false)]
+    public void MappedCountedDivideMatchesAtEveryCutoff(bool cycleLimit, uint dividend, uint divisor, bool signed)
+    {
+        var controlBus = CreateCountedDivideBus(signed);
+        var compiledBus = CreateCountedDivideBus(signed);
+        using var control = CreateMappedCpu(controlBus, jit: false);
+        using var compiled = CreateMappedCpu(compiledBus, jit: true);
+        SetRegisters(0xABCD_FFFF);
+        WarmMappedLoop(control, compiled, CountedLoopLength);
+
+        for (var split = 0; split < CountedLoopLength; split++)
+        {
+            control.State.ProgramCounter = compiled.State.ProgramCounter = Code;
+            SetRegisters(0xABCD_0004);
+            AssertMappedSlice(control, compiled, 3 * CountedLoopLength + split, cycleLimit);
+            AssertSameState(control, controlBus, compiled, compiledBus);
+            AssertMappedSlice(control, compiled, 2 * CountedLoopLength - split, cycleLimit);
+            AssertSameState(control, controlBus, compiled, compiledBus);
+            Assert.Equal(Code + 34, compiled.State.ProgramCounter);
+            Assert.Equal(0xABCD_FFFFu, compiled.State.D[7]);
+        }
+
+        void SetRegisters(uint counter)
+        {
+            control.State.D[5] = compiled.State.D[5] = divisor;
+            control.State.D[6] = compiled.State.D[6] = dividend;
+            control.State.D[7] = compiled.State.D[7] = counter;
+            control.State.StatusRegister = compiled.State.StatusRegister = 0x1F;
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void MappedCountedDivideDeliversZeroDivisorThroughInterpreter(bool fragment, bool resume)
+    {
+        var controlBus = CreateCountedDivideBus(signed: true);
+        var compiledBus = CreateCountedDivideBus(signed: true);
+        using var control = CreateMappedCpu(controlBus, jit: false);
+        using var compiled = CreateMappedCpu(compiledBus, jit: true);
+        InstallVector(control, controlBus);
+        InstallVector(compiled, compiledBus);
+        WarmMappedLoop(control, compiled, CountedLoopLength);
+        control.State.D[5] = compiled.State.D[5] = 0xA000_0000;
+        if (resume)
+            AssertMappedSlice(control, compiled, 2, cycleLimit: true);
+
+        var before = compiled.GetJitStatistics().CompiledInstructions;
+        var count = resume ? 1 : fragment ? 3 : CountedLoopLength;
+        var deadline = control.State.Cycles + count;
+        Assert.Equal(control.ExecuteInstructions(count, deadline, new SliceBoundary(true)),
+            compiled.ExecuteInstructions(count, deadline, new SliceBoundary(true)));
+        Assert.Equal(resume ? 0 : 2, compiled.GetJitStatistics().CompiledInstructions - before);
+        AssertSameState(control, controlBus, compiled, compiledBus);
+        Assert.Equal(FpuHandler, compiled.State.ProgramCounter);
+
+        static void InstallVector(M68kJitCore cpu, FastRamBus bus)
+        {
+            cpu.State.M68040Mmu.SupervisorRootPointer = RootTable;
+            cpu.State.StatusRegister = M68kCpuState.Supervisor;
+            cpu.State.SetActiveStackPointer(MappedStack);
+            cpu.State.D[5] = 0xFFFF;
+            cpu.State.D[6] = 0xFFFF;
+            cpu.State.D[7] = 0xFFFF;
+            cpu.State.VectorBaseRegister = FpuVectorTable;
+            var cycle = cpu.State.Cycles;
+            bus.WriteLong(FpuVectorTable + 5 * 4, FpuHandler, ref cycle, M68kBusAccessKind.CpuDataWrite);
+            bus.PatchWord(FpuHandler, 0x60FE);
+        }
+    }
+
+    private static FastRamBus CreateCountedDivideBus(bool signed)
+    {
+        var bus = new FastRamBus(mappedFixture: true) { StackObserved = true };
+        for (var pc = Code; pc < Code + 30; pc += 6)
+        {
+            bus.PatchWord(pc, 0x2006); // MOVE.L D6,D0
+            bus.PatchWord(pc + 2, 0x2205); // MOVE.L D5,D1
+            bus.PatchWord(pc + 4, signed ? (ushort)0x81C1 : (ushort)0x80C1);
+        }
+        bus.PatchWord(Code + 30, 0x51CF); // DBF D7,Code
+        bus.PatchWord(Code + 32, unchecked((ushort)-32));
+        return bus;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void StacklessMappedFpuLoopMatchesAtEveryCutoff(bool cycleLimit)
+    {
+        var controlBus = new FastRamBus(mappedFixture: true, fpuFixture: true);
+        var compiledBus = new FastRamBus(mappedFixture: true, fpuFixture: true) { StackObserved = true };
+        using var control = CreateMappedFpuCpu(controlBus, jit: false);
+        using var compiled = CreateMappedFpuCpu(compiledBus, jit: true);
+        WarmMappedLoop(control, compiled, FpuLoopLength);
+
+        for (var split = 1; split <= FpuLoopLength; split++)
+        {
+            control.State.D[7] = compiled.State.D[7] = uint.MaxValue;
+            AssertMappedSlice(control, compiled, split, cycleLimit);
+            AssertSameState(control, controlBus, compiled, compiledBus);
+            Assert.Equivalent(control.State.M68040Fpu, compiled.State.M68040Fpu, strict: true);
+            if (split < FpuLoopLength)
+            {
+                AssertMappedSlice(control, compiled, FpuLoopLength - split, cycleLimit);
+                AssertSameState(control, controlBus, compiled, compiledBus);
+                Assert.Equivalent(control.State.M68040Fpu, compiled.State.M68040Fpu, strict: true);
+            }
+        }
+        Assert.Equal(Code, compiled.State.ProgramCounter);
+        Assert.True(compiled.Counters.NativeM68040FpuIlInstructions > 0);
+    }
+
+    [Theory]
+    [InlineData(true, 0x0080)] // FMOVE.X
+    [InlineData(false, 0x0080)]
+    [InlineData(true, 0x00A2)] // FADD.X
+    [InlineData(false, 0x00A2)]
+    [InlineData(true, 0x00A8)] // FSUB.X
+    [InlineData(false, 0x00A8)]
+    public void StacklessMappedFpuLoopPreservesQuietNaNPayloadsAtEveryCutoff(bool cycleLimit, ushort firstOperation)
+    {
+        var controlBus = new FastRamBus(mappedFixture: true, fpuFixture: true);
+        var compiledBus = new FastRamBus(mappedFixture: true, fpuFixture: true) { StackObserved = true };
+        controlBus.PatchWord(Code + 4, firstOperation);
+        compiledBus.PatchWord(Code + 4, firstOperation);
+        using var control = CreateMappedFpuCpu(controlBus, jit: false);
+        using var compiled = CreateMappedFpuCpu(compiledBus, jit: true);
+        WarmMappedLoop(control, compiled, FpuLoopLength);
+
+        var positive = ExtF80.FromBits(0x7FFF, 0xC000_0000_0000_0012);
+        var negative = ExtF80.FromBits(0xFFFF, 0xC000_0000_0000_0012);
+        var larger = ExtF80.FromBits(0xFFFF, 0xC000_0000_0000_0034);
+        var operands = new[] { (positive, negative), (positive, larger), (larger, positive),
+            (positive, ExtF80Math.FromInt32(1)), (ExtF80Math.FromInt32(1), negative),
+            (ExtF80.FromBits(0xFFFF, 0x4000_0000_0000_0001), positive) };
+        foreach (var (source, destination) in operands)
+        {
+            for (var split = 1; split <= FpuLoopLength; split++)
+            {
+                foreach (var fpu in new[] { control.State.M68040Fpu, compiled.State.M68040Fpu })
+                {
+                    fpu.FP[0] = source;
+                    fpu.FP[1] = destination;
+                    fpu.Fpsr = M68040FpuState.ConditionZero | M68040FpuState.ExceptionDivideByZero |
+                        M68040FpuState.AccruedDivideByZero;
+                }
+
+                AssertMappedSlice(control, compiled, split, cycleLimit);
+                AssertSameState(control, controlBus, compiled, compiledBus);
+                Assert.Equivalent(control.State.M68040Fpu, compiled.State.M68040Fpu, strict: true);
+                if (split < FpuLoopLength)
+                {
+                    AssertMappedSlice(control, compiled, FpuLoopLength - split, cycleLimit);
+                    AssertSameState(control, controlBus, compiled, compiledBus);
+                    Assert.Equivalent(control.State.M68040Fpu, compiled.State.M68040Fpu, strict: true);
+                }
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void RepeatedQuietNaNLapsMatchAtEveryFollowingCutoff(bool cycleLimit, bool wrap)
+    {
+        var controlBus = new FastRamBus(mappedFixture: true, fpuFixture: true);
+        var compiledBus = new FastRamBus(mappedFixture: true, fpuFixture: true) { StackObserved = true };
+        using var control = CreateMappedFpuCpu(controlBus, jit: false);
+        using var compiled = CreateMappedFpuCpu(compiledBus, jit: true);
+        WarmMappedLoop(control, compiled, FpuLoopLength);
+
+        var nan = ExtF80.FromBits(0xFFFF, 0xC000_0000_0000_0423);
+        for (var split = 0; split < FpuLoopLength; split++)
+        {
+            control.State.D[7] = compiled.State.D[7] = wrap ? uint.MaxValue - 2 : 123;
+            control.State.M68040Fpu.FP[0] = compiled.State.M68040Fpu.FP[0] = nan;
+            control.State.M68040Fpu.FP[1] = compiled.State.M68040Fpu.FP[1] = ExtF80.PositiveZero;
+            var before = compiled.Counters.NativeM68040FpuIlInstructions;
+            AssertMappedSlice(control, compiled, 3 * FpuLoopLength + split, cycleLimit);
+            Assert.Equal(3 * FpuPairs + Math.Min(FpuPairs, split / 2), compiled.Counters.NativeM68040FpuIlInstructions - before);
+            AssertSameState(control, controlBus, compiled, compiledBus);
+            Assert.Equivalent(control.State.M68040Fpu, compiled.State.M68040Fpu, strict: true);
+            if (split != 0)
+            {
+                AssertMappedSlice(control, compiled, FpuLoopLength - split, cycleLimit);
+                AssertSameState(control, controlBus, compiled, compiledBus);
+                Assert.Equivalent(control.State.M68040Fpu, compiled.State.M68040Fpu, strict: true);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(2, false)]
+    [InlineData(FpuLoopLength, false)]
+    [InlineData(2, true)]
+    public void StacklessFpuLoopLeavesExceptionDeliveryToTheInterpreter(int budget, bool enabledException)
+    {
+        var controlBus = new FastRamBus(mappedFixture: true, fpuFixture: true);
+        var compiledBus = new FastRamBus(mappedFixture: true, fpuFixture: true) { StackObserved = true };
+        using var control = CreateMappedFpuCpu(controlBus, jit: false);
+        using var compiled = CreateMappedFpuCpu(compiledBus, jit: true);
+        WarmMappedLoop(control, compiled, FpuLoopLength);
+        uint vector = enabledException ? 54u : 55u;
+        InstallException(control, controlBus);
+        InstallException(compiled, compiledBus);
+
+        var deadline = control.State.Cycles + budget;
+        var before = compiled.GetJitStatistics().CompiledInstructions;
+        var count = control.ExecuteInstructions(budget, deadline, new SliceBoundary(true));
+        Assert.Equal(count, compiled.ExecuteInstructions(budget, deadline, new SliceBoundary(true)));
+        Assert.Equal(enabledException ? 0 : 1, compiled.GetJitStatistics().CompiledInstructions - before);
+        Assert.Equal(FpuHandler, compiled.State.ProgramCounter);
+        AssertSameState(control, controlBus, compiled, compiledBus);
+        Assert.Equivalent(control.State.M68040Fpu, compiled.State.M68040Fpu, strict: true);
+
+        void InstallException(M68kJitCore cpu, FastRamBus bus)
+        {
+            cpu.State.VectorBaseRegister = FpuVectorTable;
+            var cycle = cpu.State.Cycles;
+            bus.WriteLong(FpuVectorTable + vector * 4, FpuHandler, ref cycle, M68kBusAccessKind.CpuDataWrite);
+            bus.PatchWord(FpuHandler, 0x60FE); // BRA.S to itself.
+            cpu.State.M68040Fpu.Fpcr = enabledException ? 0x4000u : 0;
+            cpu.State.M68040Fpu.FP[0] = enabledException
+                ? ExtF80.FromBits(0x7FFF, 0x8000_0000_0000_0001)
+                : ExtF80.FromBits(0x3FFF, 1);
+        }
+    }
+
+    private static M68kJitCore CreateMappedFpuCpu(FastRamBus bus, bool jit)
+    {
+        var cpu = CreateMappedCpu(bus, jit);
+        cpu.State.M68040Mmu.SupervisorRootPointer = RootTable;
+        cpu.State.StatusRegister = M68kCpuState.Supervisor;
+        cpu.State.SetActiveStackPointer(MappedStack);
+        var fpu = cpu.State.M68040Fpu;
+        fpu.Fpcr = 0x10; // Round toward zero with extended precision.
+        fpu.Fpsr = M68040FpuState.AccruedDivideByZero;
+        fpu.FP[0] = ExtF80Math.FromInt32(3);
+        fpu.FP[1] = ExtF80Math.FromInt32(1);
+        return cpu;
+    }
 
     [Theory]
     [InlineData(false)]
@@ -30,7 +286,7 @@ public sealed class M68040FastRamLoopTests
         var compiledBus = new FastRamBus(mappedFixture: true);
         using var control = CreateMappedCpu(controlBus, jit: false);
         using var compiled = CreateMappedCpu(compiledBus, jit: true);
-        WarmMappedLoop(control, compiled);
+        WarmMappedLoop(control, compiled, warmupLaps: 4);
 
         for (var split = 1; split <= LoopLength; split++)
         {
@@ -44,6 +300,30 @@ public sealed class M68040FastRamLoopTests
             }
             Assert.Equal(Code, compiled.State.ProgramCounter);
         }
+    }
+
+    [Fact]
+    public void BackgroundMappedLoopInstallsAndResumesWithInterpreterParity()
+    {
+        var controlBus = new FastRamBus(mappedFixture: true);
+        var compiledBus = new FastRamBus(mappedFixture: true);
+        using var control = CreateMappedCpu(controlBus, jit: false);
+        using var compiled = CreateMappedCpu(compiledBus, jit: true, background: true);
+        WarmMappedLoop(control, compiled, warmupLaps: 4);
+
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            var deadline = control.State.Cycles + LoopLength;
+            Assert.Equal(LoopLength, control.ExecuteInstructions(LoopLength, deadline, new SliceBoundary(true)));
+            Assert.Equal(LoopLength, compiled.ExecuteInstructions(LoopLength, deadline, new SliceBoundary(true)));
+            return compiled.GetJitStatistics().CompiledInstructions != 0;
+        }, TimeSpan.FromSeconds(10)));
+        AssertSameState(control, controlBus, compiled, compiledBus);
+
+        AssertMappedSlice(control, compiled, 3, cycleLimit: true);
+        AssertSameState(control, controlBus, compiled, compiledBus);
+        AssertMappedSlice(control, compiled, LoopLength - 3, cycleLimit: true);
+        AssertSameState(control, controlBus, compiled, compiledBus);
     }
 
     [Theory]
@@ -84,9 +364,10 @@ public sealed class M68040FastRamLoopTests
         AssertSameState(control, controlBus, compiled, compiledBus);
     }
 
-    private static M68kJitCore CreateMappedCpu(FastRamBus bus, bool jit)
+    private static M68kJitCore CreateMappedCpu(FastRamBus bus, bool jit, bool background = false)
     {
-        var cpu = M68kJitCore.CreateM68040ForTesting(bus, enableV2: jit, enableUncachedFastRamTraces: jit);
+        var cpu = background ? M68kJitCore.CreateM68040(bus, enableUncachedFastRamTraces: true)
+            : M68kJitCore.CreateM68040ForTesting(bus, enableV2: jit, enableUncachedFastRamTraces: jit);
         cpu.Reset(Code, MappedStack);
         cpu.State.SetUserStackPointer(MappedStack);
         cpu.State.StatusRegister = 0;
@@ -99,9 +380,9 @@ public sealed class M68040FastRamLoopTests
         return cpu;
     }
 
-    private static void WarmMappedLoop(M68kJitCore control, M68kJitCore compiled)
+    private static void WarmMappedLoop(M68kJitCore control, M68kJitCore compiled, int length = LoopLength, int warmupLaps = 96)
     {
-        const int count = 96 * LoopLength;
+        var count = warmupLaps * length;
         Assert.Equal(count, control.ExecuteInstructions(count, count, new SliceBoundary(true)));
         Assert.Equal(count, compiled.ExecuteInstructions(count, count, new SliceBoundary(true)));
         Assert.Equal(Code, compiled.State.ProgramCounter);
@@ -578,7 +859,7 @@ public sealed class M68040FastRamLoopTests
         private readonly uint[] _generations = new uint[16];
         public event Action<uint, int>? JitCodeRangeWritten;
 
-        internal FastRamBus(bool fusionFixture = false, bool mappedFixture = false, uint stackTop = Stack)
+        internal FastRamBus(bool fusionFixture = false, bool mappedFixture = false, uint stackTop = Stack, bool fpuFixture = false)
         {
             Memory = new byte[mappedFixture ? 0x6000 : 0x1000];
             _stack = mappedFixture ? MappedStack : stackTop;
@@ -606,6 +887,25 @@ public sealed class M68040FastRamLoopTests
 
             PatchWord(Code, 0x5287); // ADDQ.L #1,D7
             var pc = Code + 2;
+            if (fpuFixture)
+            {
+                for (var pair = 0; pair < FpuPairs; pair++, pc += 8)
+                {
+                    PatchWord(pc, 0xF200);
+                    PatchWord(pc + 2, (ushort)((pair % 3) switch
+                    {
+                        1 => 0x00A2, // FADD.X FP0,FP1
+                        2 => 0x00A8, // FSUB.X FP0,FP1
+                        _ => 0x0080  // FMOVE.X FP0,FP1
+                    }));
+                    PatchWord(pc + 4, 0xF280); // FBF.W
+                    PatchWord(pc + 6, 0);
+                }
+                PatchWord(pc, 0xB494); // CMP.L (A4),D2
+                PatchWord(pc + 2, 0x6E00); // BGT.W Code
+                PatchWord(pc + 4, unchecked((ushort)(Code - (pc + 4))));
+                return;
+            }
             for (var call = 0; call < CallCount; call++, pc += 4)
             {
                 PatchWord(pc, 0x6100); // BSR.W Callee
