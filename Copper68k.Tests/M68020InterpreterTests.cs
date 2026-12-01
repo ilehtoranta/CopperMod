@@ -6749,8 +6749,9 @@ public sealed class M68020InterpreterTests
 		Assert.False(cpu.State.GetFlag(M68kCpuState.Carry));
 		Assert.True(cpu.State.GetFlag(M68kCpuState.Extend));
 		Assert.Equal(CodeBase + 6u, cpu.State.ProgramCounter);
-		Assert.Equal(8, cpu.State.NativeCycles);
-		Assert.Equal(4, cpu.State.Cycles);
+		// MC68020UM §§8.2.1 and 8.2.11 give two clocks for TST and four for the cached address and operand fetch.
+		Assert.Equal(6, cpu.State.NativeCycles);
+		Assert.Equal(3, cpu.State.Cycles);
 	}
 	[Fact]
 	public void TstByteAbsoluteLongReadsMemoryAndSetsConditionCodes()
@@ -6769,8 +6770,8 @@ public sealed class M68020InterpreterTests
 		Assert.False(cpu.State.GetFlag(M68kCpuState.Carry));
 		Assert.True(cpu.State.GetFlag(M68kCpuState.Extend));
 		Assert.Equal(CodeBase + 6u, cpu.State.ProgramCounter);
-		Assert.Equal(8, cpu.State.NativeCycles);
-		Assert.Equal(4, cpu.State.Cycles);
+		Assert.Equal(6, cpu.State.NativeCycles);
+		Assert.Equal(3, cpu.State.Cycles);
 	}
 	[Fact]
 	public void TstByteDataRegisterSetsConditionCodesWithoutChangingDataOrExtend()

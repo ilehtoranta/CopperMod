@@ -17283,22 +17283,26 @@ namespace Copper68k
         {
             BeginInstruction(0x4A79);
             _ = FetchWord();
-            var value = ReadWord(FetchLong());
+            var address = FetchLong();
+            var readStart = State.NativeCycles;
+            var value = ReadWord(address);
             State.SetNegativeZero(value, M68kOperandSize.Word);
             State.SetFlag(M68kCpuState.Overflow, false);
             State.SetFlag(M68kCpuState.Carry, false);
-            CompleteTiming(M68kInstructionTimingKey.TstWordAbsoluteLong);
+            CompleteSingleOperandReadTiming(M68kInstructionTimingKey.TstWordAbsoluteLong, readStart, 6);
         }
 
         private void ExecuteTstByteAbsoluteLong()
         {
             BeginInstruction(0x4A39);
             _ = FetchWord();
-            var value = ReadByte(FetchLong());
+            var address = FetchLong();
+            var readStart = State.NativeCycles;
+            var value = ReadByte(address);
             State.SetNegativeZero(value, M68kOperandSize.Byte);
             State.SetFlag(M68kCpuState.Overflow, false);
             State.SetFlag(M68kCpuState.Carry, false);
-            CompleteTiming(M68kInstructionTimingKey.TstByteAbsoluteLong);
+            CompleteSingleOperandReadTiming(M68kInstructionTimingKey.TstByteAbsoluteLong, readStart, 6);
         }
 
         private void ExecuteTstByteAddressDisplacement(ushort opcode)
@@ -17339,20 +17343,22 @@ namespace Copper68k
         {
             BeginInstruction(opcode);
             _ = FetchWord();
+            var readStart = State.NativeCycles;
             var value = ReadWord(State.A[opcode & 7]);
             SetMoveFlags(value, M68kOperandSize.Word);
-            CompleteTiming(M68kInstructionTimingKey.TstWordAddressIndirect);
+            CompleteTiming(M68kInstructionTimingKey.TstWordAddressIndirect, readStart);
         }
 
         private void ExecuteTstByteAddressIndirect(ushort opcode)
         {
             BeginInstruction(opcode);
             _ = FetchWord();
+            var readStart = State.NativeCycles;
             var value = ReadByte(State.A[opcode & 7]);
             State.SetNegativeZero(value, M68kOperandSize.Byte);
             State.SetFlag(M68kCpuState.Overflow, false);
             State.SetFlag(M68kCpuState.Carry, false);
-            CompleteTiming(M68kInstructionTimingKey.TstByteAddressIndirect);
+            CompleteTiming(M68kInstructionTimingKey.TstByteAddressIndirect, readStart);
         }
 
         private void ExecuteTstWordOrLongPostIncrement(ushort opcode)

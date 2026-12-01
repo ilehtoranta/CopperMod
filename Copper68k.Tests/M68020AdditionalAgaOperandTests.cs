@@ -57,6 +57,52 @@ public sealed class M68020AdditionalAgaOperandTests
     }
 
     [Theory]
+    [InlineData(0x4A10)] // TST.B (A0)
+    [InlineData(0x4A50)] // TST.W (A0)
+    public void Ec020IndirectTestDoesNotChargeTheCompletedOperandReadAgain(ushort opcode)
+    {
+        const uint operand = 0x2000;
+        var bus = new ZeroWaitCodeBus { ReadMachineDelay = 7 };
+        WriteWords(bus, Code, opcode, 0x4E71);
+        bus.WriteWord(operand, 0x8080);
+        using var cpu = M68kCoreFactory.Default.CreateA1200Ec020(bus);
+        cpu.Reset(Code, 0x4000);
+        cpu.State.A[0] = operand;
+        cpu.State.StatusRegister = 0x2017;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(Code + 2, cpu.State.ProgramCounter);
+        Assert.Equal(operand, cpu.State.A[0]);
+        Assert.Equal(0x2018, cpu.State.StatusRegister);
+        // The slow operand dominates the cache-case instruction time.
+        // This test bus reports completion without a separate return phase.
+        Assert.Equal((bus.LastDataReadStartCycle + bus.ReadMachineDelay) * 2, cpu.State.NativeCycles);
+    }
+
+    [Theory]
+    [InlineData(0x4A39)] // TST.B (xxx).L
+    [InlineData(0x4A79)] // TST.W (xxx).L
+    public void Ec020AbsoluteLongTestPreservesTheNonOperandTiming(ushort opcode)
+    {
+        const uint operand = 0x0012_2040;
+        var bus = new ZeroWaitCodeBus { ReadMachineDelay = 7 };
+        WriteWords(bus, Code, opcode, (ushort)(operand >> 16), unchecked((ushort)operand), 0x4E71);
+        bus.WriteWord(operand, 0x8080);
+        using var cpu = M68kCoreFactory.Default.CreateA1200Ec020(bus);
+        cpu.Reset(Code, 0x4000);
+        cpu.State.StatusRegister = 0x2017;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(Code + 6, cpu.State.ProgramCounter);
+        Assert.Equal(0x2018, cpu.State.StatusRegister);
+        // MC68020UM sections 8.2.1 and 8.2.11 give six cache-case
+        // clocks, including one nominal three-clock operand transfer.
+        Assert.Equal((bus.LastDataReadStartCycle + bus.ReadMachineDelay) * 2 + 3, cpu.State.NativeCycles);
+    }
+
+    [Theory]
     [InlineData(0xD1A8, 0, 9)] // ADD.L D0,(4,A0)
     [InlineData(0xD1A8, 7, 17)]
     [InlineData(0x91A8, 0, 9)] // SUB.L D0,(4,A0)
