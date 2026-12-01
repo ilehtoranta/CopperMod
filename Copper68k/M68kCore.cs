@@ -4645,13 +4645,25 @@ namespace Copper68k
                 BeginFixedBatchInstruction(ref context);
                 BeginCachedRunInstruction(ref context, in instruction);
                 var requestedCycle = BeginFixedBatchDataAccess(ref context);
-                CompleteFixedBatchDataAccess(
-                    ref context,
-                    busAddress,
-                    M68kOperandSize.Long,
-                    M68kBusAccessKind.CpuDataRead,
-                    isWrite: false,
-                    requestedCycle);
+                if (_m68000BusCycleTiming is not null)
+                {
+                    // The fast RAM load has no side effects. Keep both word
+                    // timings so the fixed run samples IPL at the first phase.
+                    CompleteFixedBatchDataAccess(
+                        ref context, busAddress, M68kOperandSize.Word, M68kBusAccessKind.CpuDataRead,
+                        isWrite: false, requestedCycle);
+                    context.InstructionInterruptSample = new M68000InterruptSample(
+                        context.ReadyBusCycle, Immediate: true);
+                    CompleteFixedBatchDataAccess(
+                        ref context, GetCpuBusAddress(unchecked(sourceAddress + 2)), M68kOperandSize.Word,
+                        M68kBusAccessKind.CpuDataRead, isWrite: false, BeginFixedBatchDataAccess(ref context));
+                }
+                else
+                {
+                    CompleteFixedBatchDataAccess(
+                        ref context, busAddress, M68kOperandSize.Long, M68kBusAccessKind.CpuDataRead,
+                        isWrite: false, requestedCycle);
+                }
 
                 if (instruction.Kind == M68kOpcodePlanKind.MoveLongPostincrementToData)
                 {
@@ -7184,6 +7196,11 @@ namespace Copper68k
             var sampleIplBetweenWords =
                 PrepareMoveSourceRead(sourceMode, sourceRegister, destinationMode, size, source.Address);
             var value = ReadPlannedEaValue(in source, sampleIplBetweenWords);
+            if (sampleIplBetweenWords)
+            {
+                CompleteM68000LongMoveToRegister(destinationMode, destinationRegister, value, source.EaCycles);
+                return;
+            }
             if (!moveWritesMemory)
             {
                 PrefetchFallthroughAfterMoveSourceRead(
@@ -7401,11 +7418,34 @@ namespace Copper68k
             int destinationRegister,
             M68kOperandSize size)
         {
-            var value = ReadDisplacementMemory(sourceRegister, size);
+            var sampleIplBetweenWords = PrepareM68000LongMemoryOperand(5, sourceRegister, size);
+            var value = ReadDisplacementMemory(sourceRegister, size, sampleIplBetweenWords: sampleIplBetweenWords);
+            if (sampleIplBetweenWords)
+            {
+                CompleteM68000LongMoveToRegister(0, destinationRegister, value, GetEaOperandCycles(5, sourceRegister, size));
+                return;
+            }
             PrefetchFallthroughAfterMoveSourceRead();
             WriteDataRegisterSized(destinationRegister, value, size);
             SetLogicFlags(value, size);
             AddInstructionCycles(EstimateMoveCycles(GetEaOperandCycles(5, sourceRegister, size), 0, destinationRegister, size));
+        }
+
+        private void CompleteM68000LongMoveToRegister(int destinationMode, int destinationRegister, uint value, int sourceEaCycles)
+        {
+            if (destinationMode == 0)
+            {
+                State.D[destinationRegister] = value;
+                SetLogicFlags(value, M68kOperandSize.Long);
+            }
+            else
+            {
+                SetAddressRegister(destinationRegister, value);
+            }
+
+            // The move is visible before a fault on the successor fetch.
+            PrefetchFallthroughAfterMoveSourceRead();
+            AddInstructionCycles(4 + sourceEaCycles);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -7480,12 +7520,13 @@ namespace Copper68k
             M68kOperandSize size)
         {
             var timedPostincrement = IsM68000TimedPostincrementMove(size);
+            var sampleIplBetweenWords = PrepareM68000LongMemoryOperand(3, sourceRegister, size);
             if (timedPostincrement)
                 SampleM68000IplAtCurrentBusPhase();
-            var value = ReadPostincrement(sourceRegister, size);
+            var value = ReadPostincrement(sourceRegister, size, sampleIplBetweenWords);
             WriteDataRegisterSized(destinationRegister, value, size);
             SetLogicFlags(value, size);
-            if (timedPostincrement)
+            if (timedPostincrement || sampleIplBetweenWords)
             {
                 // Require the final refill before retirement. The bus tail
                 // still constrains the next operand after the word is ready.
@@ -7697,25 +7738,7 @@ namespace Copper68k
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void ExecutePlannedMoveLongPostincrementToData(ushort opcode)
-        {
-            var sourceRegister = opcode & 7;
-            var destinationRegister = (opcode >> 9) & 7;
-            var sourceAddress = State.A[sourceRegister];
-            _dataAccessStackedProgramCounter = State.ProgramCounter;
-            _dataReadFaultAccessKind = M68kBusAccessKind.CpuDataRead;
-            if ((sourceAddress & 1) != 0)
-            {
-                AddInstructionCycles(8);
-            }
-
-            var value = ReadLong(sourceAddress);
-            SetAddressRegister(sourceRegister, unchecked(sourceAddress + 4));
-            State.D[destinationRegister] = value;
-            State.SetNegativeZeroLong(value);
-            State.SetFlag(M68kCpuState.Overflow, false);
-            State.SetFlag(M68kCpuState.Carry, false);
-            AddInstructionCycles(12);
-        }
+            => ExecuteMovePostincrementToData(opcode & 7, (opcode >> 9) & 7, M68kOperandSize.Long);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void ExecutePlannedMoveLongDataToPostincrement(ushort opcode)
@@ -8462,6 +8485,11 @@ namespace Copper68k
             var sampleIplBetweenWords =
                 PrepareMoveSourceRead(plan.SourceMode, plan.SourceRegister, plan.DestinationMode, plan.Size, source.Address);
             var value = ReadPlannedEaValue(in source, sampleIplBetweenWords);
+            if (sampleIplBetweenWords)
+            {
+                CompleteM68000LongMoveToRegister(plan.DestinationMode, plan.DestinationRegister, value, source.EaCycles);
+                return;
+            }
             if (!moveWritesMemory)
             {
                 PrefetchFallthroughAfterMoveSourceRead(
@@ -8669,24 +8697,7 @@ namespace Copper68k
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void ExecutePackedMoveLongPostincrementToData(in M68kPackedOpcodePlan plan)
-        {
-            var sourceRegister = plan.SourceRegister;
-            var sourceAddress = State.A[sourceRegister];
-            _dataAccessStackedProgramCounter = State.ProgramCounter;
-            _dataReadFaultAccessKind = M68kBusAccessKind.CpuDataRead;
-            if ((sourceAddress & 1) != 0)
-            {
-                AddInstructionCycles(8);
-            }
-
-            var value = ReadLong(sourceAddress);
-            SetAddressRegister(sourceRegister, unchecked(sourceAddress + 4));
-            State.D[plan.DestinationRegister] = value;
-            State.SetNegativeZeroLong(value);
-            State.SetFlag(M68kCpuState.Overflow, false);
-            State.SetFlag(M68kCpuState.Carry, false);
-            AddInstructionCycles(12);
-        }
+            => ExecuteMovePostincrementToData(plan.SourceRegister, plan.DestinationRegister, M68kOperandSize.Long);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void ExecutePackedMoveLongDataToPostincrement(in M68kPackedOpcodePlan plan)
@@ -9915,6 +9926,11 @@ namespace Copper68k
             if (srcMode == 3 && destMode == 0 && IsM68000TimedPostincrementMove(size))
                 SampleM68000IplAtCurrentBusPhase();
             var value = sampleIplBetweenWords ? src.ReadLongWithIplSampleBetweenWords(immediateIpl: true) : src.Read();
+            if (sampleIplBetweenWords)
+            {
+                CompleteM68000LongMoveToRegister(destMode, destReg, value, src.EaCycles);
+                return true;
+            }
             if (!moveWritesMemory)
             {
                 PrefetchFallthroughAfterMoveSourceRead(
@@ -14612,24 +14628,23 @@ namespace Copper68k
         private bool PrepareMoveSourceRead(
             int sourceMode, int sourceRegister, int destinationMode, M68kOperandSize size, uint sourceAddress)
         {
-            if (sourceMode == 4 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames &&
-                (size is M68kOperandSize.Byte or M68kOperandSize.Word ||
-                 (size == M68kOperandSize.Long && destinationMode is 0 or 1)))
+            var sampleIplBetweenWords = destinationMode is 0 or 1 &&
+                PrepareM68000LongMemoryOperand(sourceMode, sourceRegister, size);
+            if (sourceMode == 4 && size is M68kOperandSize.Byte or M68kOperandSize.Word &&
+                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
             {
                 // The 68000 forms the decremented address before requesting the source.
-                // A longword move to a data register also polls IPL between the data words.
                 AddPendingInternalCycles(2);
-                return size == M68kOperandSize.Long && destinationMode == 0;
             }
 
             var extensionWordCount = GetMoveSourcePrefetchCount(sourceMode, sourceRegister, size);
             if (extensionWordCount <= 0)
             {
-                return false;
+                return sampleIplBetweenWords;
             }
 
             var indexedSource = sourceMode == 6 || (sourceMode == 7 && sourceRegister == 3);
-            if (indexedSource && _m68000BusCycleTiming is not null &&
+            if (!sampleIplBetweenWords && indexedSource && _m68000BusCycleTiming is not null &&
                 (!UsesFormatWordExceptionFrames ||
                     (sourceMode == 6 && destinationMode == 4 && size == M68kOperandSize.Byte &&
                         !_useM68020BriefIndexedAddressing)))
@@ -14650,7 +14665,7 @@ namespace Copper68k
                     // The next opcode is queued. Read the operand before fetching its successor.
                     if (size == M68kOperandSize.Byte)
                         SampleM68000IplAtCurrentBusPhase();
-                    return size == M68kOperandSize.Long;
+                    return sampleIplBetweenWords;
                 }
 
                 if (destinationMode == 3 && sourceRegister == 1 && size == M68kOperandSize.Word)
@@ -14673,7 +14688,7 @@ namespace Copper68k
                 PrefetchFallthroughBeforeMemoryWriteback();
             }
 
-            return false;
+            return sampleIplBetweenWords;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
