@@ -11114,12 +11114,17 @@ namespace Copper68k
                     return true;
                 }
 
-                var m68000AbsoluteLong = mode == 7 && reg == 1 && !UsesFormatWordExceptionFrames;
-                var ea = m68000AbsoluteLong
+                var absoluteLong = mode == 7 && reg == 1;
+                var prefetchBeforeStackWrite = !UsesFormatWordExceptionFrames &&
+                    (!_useM68020BriefIndexedAddressing || absoluteLong);
+                var ea = prefetchBeforeStackWrite
                     ? ResolveEaWithoutPrefetchTopUp(mode, reg, M68kOperandSize.Long, addressOnly: true)
                     : ResolveEa(mode, reg, M68kOperandSize.Long, addressOnly: true);
-                AddInstructionCycles(GetJmpCycles(mode, reg));
-                JumpToSubroutine(ea.Address, State.ProgramCounter, prefetchBeforeStackWrite: m68000AbsoluteLong);
+                var jumpCycles = GetJmpCycles(mode, reg);
+                AddInstructionCycles(jumpCycles);
+                // Absolute long spends the extra cycles fetching its second extension word.
+                var internalCycles = prefetchBeforeStackWrite && !absoluteLong ? jumpCycles - 8 : 0;
+                JumpToSubroutine(ea.Address, State.ProgramCounter, prefetchBeforeStackWrite, internalCycles);
                 AddInstructionCycles(GetJsrCycles(mode, reg));
                 return true;
             }
@@ -13808,7 +13813,8 @@ namespace Copper68k
                 useDataAccessStackedProgramCounter: true);
         }
 
-        private void JumpToSubroutine(uint target, uint stackedProgramCounter, bool prefetchBeforeStackWrite)
+        private void JumpToSubroutine(
+            uint target, uint stackedProgramCounter, bool prefetchBeforeStackWrite, int internalCycles = 0)
         {
             if ((target & 1) != 0)
             {
@@ -13826,6 +13832,13 @@ namespace Copper68k
                 // Fetch the first target word before pushing the return address,
                 // then fetch the second target word.
                 SampleM68000IplAtCurrentBusPhase();
+                if (internalCycles > 0)
+                {
+                    if (_m68000BusCycleTiming is { } busTiming)
+                        AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, internalCycles);
+                    else
+                        AddPendingInternalCycles(internalCycles);
+                }
                 SetProgramCounterAndFlushPrefetch(target);
                 _prefetchAddress = target;
                 TopUpPrefetchOne();

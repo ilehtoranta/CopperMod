@@ -1243,6 +1243,39 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		Assert.Equal(0x100Au, ReadBigEndianUInt32(bus.Memory, 0x2FFC, "JSR return address"));
 	}
 
+	[Theory]
+	[InlineData(0x4EA8, 0x0012, 0x1FEE, 0, 2)] // d16(A0)
+	[InlineData(0x4EB0, 0x0010, 0x1FEE, 2, 6)] // d8(A0,D0.W)
+	[InlineData(0x4EB8, 0x2000, 0, 0, 2)] // absolute short
+	[InlineData(0x4EBA, 0x0FFA, 0, 0, 2)] // d16(PC)
+	[InlineData(0x4EBB, 0x0010, 0, 0x0FEA, 6)] // d8(PC,D0.W)
+	public void JsrSingleExtensionFetchesTheTargetAroundTheStackWrites(
+		ushort opcode, ushort extension, uint addressRegister, uint indexRegister, int internalCycles)
+	{
+		var bus = new M68000CycleCountingBus();
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, extension, 0x4E71));
+		Write(bus.Memory, 0x2000, Words(0x4E71, 0x4E75));
+		using var cpu = CreateCycleParityCpu(bus, enableOpcodePlan: false);
+		cpu.State.A[0] = addressRegister;
+		cpu.State.D[0] = indexRegister;
+		cpu.ExecuteInstruction();
+		var extensionReadyCycle = bus.CpuBusPhases[^1].CompletedCycle;
+		bus.CpuBusPhases.Clear();
+
+		var elapsed = cpu.ExecuteInstruction();
+
+		Assert.Equal(
+			new[] { (0x2000u, false), (0x7FFCu, true), (0x7FFEu, true), (0x2002u, false) },
+			bus.CpuBusPhases.Select(phase => (phase.Address, phase.IsWrite)));
+		Assert.Equal(
+			new long[] { 0, 4, 8, 12 }.Select(offset => extensionReadyCycle + internalCycles + offset),
+			bus.CpuBusPhases.Select(phase => phase.RequestedCycle));
+		Assert.Equal(16 + internalCycles, elapsed);
+		Assert.Equal(0x2000u, cpu.State.ProgramCounter);
+		Assert.Equal(0x7FFCu, cpu.State.A[7]);
+		Assert.Equal(0x1008u, ReadBigEndianUInt32(bus.Memory, 0x7FFC, "JSR return address"));
+	}
+
 	[Fact]
 	public void CpuBusPhaseTraceRecordsDataReadBehindPendingPrefetch()
 	{
