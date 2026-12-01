@@ -6385,6 +6385,164 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(0x4E50, 0x1122_3344u)]
+	[InlineData(0x4E57, 0x8000u)]
+	public void LinkWritesSavedFrameHighWordFirstAfterItsExtensionFetch(ushort opcode, uint savedFrame)
+	{
+		var bus = new M68000CycleCountingBus { DelayedWordWriteAddress = 0x7FFE, DelayedWordWriteCycles = 10 };
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0xFFF8, 0x4E71, 0x4E71));
+		using var cpu = CreateCycleParityCpu(bus, true, M68kOpcodePlanDispatch.PackedPlan);
+		cpu.State.A[0] = 0x1122_3344;
+		cpu.ExecuteInstruction();
+		var entryReady = bus.CpuBusPhases[^1].CompletedCycle;
+		bus.CpuBusPhases.Clear();
+
+		Assert.Equal(26, cpu.ExecuteInstruction());
+
+		Assert.Equal(new uint[] { 0x1008, 0x7FFC, 0x7FFE, 0x100A }, bus.CpuBusPhases.Select(phase => phase.Address));
+		Assert.Equal(entryReady, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+		Assert.Equal(savedFrame, ReadLong(bus.Memory, 0x7FFC));
+		Assert.Equal(0x7FF4u, cpu.State.A[7]);
+		Assert.Equal(opcode == 0x4E50 ? 0x7FFCu : 0x1122_3344u, cpu.State.A[0]);
+	}
+
+	[Theory]
+	[InlineData(0x4850, 0, 0, 0, 0x1234_5670u)]
+	[InlineData(0x4857, 0, 0, 0, 0x8000u)]
+	[InlineData(0x4868, 0xFFF8, 0, 1, 0x1234_5668u)]
+	[InlineData(0x4870, 0x1004, 0, 1, 0x1234_5684u)]
+	[InlineData(0x4878, 0x8123, 0, 1, 0xFFFF_8123u)]
+	[InlineData(0x4879, 0x1234, 0x5678, 2, 0x1234_5678u)]
+	[InlineData(0x487A, 4, 0, 1, 0x100Au)]
+	[InlineData(0x487B, 0x1004, 0, 1, 0x101Au)]
+	public void PeaWritesTheAddressHighWordFirstWithModeSpecificRefill(
+		ushort opcode, ushort first, ushort second, int extensionWords, uint effectiveAddress)
+	{
+		var bus = new M68000CycleCountingBus { DelayedWordWriteAddress = 0x7FFE, DelayedWordWriteCycles = 10 };
+		var words = new List<ushort> { 0x6002, 0x4E71, opcode };
+		if (extensionWords > 0) words.Add(first);
+		if (extensionWords > 1) words.Add(second);
+		words.AddRange([0x4E71, 0x4E71]);
+		Write(bus.Memory, 0x1000, Words(words.ToArray()));
+		using var cpu = CreateCycleParityCpu(bus, true, M68kOpcodePlanDispatch.PackedPlan);
+		cpu.State.A[0] = 0x1234_5670;
+		cpu.State.D[1] = 0x10;
+		cpu.ExecuteInstruction();
+		var entryReady = bus.CpuBusPhases[^1].CompletedCycle;
+		bus.CpuBusPhases.Clear();
+
+		var elapsed = cpu.ExecuteInstruction();
+
+		var absolute = opcode is 0x4878 or 0x4879;
+		var indexed = opcode is 0x4870 or 0x487B;
+		var phases = bus.CpuBusPhases;
+		var finalFetch = 0x1008u + (uint)extensionWords * 2;
+		var extensionFetches = Enumerable.Range(0, extensionWords).Select(word => 0x1008u + (uint)word * 2);
+		uint[] finalPhases = absolute ? [0x7FFC, 0x7FFE, finalFetch] : [finalFetch, 0x7FFC, 0x7FFE];
+		Assert.Equal(extensionFetches.Concat(finalPhases), phases.Select(phase => phase.Address));
+		if (indexed)
+		{
+			Assert.Equal(entryReady + 2, phases[0].RequestedCycle);
+			Assert.Equal(phases[0].CompletedCycle + 2, phases[1].RequestedCycle);
+		}
+		var expectedSample = absolute ? phases[extensionWords + 1].CompletedCycle
+			: indexed ? entryReady + 2
+			: extensionWords == 0 ? entryReady
+			: phases[extensionWords - 1].CompletedCycle;
+		Assert.Equal(expectedSample, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+		Assert.Equal(12 + 4 * extensionWords + (indexed ? 4 : 0) + bus.DelayedWordWriteCycles, elapsed);
+		Assert.Equal(effectiveAddress, ReadLong(bus.Memory, 0x7FFC));
+		Assert.Equal(0x7FFCu, cpu.State.A[7]);
+	}
+
+	[Theory]
+	[InlineData(0x4E58, 0x3000u, 0x3004u)]
+	[InlineData(0x4E5F, 0x8000u, 0x1234_5678u)]
+	public void UnlinkSamplesIplBeforeReadingTheSavedFrame(ushort opcode, uint frame, uint finalSp)
+	{
+		var bus = new M68000CycleCountingBus { DelayedWordReadAddress = frame + 2, DelayedWordReadCycles = 10 };
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0x4E71, 0x4E71));
+		Write(bus.Memory, (int)frame, Words(0x1234, 0x5678));
+		using var cpu = CreateCycleParityCpu(bus, true, M68kOpcodePlanDispatch.PackedPlan);
+		cpu.State.A[0] = frame;
+		cpu.ExecuteInstruction();
+		var entryReady = bus.CpuBusPhases[^1].CompletedCycle;
+		bus.CpuBusPhases.Clear();
+
+		Assert.Equal(22, cpu.ExecuteInstruction());
+
+		Assert.Equal(new[] { frame, frame + 2, 0x1008u }, bus.CpuBusPhases.Select(phase => phase.Address));
+		Assert.Equal(entryReady, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+		Assert.Equal(finalSp, cpu.State.A[7]);
+		if (opcode == 0x4E58)
+			Assert.Equal(0x1234_5678u, cpu.State.A[0]);
+	}
+
+	[Fact]
+	public void UnlinkLeavesStackAndFrameRegistersIntactWhenTheLowWordReadFails()
+	{
+		var bus = new M68000CycleCountingBus { ThrowingDataWordReadAddress = 0x3002 };
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x4E58, 0x4E71, 0x4E71));
+		Write(bus.Memory, 0x3000, Words(0x1234, 0x5678));
+		using var cpu = CreateCycleParityCpu(bus, true, M68kOpcodePlanDispatch.PackedPlan);
+		cpu.State.A[0] = 0x3000;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		Assert.Throws<InvalidOperationException>(() => cpu.ExecuteInstruction());
+
+		Assert.Equal(0x3000u, Assert.Single(bus.CpuBusPhases).Address);
+		Assert.Equal(0x3000u, cpu.State.A[0]);
+		Assert.Equal(0x8000u, cpu.State.A[7]);
+	}
+
+	[Theory]
+	[InlineData(0x4E75, 16, 0x8004u)] // RTS
+	[InlineData(0x4E77, 20, 0x8006u)] // RTR
+	public void ReturnSamplesIplAtReturnedOpcodeAndWaitsForFinalRefill(ushort opcode, int nominalCycles, uint finalSp)
+	{
+		var bus = new M68000CycleCountingBus { DelayedInstructionFetchAddress = 0x2002, DelayedInstructionFetchCycles = 10 };
+		var restoresCcr = opcode == 0x4E77;
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0x4E71, 0x4E71));
+		Write(bus.Memory, 0x8000, restoresCcr ? Words(0x0011, 0, 0x2000) : Words(0, 0x2000));
+		Write(bus.Memory, 0x2000, Words(0x4E71, 0x4E71));
+		using var cpu = CreateCycleParityCpu(bus, true, M68kOpcodePlanDispatch.PackedPlan);
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		Assert.Equal(nominalCycles + 10, cpu.ExecuteInstruction());
+
+		uint[] expected = restoresCcr ? [0x8000, 0x8002, 0x8004, 0x2000, 0x2002] : [0x8000, 0x8002, 0x2000, 0x2002];
+		Assert.Equal(expected, bus.CpuBusPhases.Select(phase => phase.Address));
+		Assert.Equal(bus.CpuBusPhases[^2].CompletedCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+		Assert.Equal(bus.CpuBusPhases[^1].CompletedCycle, cpu.State.Cycles);
+		Assert.Equal(finalSp, cpu.State.A[7]);
+		Assert.Equal(0x2000u, cpu.State.ProgramCounter);
+		Assert.Equal(restoresCcr ? 0x11 : 0, cpu.State.StatusRegister & 0x1F);
+	}
+
+	[Theory]
+	[InlineData(0x8002u)]
+	[InlineData(0x8004u)]
+	public void RtrKeepsConditionCodesWhenAReturnAddressWordReadFails(uint faultAddress)
+	{
+		var bus = new M68000CycleCountingBus { ThrowingDataWordReadAddress = faultAddress };
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x4E77, 0x4E71, 0x4E71));
+		Write(bus.Memory, 0x8000, Words(0x0011, 0, 0x2000));
+		using var cpu = CreateCycleParityCpu(bus, true, M68kOpcodePlanDispatch.PackedPlan);
+		cpu.State.StatusRegister |= M68kCpuState.Overflow | M68kCpuState.Zero;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		Assert.Throws<InvalidOperationException>(() => cpu.ExecuteInstruction());
+
+		uint[] acceptedWords = faultAddress == 0x8002 ? [0x8000] : [0x8000, 0x8002];
+		Assert.Equal(acceptedWords, bus.CpuBusPhases.Select(phase => phase.Address));
+		Assert.Equal(0x8002u, cpu.State.A[7]);
+		Assert.Equal(M68kCpuState.Overflow | M68kCpuState.Zero, cpu.State.StatusRegister & 0x1F);
+	}
+
+	[Theory]
 	[InlineData(0)]
 	[InlineData(12)]
 	public void RtsPollsIplBeforeTheReturnTargetRefill(int refillWait)
@@ -7982,6 +8140,7 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		public int DelayedInstructionFetchCycles { get; init; }
 		public uint? DelayedWordReadAddress { get; init; }
 		public int DelayedWordReadCycles { get; init; }
+		public uint? ThrowingDataWordReadAddress { get; init; }
 		public uint? DelayedWordWriteAddress { get; init; }
 		public int DelayedWordWriteCycles { get; init; }
 		public bool ZeroWaitDataWordAccess { get; init; }
@@ -8037,6 +8196,8 @@ public sealed class M68kInterpreterCoreBehaviorTests
 			}
 			else if (accessKind == M68kBusAccessKind.CpuDataRead)
 			{
+				if (ThrowingDataWordReadAddress == address)
+					throw new InvalidOperationException($"Injected data-word read failure at 0x{address:X8}.");
 				if (DelayedWordReadAddress == address)
 				{
 					cycle += DelayedWordReadCycles;

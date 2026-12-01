@@ -10841,20 +10841,17 @@ namespace Copper68k
 
                     State.StatusRegister = statusRegister;
                     AddInstructionCycles(20);
-                    ReturnFromExceptionTo(programCounter, State.ProgramCounter);
+                    RefillReturnTarget(programCounter, State.ProgramCounter);
                     return true;
                 }
                 case 0x4E75:
                 {
-                    var programCounter = PullLong();
+                    var programCounter = PullLong(splitLongword: !_useM68020BriefIndexedAddressing);
                     AddInstructionCycles(16);
-                    BranchTo(programCounter, State.ProgramCounter);
-                    if (_m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
-                    {
-                        // RTS polls IPL after the returned-to opcode, before
-                        // the committed second fetch refreshes the queue.
-                        SampleM68000IplAtQueuedOpcode();
-                    }
+                    if (_useM68020BriefIndexedAddressing)
+                        BranchTo(programCounter, State.ProgramCounter);
+                    else
+                        RefillReturnTarget(programCounter, State.ProgramCounter);
                     return true;
                 }
                 case 0x4E74 when Has68010SystemInstructions:
@@ -10878,10 +10875,14 @@ namespace Copper68k
                     return true;
                 case 0x4E77:
                 {
-                    SetCcr(PullWord());
-                    var programCounter = PullLong();
+                    var conditionCodes = PullWord();
+                    var programCounter = PullLong(splitLongword: !_useM68020BriefIndexedAddressing);
+                    SetCcr(conditionCodes);
                     AddInstructionCycles(20);
-                    BranchTo(programCounter, State.ProgramCounter);
+                    if (_useM68020BriefIndexedAddressing)
+                        BranchTo(programCounter, State.ProgramCounter);
+                    else
+                        RefillReturnTarget(programCounter, State.ProgramCounter);
                     return true;
                 }
                 case 0x4AFC:
@@ -11033,11 +11034,20 @@ namespace Copper68k
             if ((opcode & 0xFFF8) == 0x4E50)
             {
                 var reg = opcode & 7;
-                // 000/010 sample An before the stack decrement, including A7.
-                PushLong(State.A[reg]);
+                // LINK A7 saves the original stack pointer.
+                var savedFrame = State.A[reg];
+                if (_useM68020BriefIndexedAddressing)
+                    PushLong(savedFrame);
+                else
+                    SampleM68000IplAtCurrentBusPhase(immediate: true);
+
                 var displacement = unchecked((short)FetchWord());
+                if (!_useM68020BriefIndexedAddressing)
+                    PushLongHighWordFirst(savedFrame);
                 SetAddressRegister(reg, State.A[7]);
                 State.SetActiveStackPointer((uint)(State.A[7] + displacement));
+                if (!_useM68020BriefIndexedAddressing)
+                    CommitRequiredSequentialFinalPrefetch();
                 AddInstructionCycles(16);
                 return true;
             }
@@ -11051,19 +11061,22 @@ namespace Copper68k
             if ((opcode & 0xFFF8) == 0x4E58)
             {
                 var reg = opcode & 7;
-                if ((State.A[reg] & 1) != 0)
+                var frame = State.A[reg];
+                if (!_useM68020BriefIndexedAddressing)
+                    SampleM68000IplAtCurrentBusPhase(immediate: true);
+                if ((frame & 1) != 0)
                 {
                     AddInstructionCycles(8);
                     _dataAccessStackedProgramCounter = State.ProgramCounter + 2;
-                    ThrowOddAddressAccess(
-                        State.A[reg],
-                        isWrite: false,
-                        M68kBusAccessKind.CpuDataRead,
+                    ThrowOddAddressAccess(frame, isWrite: false, M68kBusAccessKind.CpuDataRead,
                         useDataAccessStackedProgramCounter: true);
                 }
 
-                State.SetActiveStackPointer(State.A[reg]);
-                SetAddressRegister(reg, PullLong());
+                var savedFrame = ReadLong(frame, splitLongword: !_useM68020BriefIndexedAddressing);
+                State.SetActiveStackPointer(unchecked(frame + 4));
+                SetAddressRegister(reg, savedFrame);
+                if (!_useM68020BriefIndexedAddressing)
+                    CommitRequiredSequentialFinalPrefetch();
                 AddInstructionCycles(12);
                 return true;
             }
@@ -11097,8 +11110,10 @@ namespace Copper68k
                     return true;
                 }
 
-                var ea = ResolveEa(mode, reg, M68kOperandSize.Long, addressOnly: true);
-                PushLong(ea.Address);
+                if (_useM68020BriefIndexedAddressing)
+                    PushLong(ResolveEa(mode, reg, M68kOperandSize.Long, addressOnly: true).Address);
+                else
+                    ExecuteM68000Pea(mode, reg);
                 AddInstructionCycles(GetPeaCycles(mode, reg));
                 return true;
             }
@@ -11998,6 +12013,35 @@ namespace Copper68k
 
         private static int GetJsrCycles(int mode, int reg)
             => mode == 2 ? 16 : GetJmpCycles(mode, reg) + 8;
+
+        private void ExecuteM68000Pea(int mode, int register)
+        {
+            var indexed = mode == 6 || (mode == 7 && register == 3);
+            var busTiming = _m68000BusCycleTiming;
+            if (indexed && busTiming is not null)
+            {
+                AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, 2);
+                SampleM68000IplBeforeSequentialRefill(immediate: true);
+            }
+
+            var address = ResolveEa(mode, register, M68kOperandSize.Long, addressOnly: true).Address;
+            if (mode == 7 && register is 0 or 1)
+            {
+                // Absolute PEA consumes its extension words before the push.
+                PushLongHighWordFirst(address);
+                SampleM68000IplAtCurrentBusPhase();
+                CommitRequiredSequentialFinalPrefetch();
+                return;
+            }
+
+            if (indexed && busTiming is not null)
+                AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, 2);
+            else
+                SampleM68000IplAtCurrentBusPhase(immediate: indexed);
+
+            CommitRequiredSequentialFinalPrefetch();
+            PushLongHighWordFirst(address);
+        }
 
         private static int GetPeaCycles(int mode, int reg)
             => mode switch
@@ -13777,14 +13821,12 @@ namespace Copper68k
             _skipRetirePrefetchTopUp = true;
         }
 
-        private void ReturnFromExceptionTo(uint target, uint stackedProgramCounter)
+        private void RefillReturnTarget(uint target, uint stackedProgramCounter)
         {
             ValidateBranchTarget(target, stackedProgramCounter);
 
-            // CE000 RTE fetches the returned-to opcode, polls IPL, and then
-            // performs the returned-to extension fetch. Once that second bus
-            // transfer has started it is committed even if the IPL poll accepts
-            // an interrupt and discards the prefetched values.
+            // Return instructions poll IPL after fetching the target opcode.
+            // The second fetch completes before retirement and exception entry.
             SetProgramCounterAndFlushPrefetch(target);
             _prefetchAddress = target;
             var targetPublicationContext = CaptureInstructionFetchPublicationContext();
@@ -13970,11 +14012,7 @@ namespace Copper68k
                 return;
             }
 
-            // These MC68000/010 control transfers write the high word first, unlike
-            // a generic longword predecrement write.
-            State.SetActiveStackPointer(State.A[7] - 4);
-            WriteWord(State.A[7], (ushort)(value >> 16));
-            WriteWord(State.A[7] + 2, (ushort)value);
+            PushLongHighWordFirst(value);
         }
 
         private void ResetPrefetchPipeline()
@@ -14583,7 +14621,7 @@ namespace Copper68k
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void SampleM68000IplBeforeSequentialRefill()
+        private void SampleM68000IplBeforeSequentialRefill(bool immediate = false)
         {
             if (_pendingInternalCycles != 0)
             {
@@ -14607,9 +14645,7 @@ namespace Copper68k
             var timingToken = State.Cycles == selectedReadyCycle
                 ? _prefetchTimingToken0
                 : 0;
-            _instructionInterruptSample = new M68000InterruptSample(
-                State.Cycles,
-                timingToken);
+            _instructionInterruptSample = new M68000InterruptSample(State.Cycles, timingToken, Immediate: immediate);
             RegisterDeferredInterruptSamples();
         }
 
@@ -15319,6 +15355,14 @@ namespace Copper68k
             WriteLongDescending(State.A[7], value);
         }
 
+        private void PushLongHighWordFirst(uint value)
+        {
+            var stackAddress = unchecked(State.A[7] - 4);
+            State.SetActiveStackPointer(stackAddress);
+            WriteWord(stackAddress, (ushort)(value >> 16));
+            WriteWord(unchecked(stackAddress + 2), (ushort)value);
+        }
+
         protected ushort PullWord()
         {
             var value = ReadWord(State.A[7]);
@@ -15326,9 +15370,9 @@ namespace Copper68k
             return value;
         }
 
-        private uint PullLong()
+        private uint PullLong(bool splitLongword = false)
         {
-            var value = ReadLong(State.A[7]);
+            var value = ReadLong(State.A[7], splitLongword);
             State.SetActiveStackPointer(State.A[7] + 4);
             return value;
         }
