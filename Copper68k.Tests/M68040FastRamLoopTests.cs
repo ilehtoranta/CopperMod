@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Collections;
+using System.Reflection;
 using CopperFloat;
 
 namespace Copper68k.Tests;
@@ -263,9 +265,9 @@ public sealed class M68040FastRamLoopTests
         }
     }
 
-    private static M68kJitCore CreateMappedFpuCpu(FastRamBus bus, bool jit)
+    private static M68kJitCore CreateMappedFpuCpu(FastRamBus bus, bool jit, bool background = false)
     {
-        var cpu = CreateMappedCpu(bus, jit);
+        var cpu = CreateMappedCpu(bus, jit, background);
         cpu.State.M68040Mmu.SupervisorRootPointer = RootTable;
         cpu.State.StatusRegister = M68kCpuState.Supervisor;
         cpu.State.SetActiveStackPointer(MappedStack);
@@ -324,6 +326,58 @@ public sealed class M68040FastRamLoopTests
         AssertSameState(control, controlBus, compiled, compiledBus);
         AssertMappedSlice(control, compiled, LoopLength - 3, cycleLimit: true);
         AssertSameState(control, controlBus, compiled, compiledBus);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task SmallMappedLoopCompilesInBackgroundAndMatchesAtEveryCutoff(bool fpu, bool cycleLimit)
+    {
+        var controlBus = fpu ? new FastRamBus(mappedFixture: true, fpuFixture: true) : CreateCountedDivideBus(signed: true);
+        var compiledBus = fpu ? new FastRamBus(mappedFixture: true, fpuFixture: true) : CreateCountedDivideBus(signed: true);
+        using var control = fpu ? CreateMappedFpuCpu(controlBus, jit: false) : CreateMappedCpu(controlBus, jit: false);
+        using var compiled = fpu ? CreateMappedFpuCpu(compiledBus, jit: true, background: true)
+            : CreateMappedCpu(compiledBus, jit: true, background: true);
+        var length = fpu ? FpuLoopLength : CountedLoopLength;
+        if (!fpu)
+        {
+            control.State.D[5] = compiled.State.D[5] = 0xFFFF;
+            control.State.D[6] = compiled.State.D[6] = 0xFFFF;
+            control.State.D[7] = compiled.State.D[7] = 0xABCD_FFFF;
+        }
+
+        WarmMappedLoop(control, compiled, length, warmupLaps: 4);
+        // The fourth backedge queued the work. The CPU has not yet entered
+        // the next lap, so even an already finished task is still pending installation.
+        const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+        var loops = Assert.IsAssignableFrom<IDictionary>(
+            typeof(M68kJitCore).GetField("_fastRamLoops", fields)!.GetValue(compiled));
+        var loop = loops[Code];
+        Assert.NotNull(loop);
+        var compilation = Assert.IsAssignableFrom<Task>(
+            loop.GetType().GetField("_compilation", fields)!.GetValue(loop));
+        await compilation.WaitAsync(TimeSpan.FromSeconds(10));
+
+        for (var split = 1; split <= length; split++)
+        {
+            AssertMappedSlice(control, compiled, split, cycleLimit);
+            AssertParity();
+            if (split < length)
+            {
+                AssertMappedSlice(control, compiled, length - split, cycleLimit);
+                AssertParity();
+            }
+        }
+        Assert.Equal(Code, compiled.State.ProgramCounter);
+
+        void AssertParity()
+        {
+            AssertSameState(control, controlBus, compiled, compiledBus);
+            if (fpu)
+                Assert.Equivalent(control.State.M68040Fpu, compiled.State.M68040Fpu, strict: true);
+        }
     }
 
     [Theory]

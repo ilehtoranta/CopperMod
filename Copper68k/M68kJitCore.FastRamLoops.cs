@@ -653,7 +653,7 @@ namespace Copper68k
                 if (prepareFragment)
                     _fragmentPlan = new(plan, readSlots, stackOffsets, divideConstants);
 
-                if (cpu._asyncJitEnabled && cpu.State.M68040Mmu.CanGuardIdentityAtc && plan.Length >= 64)
+                if (cpu._asyncJitEnabled && cpu.State.M68040Mmu.CanGuardIdentityAtc)
                 {
                     // Validation and RAM bindings belong to the owner. The
                     // worker sees only the immutable instruction and slot plan.
