@@ -7285,7 +7285,7 @@ namespace Copper68k
                     (sourceMode is 0 or 1 && destinationMode is 2 or 3));
             var addressErrorStackedProgramCounterOffset =
                 GetMoveDestinationAddressErrorStackedProgramCounterOffset(size, sourceMode, destinationMode, destinationRegister);
-            if (!PrepareM68000LongMoveDestination(sourceMode, destinationMode, size) &&
+            if (!PrepareM68000MoveDestination(sourceMode, destinationMode, size) &&
                 moveWritesMemory && destinationMode == 4)
             {
                 PrefetchFallthroughAfterMoveSourceRead();
@@ -8588,7 +8588,7 @@ namespace Copper68k
                 plan.SourceMode,
                 plan.DestinationMode,
                 plan.DestinationRegister);
-            if (!PrepareM68000LongMoveDestination(plan.SourceMode, plan.DestinationMode, plan.Size) &&
+            if (!PrepareM68000MoveDestination(plan.SourceMode, plan.DestinationMode, plan.Size) &&
                 plan.Size == M68kOperandSize.Byte && plan.SourceMode == 4 && plan.DestinationMode == 4 &&
                 _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
             {
@@ -10030,7 +10030,7 @@ namespace Copper68k
             var deferConditionCodesUntilSuccessfulWrite = size == M68kOperandSize.Long &&
                 ((srcMode == 7 && srcReg == 4 && destMode is 2 or 3) ||
                     (srcMode is 0 or 1 && destMode is 2 or 3));
-            if (!PrepareM68000LongMoveDestination(srcMode, destMode, size) &&
+            if (!PrepareM68000MoveDestination(srcMode, destMode, size) &&
                 size == M68kOperandSize.Byte && srcMode == 4 && destMode == 4 &&
                 _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
             {
@@ -14686,16 +14686,16 @@ namespace Copper68k
                 !UsesFormatWordExceptionFrames && !_useM68020BriefIndexedAddressing;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool PrepareM68000LongMoveDestination(int sourceMode, int destinationMode, M68kOperandSize size)
+        private bool PrepareM68000MoveDestination(int sourceMode, int destinationMode, M68kOperandSize size)
         {
-            if (!IsTimedM68000LongMove(size))
-                return false;
-
-            if (destinationMode == 6)
+            if (destinationMode == 6 && _m68000BusCycleTiming is { } busTiming &&
+                !UsesFormatWordExceptionFrames && !_useM68020BriefIndexedAddressing &&
+                (size == M68kOperandSize.Long || sourceMode == 0))
             {
-                AdvanceM68000InternalCyclesAfterBusTransfer(_m68000BusCycleTiming!, 2);
+                // Register sources also spend the index calculation clocks before the refill.
+                AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, 2);
             }
-            else if (destinationMode == 4)
+            else if (destinationMode == 4 && IsTimedM68000LongMove(size))
             {
                 if (sourceMode < 2)
                     SampleM68000IplAtCurrentBusPhase();

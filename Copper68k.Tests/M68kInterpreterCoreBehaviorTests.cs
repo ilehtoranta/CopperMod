@@ -911,6 +911,38 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(0, 0x1383)]
+	[InlineData(1, 0x1383)]
+	[InlineData(2, 0x1383)]
+	[InlineData(0, 0x3383)]
+	[InlineData(1, 0x3383)]
+	[InlineData(2, 0x3383)]
+	public void RegisterToIndexedMoveSpendsTwoClocksBeforeSuccessorFetch(int dispatch, ushort opcode)
+	{
+		var bus = new M68000CycleCountingBus();
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0x0000, 0x4E71, 0x4E71));
+		using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+		cpu.Reset(0x1000, 0x8000);
+		cpu.State.A[1] = 0x2400;
+		cpu.State.D[0] = 2;
+		cpu.State.D[3] = 0xABCD1234;
+		cpu.ExecuteInstruction();
+		var extensionFetch = bus.CpuBusPhases.Last(phase => phase.Address == 0x1006);
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var phases = bus.CpuBusPhases;
+		Assert.Equal(0x1008u, phases[0].Address);
+		Assert.Equal(M68kBusAccessKind.CpuInstructionFetch, phases[0].AccessKind);
+		Assert.Equal(extensionFetch.RequestedCycle + 6, phases[0].RequestedCycle);
+		Assert.Equal(0x2402u, phases[1].Address);
+		Assert.Equal(M68kBusAccessKind.CpuDataWrite, phases[1].AccessKind);
+		Assert.Equal(phases[0].RequestedCycle + 4, phases[1].RequestedCycle);
+		Assert.Equal(opcode == 0x1383 ? 0x3400 : 0x1234, ReadWord(bus.Memory, 0x2402));
+	}
+
+	[Theory]
 	[InlineData(0, 0x1039)]
 	[InlineData(1, 0x1039)]
 	[InlineData(2, 0x1039)]
