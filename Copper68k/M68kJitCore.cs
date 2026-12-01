@@ -15,6 +15,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using CopperFloat;
 
 namespace Copper68k
@@ -18804,8 +18805,10 @@ namespace Copper68k
             private readonly SortedList<(int Priority, long Sequence), M68kJitCompileKey> _pendingByPriority = new();
             private readonly HashSet<M68kJitCompileKey> _compiling = new HashSet<M68kJitCompileKey>();
             private readonly ConcurrentQueue<M68kJitCompileResult> _completed = new ConcurrentQueue<M68kJitCompileResult>();
+            private readonly Queue<Task> _fastRamLoops = new();
             private readonly Thread[] _workers;
             private bool _stopping;
+            private int _compilingFastRamLoops;
             private long _nextSequence;
             private int _maxQueueDepth;
 
@@ -18822,6 +18825,26 @@ namespace Copper68k
                     };
                     _workers[i] = worker;
                     worker.Start();
+                }
+            }
+
+            public bool TryEnqueueFastRamLoop(Task compilation)
+            {
+                // Starting the CLR thread pool here can block the emulation owner.
+                // Retry a contended handoff on the next visit to this loop.
+                if (!Monitor.TryEnter(_gate))
+                    return false;
+                try
+                {
+                    if (_stopping)
+                        return false;
+                    _fastRamLoops.Enqueue(compilation);
+                    Monitor.Pulse(_gate);
+                    return true;
+                }
+                finally
+                {
+                    Monitor.Exit(_gate);
                 }
             }
 
@@ -18945,6 +18968,7 @@ namespace Copper68k
                 {
                     _pending.Clear();
                     _pendingByPriority.Clear();
+                    _fastRamLoops.Clear();
                     Monitor.PulseAll(_gate);
                 }
 
@@ -18961,7 +18985,8 @@ namespace Copper68k
                 {
                     lock (_gate)
                     {
-                        return _pending.Count == 0 && _compiling.Count == 0 && _completed.IsEmpty;
+                        return _pending.Count == 0 && _compiling.Count == 0 && _completed.IsEmpty &&
+                            _fastRamLoops.Count == 0 && _compilingFastRamLoops == 0;
                     }
                 }
             }
@@ -18973,6 +18998,7 @@ namespace Copper68k
                     _stopping = true;
                     _pending.Clear();
                     _pendingByPriority.Clear();
+                    _fastRamLoops.Clear();
                     Monitor.PulseAll(_gate);
                 }
 
@@ -18994,21 +19020,39 @@ namespace Copper68k
             {
                 while (true)
                 {
-                    M68kJitCompileRequest request;
+                    M68kJitCompileRequest request = default;
+                    Task? fastRamLoop;
                     lock (_gate)
                     {
-                        while (_pending.Count == 0 && !_stopping)
+                        while (_pending.Count == 0 && _fastRamLoops.Count == 0 && !_stopping)
                         {
                             Monitor.Wait(_gate);
                         }
 
-                        if (_pending.Count == 0 && _stopping)
+                        if (_stopping)
                         {
                             return;
                         }
 
-                        RemovePendingAt(FindOldestHighestPriority(), out request);
-                        _compiling.Add(request.Key);
+                        if (_fastRamLoops.TryDequeue(out fastRamLoop))
+                        {
+                            _compilingFastRamLoops++;
+                        }
+                        else
+                        {
+                            RemovePendingAt(FindOldestHighestPriority(), out request);
+                            _compiling.Add(request.Key);
+                        }
+                    }
+
+                    if (fastRamLoop != null)
+                    {
+                        fastRamLoop.RunSynchronously(TaskScheduler.Default);
+                        lock (_gate)
+                        {
+                            _compilingFastRamLoops--;
+                        }
+                        continue;
                     }
 
                     var result = request.Compile();

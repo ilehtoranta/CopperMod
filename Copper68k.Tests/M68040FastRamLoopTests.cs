@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections;
+using System.Diagnostics;
 using System.Reflection;
 using CopperFloat;
 
@@ -348,16 +349,36 @@ public sealed class M68040FastRamLoopTests
             control.State.D[7] = compiled.State.D[7] = 0xABCD_FFFF;
         }
 
-        WarmMappedLoop(control, compiled, length, warmupLaps: 4);
-        // The fourth backedge queued the work. The CPU has not yet entered
-        // the next lap, so even an already finished task is still pending installation.
         const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+        var compiler = typeof(M68kJitCore).GetField("_asyncCompiler", fields)!.GetValue(compiled)!;
+        var gate = compiler.GetType().GetField("_gate", fields)!.GetValue(compiler)!;
+        Task warmup;
+        lock (gate)
+        {
+            // Hold the worker queue across the fourth backedge. Emulation must
+            // finish the lap even though the loop cannot be queued yet.
+            warmup = Task.Run(() => WarmMappedLoop(control, compiled, length, warmupLaps: 4));
+            Assert.True(SpinWait.SpinUntil(() => warmup.IsCompleted, TimeSpan.FromSeconds(10)));
+        }
+        await warmup;
+
         var loops = Assert.IsAssignableFrom<IDictionary>(
             typeof(M68kJitCore).GetField("_fastRamLoops", fields)!.GetValue(compiled));
         var loop = loops[Code];
         Assert.NotNull(loop);
         var compilation = Assert.IsAssignableFrom<Task>(
             loop.GetType().GetField("_compilation", fields)!.GetValue(loop));
+        Assert.Equal(TaskStatus.Created, compilation.Status);
+
+        var timeout = Stopwatch.StartNew();
+        while (!compilation.IsCompleted && timeout.Elapsed < TimeSpan.FromSeconds(10))
+        {
+            var deadline = control.State.Cycles + length;
+            Assert.Equal(length, control.ExecuteInstructions(length, deadline, new SliceBoundary(true)));
+            Assert.Equal(length, compiled.ExecuteInstructions(length, deadline, new SliceBoundary(true)));
+            AssertParity();
+            await Task.Delay(1);
+        }
         await compilation.WaitAsync(TimeSpan.FromSeconds(10));
 
         for (var split = 1; split <= length; split++)

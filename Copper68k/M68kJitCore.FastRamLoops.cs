@@ -51,7 +51,8 @@ namespace Copper68k
                 return TryResumeFastRamLoop(remaining, target, boundary);
 
             var root = State.ProgramCounter;
-            return _fastRamLoops != null && _fastRamLoops.TryGetValue(root, out var loop) && loop.TryUseCompiledCode()
+            return _fastRamLoops != null && _fastRamLoops.TryGetValue(root, out var loop) &&
+                loop.TryUseCompiledCode(_asyncCompiler)
                 ? ExecuteFastRamLoopBatch(loop, root, remaining, target.Value, batch)
                 : 0;
         }
@@ -489,6 +490,7 @@ namespace Copper68k
             private FastRamFragmentPlan? _fragmentPlan;
             private FastRamFragment? _fragment;
             private Task<(Func<M68kJitCore, int, long, FastRamLoopMemory, int> Trace, FastRamFragment? Fragment)>? _compilation;
+            private bool _compilationQueued;
 
             private readonly KeyValuePair<uint, uint>[] _codePages;
             private readonly uint _stackAddress;
@@ -653,15 +655,16 @@ namespace Copper68k
                 if (prepareFragment)
                     _fragmentPlan = new(plan, readSlots, stackOffsets, divideConstants);
 
-                if (cpu._asyncJitEnabled && cpu.State.M68040Mmu.CanGuardIdentityAtc)
+                if (cpu._asyncCompiler is { } compiler && cpu.State.M68040Mmu.CanGuardIdentityAtc)
                 {
                     // Validation and RAM bindings belong to the owner. The
                     // worker sees only the immutable instruction and slot plan.
                     var fragmentPlan = _fragmentPlan;
                     _fragmentPlan = null;
-                    _compilation = Task.Run(() =>
+                    _compilation = new(() =>
                         (CompileFastRamLoop(plan, readSlots, stackOffsets, divideConstants, usesFpu, counted),
                             fragmentPlan is null ? null : CompileFastRamFragment(fragmentPlan)));
+                    _compilationQueued = compiler.TryEnqueueFastRamLoop(_compilation);
                 }
                 else
                 {
@@ -669,11 +672,15 @@ namespace Copper68k
                 }
             }
 
-            internal bool TryUseCompiledCode()
+            internal bool TryUseCompiledCode(M68kAsyncJitCompiler? compiler)
             {
                 if (_trace is not null)
                     return true;
-                if (_compilation is not { IsCompleted: true } compilation)
+                if (_compilation is not { } compilation)
+                    return false;
+                if (!_compilationQueued)
+                    _compilationQueued = compiler!.TryEnqueueFastRamLoop(compilation);
+                if (!compilation.IsCompleted)
                     return false;
                 _compilation = null;
                 if (!compilation.IsCompletedSuccessfully)
