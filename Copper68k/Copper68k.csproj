@@ -9,9 +9,9 @@
     <Title>Copper68k</Title>
     <Authors>Ilkka Lehtoranta</Authors>
     <Description>Reusable Motorola 68000-family CPU emulation core with cycle-aware interpreter backends and an opt-in MC68040 JIT.</Description>
-    <Version>1.5.22</Version>
-    <PackageVersion>1.5.22</PackageVersion>
-    <PackageReleaseNotes>Move native compilation of large MMU-guarded MC68040 Fast RAM loops and their resume fragments off the emulation thread. Promote mapped loops after four backedges. Add guarded stackless FPU loops and repeatable DBF register-division loops, with interpreter parity at instruction and cycle cutoffs and timed divide-by-zero fallback. Correct MC68000 indexed OR.B operand refills and MC68000 and MC68010 absolute-long MOVE interrupt sampling.</PackageReleaseNotes>
+    <Version>1.5.23</Version>
+    <PackageVersion>1.5.23</PackageVersion>
+    <PackageReleaseNotes>Compile small MMU-guarded MC68040 FPU and counted register-division loops, including their restart fragments, on background workers. Verify interpreter parity across instruction and cycle cutoffs for the background-compiled loops. Sample MC68000 interrupt levels before the instruction refill when moving a data register to indexed memory.</PackageReleaseNotes>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ilehtoranta/CopperMod</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ilehtoranta/CopperMod.git</RepositoryUrl>
