@@ -12607,6 +12607,8 @@ namespace Copper68k
 
             var destinationRegister = (opcode >> 9) & 7;
             var sourceRegister = opcode & 7;
+            var timedLongCompare = size == M68kOperandSize.Long && _m68000BusCycleTiming is not null &&
+                !UsesFormatWordExceptionFrames && !_useM68020BriefIndexedAddressing;
             var sourceAddress = State.A[sourceRegister];
             _dataAccessStackedProgramCounter = size != M68kOperandSize.Byte
                 ? State.ProgramCounter + 2
@@ -12629,6 +12631,7 @@ namespace Copper68k
             {
                 M68kOperandSize.Byte => ReadByte(sourceAddress),
                 M68kOperandSize.Word => ReadWord(sourceAddress),
+                _ when timedLongCompare => ReadLongWithIplSampleBetweenWords(sourceAddress, immediateIpl: true),
                 _ => ReadLong(sourceAddress)
             };
             SetAddressRegister(sourceRegister, sourceAddress + AddressIncrement(sourceRegister, size));
@@ -12643,12 +12646,17 @@ namespace Copper68k
             {
                 M68kOperandSize.Byte => ReadByte(destinationAddress),
                 M68kOperandSize.Word => ReadWord(destinationAddress),
+                _ when timedLongCompare => ((uint)ReadWord(destinationAddress) << 16) | ReadWord(destinationAddress + 2),
                 _ => ReadLong(destinationAddress)
             };
             SetAddressRegister(destinationRegister, destinationAddress + AddressIncrement(destinationRegister, size));
 
             _ = Subtract(destination, source, size, setExtend: false, storeResult: false);
             AddInstructionCycles(size == M68kOperandSize.Long ? 20 : 12);
+            if (timedLongCompare)
+            {
+                CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
+            }
             return true;
         }
 
@@ -12772,6 +12780,8 @@ namespace Copper68k
             uint source;
             uint destination;
             uint destinationAddress = 0;
+            var longExtendBusTiming = mode != 0 && size == M68kOperandSize.Long &&
+                !UsesFormatWordExceptionFrames && !_useM68020BriefIndexedAddressing ? _m68000BusCycleTiming : null;
             if (mode == 0)
             {
                 source = State.D[sourceRegister];
@@ -12789,6 +12799,10 @@ namespace Copper68k
                 }
 
                 AddInstructionCyclesFromBase(_instructionCycleFloor, 10);
+                if (longExtendBusTiming is { } busTiming)
+                {
+                    AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, 2);
+                }
 
                 source = size switch
                 {
@@ -12814,7 +12828,7 @@ namespace Copper68k
                     M68kOperandSize.Byte => ReadByte(destinationAddress),
                     M68kOperandSize.Word => ReadWord(destinationAddress),
                     _ when _useM68020BriefIndexedAddressing => ReadLong(destinationAddress),
-                    _ => ReadLongDescending(destinationAddress)
+                    _ => ReadLongDescending(destinationAddress, sampleIplBetweenWords: longExtendBusTiming is not null)
                 };
                 if (size == M68kOperandSize.Long)
                 {
@@ -12840,6 +12854,12 @@ namespace Copper68k
             else if (_useM68020BriefIndexedAddressing)
             {
                 WriteLong(destinationAddress, result);
+            }
+            else if (longExtendBusTiming is not null)
+            {
+                WriteWord(destinationAddress + 2, (ushort)result);
+                PrefetchFallthroughBeforeMemoryWriteback();
+                WriteWord(destinationAddress, (ushort)(result >> 16));
             }
             else
             {
@@ -15026,9 +15046,13 @@ namespace Copper68k
             return ((uint)high << 16) | low;
         }
 
-        private uint ReadLongDescending(uint address)
+        private uint ReadLongDescending(uint address, bool sampleIplBetweenWords = false)
         {
             var low = ReadWord(address + 2);
+            if (sampleIplBetweenWords)
+            {
+                SampleM68000IplAtCurrentBusPhase(immediate: true);
+            }
             var high = ReadWord(address);
             return ((uint)high << 16) | low;
         }
