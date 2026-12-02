@@ -12320,6 +12320,7 @@ namespace Copper68k
             {
                 var size = opmode == 3 ? M68kOperandSize.Word : M68kOperandSize.Long;
                 var timedLongMemory = PrepareM68000LongMemoryOperand(mode, eaReg, size);
+                var timedShortCompare = line == 0xB && PrepareM68000ShortCompareOperand(mode, eaReg, size);
                 uint value;
                 bool sourceIsRegister;
                 int sourceEaCycles;
@@ -12367,7 +12368,7 @@ namespace Copper68k
                 if (line == 0xB)
                 {
                     var compareCycles = GetCompareAddressCycles(mode, eaReg, sourceIsRegister, sourceEaCycles, size);
-                    if (timedLongMemory)
+                    if (timedLongMemory || timedShortCompare)
                     {
                         CompleteM68000PrefetchWithInternalTail(compareCycles, 2);
                     }
@@ -12436,6 +12437,8 @@ namespace Copper68k
                     ? -2
                     : 0;
             var timedLongMemoryOperand = PrepareM68000LongMemoryOperand(mode, eaReg, operandSize);
+            var timedShortCompareOperand = line == 0xB && !writesEffectiveAddress &&
+                PrepareM68000ShortCompareOperand(mode, eaReg, operandSize);
             var timedIndexedSource = !timedLongMemoryOperand && !writesEffectiveAddress && mode == 6 &&
                 (line is 0x9 or 0xD || (line == 0x8 && operandSize == M68kOperandSize.Byte)) &&
                 _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
@@ -12590,7 +12593,8 @@ namespace Copper68k
                     break;
             }
 
-            if (m68000AbsoluteLongCompare || m68000WordMemoryCompare || postincrementAdd || pcDisplacementWordAdd ||
+            if (m68000AbsoluteLongCompare || m68000WordMemoryCompare || timedShortCompareOperand ||
+                postincrementAdd || pcDisplacementWordAdd ||
                 (timedIndexedSource && operandSize != M68kOperandSize.Long) ||
                 (!_useM68020BriefIndexedAddressing && mode == 7 && eaReg == 4 && !writesEffectiveAddress))
             {
@@ -14439,6 +14443,21 @@ namespace Copper68k
             TopUpPrefetchAtRetirement();
         }
 
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool PrepareM68000ShortCompareOperand(int mode, int register, M68kOperandSize size)
+        {
+            if (size == M68kOperandSize.Long || _m68000BusCycleTiming is null ||
+                UsesFormatWordExceptionFrames || _useM68020BriefIndexedAddressing ||
+                !(mode is 4 or 6 || (mode == 7 && register == 3)))
+            {
+                return false;
+            }
+
+            // The address calculation precedes the indexed refill or predecrement read.
+            AddPendingInternalCycles(2);
+            return true;
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool PrepareM68000LongMemoryOperand(int mode, int register, M68kOperandSize size)

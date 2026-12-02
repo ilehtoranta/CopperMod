@@ -350,6 +350,73 @@ public sealed class M68000ArithmeticPrefetchTests
         Assert.Equal(0xFFFFu, cpu.State.D[1]);
     }
 
+    [Theory]
+    [InlineData(0, 0xB231, 0x3000, 0)]
+    [InlineData(0, 0xB271, 0x3000, 0)]
+    [InlineData(1, 0xB271, 0x3000, 0)]
+    [InlineData(2, 0xB271, 0x3000, 0)]
+    [InlineData(0, 0xB23B, 0x3800, 0)]
+    [InlineData(0, 0xB27B, 0x3800, 0)]
+    [InlineData(0, 0xB221, 0x4E71, 0)]
+    [InlineData(0, 0xB261, 0x4E71, 0)]
+    [InlineData(0, 0xB2F1, 0x3000, 2)]
+    [InlineData(0, 0xB2FB, 0x3800, 2)]
+    [InlineData(0, 0xB2E1, 0x4E71, 2)]
+    public void MemoryComparePlacesEffectiveAddressClocksBeforeTheFirstTransfer(
+        int dispatch, ushort opcode, ushort queuedWord, int internalTail)
+    {
+        const uint operandAddress = 0x2000;
+        var predecrement = (opcode & 0x38) == 0x20;
+        var pcIndexed = (opcode & 0x3F) == 0x3B;
+        var operandSize = (opcode & 0xC0) == 0 ? 1u : 2u;
+        var bus = new WaitedFetchBus(operandAddress, waitedDataRead: true)
+        {
+            Words =
+            {
+                [0x1000] = 0x6002, // Prime the opcode and next word in the queue.
+                [0x1004] = opcode,
+                [0x1006] = queuedWord,
+                [0x1008] = 0x4E71,
+                [0x100A] = 0x4E71,
+                [operandAddress] = 7
+            }
+        };
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[1] = predecrement ? operandAddress + operandSize : operandAddress;
+        cpu.State.D[1] = 7;
+        cpu.State.D[3] = pcIndexed ? operandAddress - 0x1006 : 0;
+        cpu.State.StatusRegister |= M68kCpuState.Extend;
+        cpu.ExecuteInstruction();
+        var queuedWordReady = bus.Fetches[^1].ReadyCycle;
+
+        cpu.ExecuteInstruction();
+
+        var operandRequest = Assert.IsType<long>(bus.OperandRequestedCycle);
+        var operandReady = Assert.IsType<long>(bus.OperandReadyCycle);
+        var firstTransfer = queuedWordReady + bus.M68000BusCycleStartDelay + 2;
+        var refill = bus.Fetches[^1];
+        if (predecrement)
+        {
+            Assert.Equal(firstTransfer, operandRequest);
+            Assert.Equal(0x1008u, refill.Address);
+        }
+        else
+        {
+            var successor = bus.Fetches[^2];
+            Assert.Equal(0x1008u, successor.Address);
+            Assert.Equal(firstTransfer, successor.RequestedCycle);
+            Assert.Equal(successor.ReadyCycle + bus.M68000BusCycleStartDelay, operandRequest);
+            Assert.Equal(0x100Au, refill.Address);
+        }
+        Assert.Equal(operandReady + bus.M68000BusCycleStartDelay, refill.RequestedCycle);
+        Assert.Equal(refill.ReadyCycle + internalTail, cpu.State.Cycles);
+        Assert.Equal(operandAddress, cpu.State.A[1]);
+        Assert.Equal(7u, cpu.State.D[1]);
+        Assert.Equal(internalTail == 0, cpu.State.GetFlag(M68kCpuState.Zero));
+        Assert.True(cpu.State.GetFlag(M68kCpuState.Extend));
+    }
+
     private sealed class WaitedFetchBus(uint finalAddress, bool waitedDataRead = false) : IM68kBus, IM68000BusCycleTiming
     {
         internal Dictionary<uint, ushort> Words { get; } = [];
@@ -367,11 +434,7 @@ public sealed class M68000ArithmeticPrefetchTests
         {
             if (waitedDataRead && address == finalAddress)
             {
-                Assert.Equal(M68kBusAccessKind.CpuDataRead, kind);
-                OperandRequestedCycle = cycle;
-                cycle += 20;
-                OperandReadyCycle = cycle;
-                return Words[address];
+                return ReadWaitedOperand(address, ref cycle, kind);
             }
 
             Assert.Equal(M68kBusAccessKind.CpuInstructionFetch, kind);
@@ -382,7 +445,19 @@ public sealed class M68000ArithmeticPrefetchTests
         }
 
         public byte ReadByte(uint address, ref long cycle, M68kBusAccessKind kind)
-            => throw new InvalidOperationException("Unexpected byte read.");
+        {
+            Assert.True(waitedDataRead && address == finalAddress);
+            return (byte)ReadWaitedOperand(address, ref cycle, kind);
+        }
+
+        private ushort ReadWaitedOperand(uint address, ref long cycle, M68kBusAccessKind kind)
+        {
+            Assert.Equal(M68kBusAccessKind.CpuDataRead, kind);
+            OperandRequestedCycle = cycle;
+            cycle += 20;
+            OperandReadyCycle = cycle;
+            return Words[address];
+        }
 
         public uint ReadLong(uint address, ref long cycle, M68kBusAccessKind kind)
             => throw new InvalidOperationException("Unexpected longword read.");
