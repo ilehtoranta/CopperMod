@@ -8232,11 +8232,11 @@ namespace Copper68k
             M68kOperandSize size)
         {
             var timedLongMemory = PrepareM68000LongMemoryOperand(sourceMode, sourceRegister, size);
-            var postincrementAdd = IsM68000PostincrementAdd(line, sourceMode, size);
-            var memoryCompare = IsM68000WordMemoryCompare(line, opmode, sourceMode);
+            var timedWordSource = HasM68000WordMemoryAluTiming(sourceMode, sourceRegister, size);
+            var postincrementAdd = !timedWordSource && IsM68000PostincrementAdd(line, sourceMode, size);
             if (postincrementAdd)
                 SampleM68000IplAtCurrentBusPhase();
-            var eaValue = ReadRegisterArithmeticSourceEa(sourceMode, sourceRegister, size, memoryCompare,
+            var eaValue = ReadRegisterArithmeticSourceEa(sourceMode, sourceRegister, size, timedWordSource,
                 sampleIplBetweenWords: timedLongMemory && line != 0xB);
             if (sourceMode == 7 && sourceRegister == 4)
             {
@@ -8269,7 +8269,11 @@ namespace Copper68k
                     break;
             }
 
-            if (postincrementAdd || memoryCompare ||
+            if (timedWordSource)
+            {
+                CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
+            }
+            else if (postincrementAdd ||
                 (!_useM68020BriefIndexedAddressing && sourceMode == 7 && sourceRegister == 4))
             {
                 CommitRequiredSequentialFinalPrefetch();
@@ -8302,8 +8306,8 @@ namespace Copper68k
             => line == 0xD && mode == 3 && size != M68kOperandSize.Long && !UsesFormatWordExceptionFrames;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool IsM68000WordMemoryCompare(int line, int opmode, int mode)
-            => line == 0xB && opmode == 1 && mode is 2 or 5 &&
+        private bool HasM68000WordMemoryAluTiming(int mode, int register, M68kOperandSize size)
+            => size == M68kOperandSize.Word && mode >= 2 && (mode != 7 || register < 4) &&
                 _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -8333,6 +8337,8 @@ namespace Copper68k
 
             if (sourceMode == 3)
             {
+                if (sampleIplBeforeRead && (State.A[sourceRegister] & 1) == 0)
+                    SampleM68000IplAtCurrentBusPhase(immediate: true);
                 return ReadPostincrement(sourceRegister, size, sampleIplBetweenWords);
             }
 
@@ -12478,16 +12484,16 @@ namespace Copper68k
                     ? -2
                     : 0;
             var timedLongMemoryOperand = PrepareM68000LongMemoryOperand(mode, eaReg, operandSize);
-            var timedShortCompareOperand = line == 0xB && !writesEffectiveAddress &&
+            var timedWordMemoryAlu = HasM68000WordMemoryAluTiming(mode, eaReg, operandSize);
+            var timedWordSource = timedWordMemoryAlu && !writesEffectiveAddress;
+            var timedShortCompareOperand = line == 0xB && !writesEffectiveAddress && !timedWordMemoryAlu &&
                 PrepareM68000ShortCompareOperand(mode, eaReg, operandSize);
-            var timedIndexedSource = !timedLongMemoryOperand && !writesEffectiveAddress && mode == 6 &&
+            var timedIndexedSource = !timedLongMemoryOperand && !timedWordSource && !writesEffectiveAddress && mode == 6 &&
                 (line is 0x9 or 0xD || (line == 0x8 && operandSize == M68kOperandSize.Byte)) &&
                 _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var timedLongReadModifyWrite = writesEffectiveAddress && timedLongMemoryOperand;
-            var timedWordReadModifyWrite = writesEffectiveAddress && mode >= 2 &&
-                operandSize == M68kOperandSize.Word && _m68000BusCycleTiming is not null &&
-                !UsesFormatWordExceptionFrames;
-            if (timedWordReadModifyWrite && mode is 4 or 6)
+            var timedWordReadModifyWrite = timedWordMemoryAlu && writesEffectiveAddress;
+            if (timedWordMemoryAlu && (mode is 4 or 6 || (mode == 7 && eaReg == 3)))
             {
                 AdvanceM68000InternalCyclesAfterBusTransfer(_m68000BusCycleTiming!, 2);
             }
@@ -12519,19 +12525,17 @@ namespace Copper68k
 
             var timedAbsoluteLongByteAdd = line == 0xD && opmode == 4 &&
                 mode == 7 && eaReg == 1 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
-            if (timedWordReadModifyWrite && mode == 4 && (eaOperand.Address & 1) == 0)
+            if (timedWordMemoryAlu && mode == 4 && (eaOperand.Address & 1) == 0)
                 SampleM68000IplBeforeSequentialRefill(immediate: true);
-            else if (timedAbsoluteLongByteAdd || (timedWordReadModifyWrite && (eaOperand.Address & 1) == 0))
+            else if (timedAbsoluteLongByteAdd || (timedWordMemoryAlu && (eaOperand.Address & 1) == 0))
                 SampleM68000IplAtCurrentBusPhase(immediate: true);
 
-            var m68000AbsoluteLongCompare = line == 0xB && opmode is 0 or 1 &&
+            var m68000AbsoluteLongCompare = !timedWordSource && line == 0xB && opmode is 0 or 1 &&
                 mode == 7 && eaReg == 1 && !UsesFormatWordExceptionFrames;
-            var m68000WordMemoryCompare = IsM68000WordMemoryCompare(line, opmode, mode);
-            var postincrementAdd = !writesEffectiveAddress && IsM68000PostincrementAdd(line, mode, operandSize);
-            var pcDisplacementWordAdd = line == 0xD && opmode == 1 &&
+            var postincrementAdd = !timedWordSource && !writesEffectiveAddress && IsM68000PostincrementAdd(line, mode, operandSize);
+            var pcDisplacementWordAdd = !timedWordSource && line == 0xD && opmode == 1 &&
                 mode == 7 && eaReg == 2 && !UsesFormatWordExceptionFrames;
-            if (m68000AbsoluteLongCompare || pcDisplacementWordAdd ||
-                (m68000WordMemoryCompare && (eaOperand.Address & 1) == 0))
+            if (m68000AbsoluteLongCompare || pcDisplacementWordAdd)
                 SampleM68000IplAtCurrentBusPhase(immediate: true);
             if (postincrementAdd)
                 SampleM68000IplAtCurrentBusPhase();
@@ -12619,7 +12623,11 @@ namespace Copper68k
                     break;
             }
 
-            if (m68000AbsoluteLongCompare || m68000WordMemoryCompare || timedShortCompareOperand ||
+            if (timedWordSource)
+            {
+                CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
+            }
+            else if (m68000AbsoluteLongCompare || timedShortCompareOperand ||
                 postincrementAdd || pcDisplacementWordAdd ||
                 (timedIndexedSource && operandSize != M68kOperandSize.Long) ||
                 (!_useM68020BriefIndexedAddressing && mode == 7 && eaReg == 4 && !writesEffectiveAddress))
