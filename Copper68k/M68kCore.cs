@@ -12484,6 +12484,13 @@ namespace Copper68k
                 (line is 0x9 or 0xD || (line == 0x8 && operandSize == M68kOperandSize.Byte)) &&
                 _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var timedLongReadModifyWrite = writesEffectiveAddress && timedLongMemoryOperand;
+            var timedWordReadModifyWrite = writesEffectiveAddress && mode >= 2 &&
+                operandSize == M68kOperandSize.Word && _m68000BusCycleTiming is not null &&
+                !UsesFormatWordExceptionFrames;
+            if (timedWordReadModifyWrite && mode is 4 or 6)
+            {
+                AdvanceM68000InternalCyclesAfterBusTransfer(_m68000BusCycleTiming!, 2);
+            }
             var eaOperand = timedIndexedSource
                 ? ResolveEaWithoutPrefetchTopUp(mode, eaReg, operandSize)
                 : ResolveEa(
@@ -12512,9 +12519,9 @@ namespace Copper68k
 
             var timedAbsoluteLongByteAdd = line == 0xD && opmode == 4 &&
                 mode == 7 && eaReg == 1 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
-            var timedAbsoluteLongWordLogic = line is 0x8 or 0xC && opmode == 5 &&
-                mode == 7 && eaReg == 1 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
-            if (timedAbsoluteLongByteAdd || (timedAbsoluteLongWordLogic && (eaOperand.Address & 1) == 0))
+            if (timedWordReadModifyWrite && mode == 4 && (eaOperand.Address & 1) == 0)
+                SampleM68000IplBeforeSequentialRefill(immediate: true);
+            else if (timedAbsoluteLongByteAdd || (timedWordReadModifyWrite && (eaOperand.Address & 1) == 0))
                 SampleM68000IplAtCurrentBusPhase(immediate: true);
 
             var m68000AbsoluteLongCompare = line == 0xB && opmode is 0 or 1 &&
@@ -12539,7 +12546,12 @@ namespace Copper68k
             uint result;
             void WriteAluDestination(uint value)
             {
-                if (timedLongReadModifyWrite)
+                if (timedWordReadModifyWrite || timedAbsoluteLongByteAdd)
+                {
+                    // Finish the successor refill before starting the writeback.
+                    CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
+                }
+                else if (timedLongReadModifyWrite)
                 {
                     PrefetchFallthroughBeforeMemoryWriteback();
                 }
@@ -12554,23 +12566,18 @@ namespace Copper68k
             {
                 case 0x8:
                 case 0xC:
-                    result = line == 0x8 ? eaValue | regValue : eaValue & regValue;
-                    if (timedAbsoluteLongWordLogic)
+                case 0xB when opmode >= 4:
+                    result = line switch
                     {
+                        0x8 => eaValue | regValue,
+                        0xC => eaValue & regValue,
+                        _ => eaValue ^ regValue
+                    };
+                    if (timedWordReadModifyWrite)
                         SetLogicFlags(result, operandSize);
-                        CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
-                        eaOperand.Write(result, readModifyWrite: true);
-                        break;
-                    }
 
                     if (registerToEa)
                     {
-                        if (line == 0x8 && mode == 3 && operandSize == M68kOperandSize.Word &&
-                            _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
-                        {
-                            // The MC68000 refills between a postincrement operand read and its writeback.
-                            CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
-                        }
                         WriteAluDestination(result);
                     }
                     else
@@ -12578,7 +12585,8 @@ namespace Copper68k
                         WriteDataRegister(reg, result, operandSize);
                     }
 
-                    SetLogicFlags(result, operandSize);
+                    if (!timedWordReadModifyWrite)
+                        SetLogicFlags(result, operandSize);
                     break;
                 case 0x9:
                     if (registerToEa)
@@ -12594,35 +12602,12 @@ namespace Copper68k
 
                     break;
                 case 0xB:
-                    if (opmode >= 4)
-                    {
-                        result = eaValue ^ regValue;
-                        if (mode == 3 && operandSize == M68kOperandSize.Word &&
-                            _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
-                        {
-                            // The MC68000 refills between the postincrement read and write.
-                            CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
-                        }
-                        WriteAluDestination(result);
-                        SetLogicFlags(result, operandSize);
-                    }
-                    else
-                    {
-                        _ = Subtract(regValue, eaValue, operandSize, setExtend: false, storeResult: false);
-                    }
-
+                    _ = Subtract(regValue, eaValue, operandSize, setExtend: false, storeResult: false);
                     break;
                 default:
                     if (registerToEa)
                     {
                         result = Add(eaValue, regValue, operandSize, setExtend: true);
-                        if (timedAbsoluteLongByteAdd ||
-                            (mode == 2 && operandSize == M68kOperandSize.Word &&
-                             _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames))
-                        {
-                            // Refill IRC after the operand read and before the writeback.
-                            CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
-                        }
                         WriteAluDestination(result);
                     }
                     else
