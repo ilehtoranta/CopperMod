@@ -981,6 +981,140 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		return cases;
 	}
 
+	public static TheoryData<int, ushort, int> ByteMemoryBitModifyCases()
+	{
+		var cases = new TheoryData<int, ushort, int>();
+		int[] addressForms = [0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x39];
+		foreach (var dispatch in new[] { -1, 0, 1, 2 })
+			foreach (var bitSource in new[] { 0x0300, 0x0800 })
+				foreach (var operation in new[] { 0x40, 0x80, 0xC0 })
+					foreach (var form in addressForms)
+						cases.Add(dispatch, (ushort)(bitSource | operation | (form < 0x38 ? form | 4 : form)), form);
+		return cases;
+	}
+
+	[Theory]
+	[MemberData(nameof(ByteMemoryBitModifyCases))]
+	public void ByteBitModifyRefillsBetweenTheWaitedReadAndWrite(int dispatch, ushort opcode, int form)
+	{
+		const uint operand = 0x2000;
+		(ushort[] Extension, uint AddressRegister) address = form switch
+		{
+			0x10 or 0x18 => ([], operand),
+			0x20 => ([], operand + 1),
+			0x28 => ([4], operand - 4),
+			0x30 => ([0x2003], operand - 4), // 3(A4,D2.W) with D2 = 1.
+			0x38 => ([0x2000], 0),
+			_ => ([0, 0x2000], 0)
+		};
+		ushort[] immediate = (opcode & 0x0800) != 0 ? [1] : [];
+		var extensionCount = immediate.Length + address.Extension.Length;
+		var refillAddress = 0x1008u + (uint)(extensionCount * 2);
+		var bus = new M68000CycleCountingBus
+		{
+			DataByteReadDelayCycles = 10,
+			DelayedInstructionFetchAddress = refillAddress,
+			DelayedInstructionFetchCycles = 8
+		};
+		Write(bus.Memory, 0x1000, Words([0x6002, 0x4E71, opcode, .. immediate, .. address.Extension, 0x4E71, 0x4E71]));
+		var clearsBit = (opcode & 0xC0) == 0x80;
+		bus.Memory[(int)operand] = clearsBit ? (byte)2 : (byte)0;
+		using var cpu = CreateCycleParityCpu(bus, dispatch >= 0,
+			dispatch < 0 ? M68kOpcodePlanDispatch.KindTable : (M68kOpcodePlanDispatch)dispatch);
+		cpu.State.A[4] = address.AddressRegister;
+		cpu.State.D[1] = cpu.State.D[2] = 1;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var phases = bus.CpuBusPhases;
+		Assert.Equal(extensionCount + 3, phases.Count);
+		Assert.All(phases.Take(extensionCount), phase => Assert.Equal(M68kBusAccessKind.CpuInstructionFetch, phase.AccessKind));
+		Assert.Equal((M68kBusAccessKind.CpuDataRead, operand), (phases[^3].AccessKind, phases[^3].Address));
+		Assert.Equal((M68kBusAccessKind.CpuInstructionFetch, refillAddress), (phases[^2].AccessKind, phases[^2].Address));
+		Assert.Equal((M68kBusAccessKind.CpuDataWrite, operand), (phases[^1].AccessKind, phases[^1].Address));
+		Assert.True(phases[^3].CompletedCycle <= phases[^2].RequestedCycle);
+		Assert.True(phases[^2].CompletedCycle <= phases[^1].RequestedCycle);
+		Assert.True(((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle < phases[^3].CompletedCycle);
+		Assert.Equal(clearsBit ? (byte)0 : (byte)2, bus.Memory[(int)operand]);
+		Assert.Equal(!clearsBit, cpu.State.GetFlag(M68kCpuState.Zero));
+		Assert.Equal(form == 0x18 ? operand + 1 : form == 0x20 ? operand : address.AddressRegister, cpu.State.A[4]);
+	}
+
+	[Theory]
+	[InlineData(-1)]
+	[InlineData(0)]
+	[InlineData(1)]
+	[InlineData(2)]
+	public void ByteBitModifyUsesTheRefilledWordWhenItChangesInstructionMemory(int dispatch)
+	{
+		var bus = new M68000CycleCountingBus { DelayedInstructionFetchAddress = 0x1008, DelayedInstructionFetchCycles = 8 };
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x0354, 0x303C, 0x1234, 0x4E71));
+		using var cpu = CreateCycleParityCpu(bus, dispatch >= 0,
+			dispatch < 0 ? M68kOpcodePlanDispatch.KindTable : (M68kOpcodePlanDispatch)dispatch);
+		cpu.State.A[4] = 0x1009;
+		cpu.ExecuteInstruction();
+
+		cpu.ExecuteInstruction(); // BCHG D1,(A4)
+		Assert.Equal(0x1235, ReadWord(bus.Memory, 0x1008));
+
+		cpu.ExecuteInstruction(); // MOVE.W #$1234,D0, with its operand already queued.
+		Assert.Equal(0x1234u, cpu.State.D[0]);
+	}
+
+	[Theory]
+	[InlineData(-1)]
+	[InlineData(0)]
+	[InlineData(1)]
+	[InlineData(2)]
+	public void ByteBitModifyIncrementsAfterReadAndPreservesMemoryWhenRefillFails(int dispatch)
+	{
+		var bus = new M68000CycleCountingBus { ThrowingInstructionFetchAddress = 0x1008 };
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x035C, 0x4E71, 0x4E71));
+		using var cpu = CreateCycleParityCpu(bus, dispatch >= 0,
+			dispatch < 0 ? M68kOpcodePlanDispatch.KindTable : (M68kOpcodePlanDispatch)dispatch);
+		cpu.State.A[4] = 0x2000;
+		cpu.State.StatusRegister &= unchecked((ushort)~M68kCpuState.Zero);
+		cpu.ExecuteInstruction();
+
+		Assert.Throws<InvalidOperationException>(() => cpu.ExecuteInstruction()); // BCHG D1,(A4)+
+		Assert.Equal(0x2001u, cpu.State.A[4]);
+		Assert.Equal(0, bus.Memory[0x2000]);
+		Assert.False(cpu.State.GetFlag(M68kCpuState.Zero));
+	}
+
+	[Fact]
+	public void ByteBitModifyClearWaitsTwoExtraClocksBeforeWriteback()
+	{
+		var change = Execute(0x0354); // BCHG D1,(A4)
+		var clear = Execute(0x0394); // BCLR D1,(A4)
+		Assert.Equal(change.Refill, clear.Refill);
+		Assert.Equal(change.Write + 2, clear.Write);
+
+		static (long Refill, long Write) Execute(ushort opcode)
+		{
+			var bus = new M68000CycleCountingBus
+			{
+				DataByteReadDelayCycles = 10,
+				DelayedInstructionFetchAddress = 0x1008,
+				DelayedInstructionFetchCycles = 8
+			};
+			Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0x4E71, 0x4E71));
+			using var cpu = new M68kInterpreter(bus);
+			cpu.Reset(0x1000, 0x8000);
+			cpu.State.A[4] = 0x2000;
+			cpu.ExecuteInstruction();
+			bus.CpuBusPhases.Clear();
+
+			cpu.ExecuteInstruction();
+
+			var refill = Assert.Single(bus.CpuBusPhases, phase => phase.Address == 0x1008);
+			var write = Assert.Single(bus.CpuBusPhases, phase => phase.AccessKind == M68kBusAccessKind.CpuDataWrite);
+			return (refill.RequestedCycle, write.RequestedCycle);
+		}
+	}
+
 	[Theory]
 	[MemberData(nameof(WordMemoryAluCases))]
 	public void WordMemoryAluRefillsBetweenTheWaitedReadAndWrite(int dispatch, ushort opcode, ushort result)

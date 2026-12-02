@@ -10430,6 +10430,9 @@ namespace Copper68k
                     return true;
                 }
 
+                if (TryExecuteM68000MemoryBitModify(operation, bitMode, bitReg, (uint)bit, immediate: true))
+                    return true;
+
                 var bitSize = bitMode == 0 ? M68kOperandSize.Long : M68kOperandSize.Byte;
                 if (bitMode == 7 && bitReg == 1)
                 {
@@ -10479,12 +10482,6 @@ namespace Copper68k
                 State.SetFlag(M68kCpuState.Zero, (value & mask) == 0);
                 if (operation != 0)
                 {
-                    if (operation == 3 && bitMode == 3 &&
-                        _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
-                    {
-                        // Immediate postincrement BSET refills before writing the byte back.
-                        CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
-                    }
                     value = operation switch
                     {
                         1 => value ^ mask,
@@ -10535,6 +10532,9 @@ namespace Copper68k
                         : GetDynamicBitChangeCycles(operation, bitMode, bitReg, (uint)registerBit));
                     return true;
                 }
+
+                if (TryExecuteM68000MemoryBitModify(operation, bitMode, bitReg, State.D[bitRegister], immediate: false))
+                    return true;
 
                 var timedIndexedBitChange = operation != 0 && bitMode == 6 && !UsesFormatWordExceptionFrames;
                 var timedIndirectBset = operation == 3 && bitMode is 2 or 5 && !UsesFormatWordExceptionFrames;
@@ -12033,6 +12033,43 @@ namespace Copper68k
                 2 => current & ~mask,
                 _ => current | mask
             };
+        }
+
+        private bool TryExecuteM68000MemoryBitModify(int operation, int mode, int register, uint bit, bool immediate)
+        {
+            if (operation == 0 || mode < 2 || _m68000BusCycleTiming is not { } busTiming || UsesFormatWordExceptionFrames)
+                return false;
+
+            if (mode is 4 or 6)
+                AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, 2);
+
+            // Postincrement completes on the read. Write back to the original address.
+            var destination = ResolveEa(mode, register, M68kOperandSize.Byte);
+            if (mode == 4)
+                SampleM68000IplBeforeSequentialRefill(immediate: true);
+            else
+                SampleM68000IplAtCurrentBusPhase(immediate: true);
+            var value = destination.Read();
+            CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
+
+            var mask = 1u << (int)(bit & 7);
+            State.SetFlag(M68kCpuState.Zero, (value & mask) == 0);
+            var modified = operation switch
+            {
+                1 => value ^ mask,
+                2 => value & ~mask,
+                _ => value | mask
+            };
+            var writeDelay = operation == 2 ? 2 : 0;
+            if (writeDelay != 0)
+                AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, writeDelay);
+
+            WriteByte(destination.Address, (byte)modified);
+            var cycles = immediate
+                ? GetImmediateBitChangeCycles(operation, mode, register, (int)bit)
+                : GetDynamicBitChangeCycles(operation, mode, register, bit);
+            AddInstructionCycles(cycles + writeDelay);
+            return true;
         }
 
         private static bool IsDataAlterableEffectiveAddress(int mode, int reg)
