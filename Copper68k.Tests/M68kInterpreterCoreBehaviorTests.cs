@@ -3089,6 +3089,42 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(false, (int)M68kOpcodePlanDispatch.KindTable, 0x13D8, 1, 0x81EE)]
+	[InlineData(true, (int)M68kOpcodePlanDispatch.KindTable, 0x13D8, 1, 0x81EE)]
+	[InlineData(true, (int)M68kOpcodePlanDispatch.PackedPlan, 0x13D8, 1, 0x81EE)]
+	[InlineData(false, (int)M68kOpcodePlanDispatch.KindTable, 0x33D8, 2, 0x8142)]
+	[InlineData(true, (int)M68kOpcodePlanDispatch.KindTable, 0x33D8, 2, 0x8142)]
+	[InlineData(true, (int)M68kOpcodePlanDispatch.PackedPlan, 0x33D8, 2, 0x8142)]
+	public void PostincrementMoveToAbsoluteLongWritesBeforeBothRefills(
+		bool enableOpcodePlan, int dispatch, ushort opcode, uint increment, ushort destinationWord)
+	{
+		const int refillWait = 6;
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = 0x100A,
+			DelayedInstructionFetchCycles = refillWait
+		};
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0, 0x2100, 0x4E71, 0x4E71));
+		Write(bus.Memory, 0x2000, Words(0x8142));
+		Write(bus.Memory, 0x2100, Words(0x12EE));
+		using var cpu = CreateCycleParityCpu(bus, enableOpcodePlan, (M68kOpcodePlanDispatch)dispatch);
+		cpu.State.A[0] = 0x2000;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		var elapsed = cpu.ExecuteInstruction();
+
+		Assert.Equal(new[] { 0x2000u, 0x1008u, 0x2100u, 0x100Au, 0x100Cu },
+			bus.CpuBusPhases.Select(phase => phase.Address));
+		var write = bus.CpuBusPhases[2];
+		Assert.True(write.IsWrite);
+		Assert.Equal(write.CompletedCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+		Assert.Equal(20 + refillWait, elapsed);
+		Assert.Equal(0x2000u + increment, cpu.State.A[0]);
+		Assert.Equal(destinationWord, ReadWord(bus.Memory, 0x2100));
+	}
+
+	[Theory]
 	[InlineData(false, (int)M68kOpcodePlanDispatch.KindTable, 0x8179, 0, 0x0142, 0x8000, 0x8142)]
 	[InlineData(true, (int)M68kOpcodePlanDispatch.KindTable, 0x8179, 0, 0x0142, 0x8000, 0x8142)]
 	[InlineData(true, (int)M68kOpcodePlanDispatch.PackedPlan, 0x8179, 0, 0x0142, 0x8000, 0x8142)]

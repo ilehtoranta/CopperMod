@@ -7373,7 +7373,7 @@ namespace Copper68k
                 GetM68000LongMoveIplSample(size, sourceMode, sourceRegister, destinationMode, destinationRegister));
             if (refillAfterAbsoluteLongWrite)
             {
-                CompleteM68000MovePrefetchAfterAbsoluteLongWrite(sampleIplAfterWriteback: size == M68kOperandSize.Word);
+                CompleteM68000MovePrefetchAfterAbsoluteLongWrite(sampleIplAfterWriteback: size != M68kOperandSize.Long);
             }
             else if (moveWritesMemory && destinationMode != 4 && !destination.IsRegister)
             {
@@ -8696,7 +8696,7 @@ namespace Copper68k
                 GetM68000LongMoveIplSample(plan.Size, plan.SourceMode, plan.SourceRegister, plan.DestinationMode, plan.DestinationRegister));
             if (refillAfterAbsoluteLongWrite)
             {
-                CompleteM68000MovePrefetchAfterAbsoluteLongWrite(sampleIplAfterWriteback: plan.Size == M68kOperandSize.Word);
+                CompleteM68000MovePrefetchAfterAbsoluteLongWrite(sampleIplAfterWriteback: plan.Size != M68kOperandSize.Long);
             }
             else if (moveWritesMemory && !destination.IsRegister)
             {
@@ -10134,7 +10134,7 @@ namespace Copper68k
                 GetM68000LongMoveIplSample(size, srcMode, srcReg, destMode, destReg));
             if (refillAfterAbsoluteLongWrite)
             {
-                CompleteM68000MovePrefetchAfterAbsoluteLongWrite(sampleIplAfterWriteback: size == M68kOperandSize.Word);
+                CompleteM68000MovePrefetchAfterAbsoluteLongWrite(sampleIplAfterWriteback: size != M68kOperandSize.Long);
             }
             else if (moveWritesMemory && !dest.IsRegister)
             {
@@ -14700,10 +14700,8 @@ namespace Copper68k
         private bool M68000MoveRefillsAfterAbsoluteLongWrite(
             int sourceMode, int sourceRegister, int destinationMode, int destinationRegister, M68kOperandSize size)
             => destinationMode == 7 && destinationRegister == 1 && _m68000BusCycleTiming is not null &&
-                (size == M68kOperandSize.Long
-                    ? !_useM68020BriefIndexedAddressing && sourceMode >= 2 && !(sourceMode == 7 && sourceRegister == 4)
-                    : size == M68kOperandSize.Word && !UsesFormatWordExceptionFrames &&
-                        (sourceMode is 5 or 6 || (sourceMode == 7 && sourceRegister == 2)));
+                sourceMode >= 2 && !(sourceMode == 7 && sourceRegister == 4) &&
+                (size == M68kOperandSize.Long ? !_useM68020BriefIndexedAddressing : !UsesFormatWordExceptionFrames);
 
         private void CompleteM68000MovePrefetchAfterAbsoluteLongWrite(bool sampleIplAfterWriteback)
         {
