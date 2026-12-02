@@ -11153,6 +11153,8 @@ namespace Copper68k
                 State.SetNegativeZeroLong(State.D[reg]);
                 State.SetFlag(M68kCpuState.Overflow, false);
                 State.SetFlag(M68kCpuState.Carry, false);
+                if (!UsesFormatWordExceptionFrames)
+                    SampleM68000IplAtQueuedOpcode();
                 AddInstructionCycles(4);
                 return true;
             }
@@ -11183,6 +11185,8 @@ namespace Copper68k
                 State.SetNegativeZero(value, M68kOperandSize.Word);
                 State.SetFlag(M68kCpuState.Overflow, false);
                 State.SetFlag(M68kCpuState.Carry, false);
+                if (!UsesFormatWordExceptionFrames)
+                    SampleM68000IplAtQueuedOpcode();
                 AddInstructionCycles(4);
                 return true;
             }
@@ -11195,6 +11199,8 @@ namespace Copper68k
                 State.SetNegativeZeroLong(value);
                 State.SetFlag(M68kCpuState.Overflow, false);
                 State.SetFlag(M68kCpuState.Carry, false);
+                if (!UsesFormatWordExceptionFrames)
+                    SampleM68000IplAtQueuedOpcode();
                 AddInstructionCycles(4);
                 return true;
             }
@@ -15024,10 +15030,8 @@ namespace Copper68k
                 return;
             }
 
-            // Register-immediate microcode selects the following opcode and
-            // polls IPL before the final IRC refill. Preserve the selected
-            // word's physical identity so deferred replay cannot move the
-            // sample to that later tail transfer.
+            // Some instructions poll IPL when they select the queued opcode.
+            // Preserve that word's physical identity across deferred replay.
             _instructionInterruptSample = new M68000InterruptSample(
                 _prefetchCompletedCycle0,
                 _prefetchTimingToken0);
