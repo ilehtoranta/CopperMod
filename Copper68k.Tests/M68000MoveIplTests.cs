@@ -283,6 +283,59 @@ public sealed class M68000MoveIplTests
         Assert.True(recognition.HasRecognizedInterrupt(3, lowWrite.Cycle, 0));
     }
 
+    [Theory]
+    [InlineData(0, 0x156B)]
+    [InlineData(1, 0x156B)]
+    [InlineData(2, 0x156B)]
+    [InlineData(0, 0x356B)]
+    [InlineData(1, 0x356B)]
+    [InlineData(2, 0x356B)]
+    [InlineData(0, 0x1540)]
+    [InlineData(1, 0x3540)]
+    [InlineData(1, 0x157C)]
+    public void ShortMoveToDisplacementSamplesBeforeTheWaitedWrite(int dispatch, ushort opcode)
+    {
+        var byteMove = (opcode >> 12) == 1;
+        var registerSource = (opcode & 0x3F) == 0;
+        var immediateSource = (opcode & 0x3F) == 0x3C;
+        var displacement = byteMove ? (ushort)5 : (ushort)4;
+        var destination = 0x2000u + displacement;
+        var successor = registerSource ? 0x1008u : 0x100Au;
+        var bus = new WaitedWriteBus { WaitedAddress = destination };
+        bus.Words[0x1000] = 0x6002; // Taken branch fills the opcode queue.
+        bus.Words[0x1004] = opcode;
+        bus.Words[0x1006] = registerSource ? displacement : immediateSource ? (ushort)0x55 : (ushort)2;
+        if (!registerSource)
+            bus.Words[0x1008] = displacement;
+        bus.Words[successor] = 0x4E71;
+        bus.Words[successor + 2] = 0x4E71;
+        bus.Words[successor + 4] = 0x4E71;
+        bus.Words[0x2102] = 0x0055;
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[2] = 0x2000;
+        cpu.State.A[3] = 0x2100;
+        cpu.State.D[0] = 0x55;
+        cpu.State.StatusRegister = M68kCpuState.Supervisor;
+        cpu.ExecuteInstruction();
+        bus.Accesses.Clear();
+
+        cpu.ExecuteInstruction();
+
+        var fetch = Assert.Single(bus.Accesses, access => access.Address == successor);
+        var write = Assert.Single(bus.Accesses, access => access.Address == destination);
+        var pinChange = fetch.Cycle + 1;
+        Assert.True(pinChange < write.Cycle);
+        Assert.Equal((ushort)0x55, bus.Words[destination]);
+        var recognition = (IM68000InterruptRecognition)cpu;
+        Assert.Equal(fetch.Cycle, recognition.LastInterruptSampleCycle);
+        Assert.False(recognition.HasRecognizedInterrupt(1, pinChange, 0));
+
+        cpu.ExecuteInstruction();
+
+        Assert.True(recognition.HasRecognizedInterrupt(1, pinChange, 0));
+    }
+
     private sealed class WaitedWriteBus : IM68kBus, IM68000BusCycleTiming
     {
         internal Dictionary<uint, ushort> Words { get; } = [];
@@ -310,7 +363,7 @@ public sealed class M68000MoveIplTests
         }
 
         public byte ReadByte(uint address, ref long cycle, M68kBusAccessKind kind)
-            => throw new InvalidOperationException("Unexpected byte read.");
+            => (byte)ReadWord(address, ref cycle, kind);
 
         public uint ReadLong(uint address, ref long cycle, M68kBusAccessKind kind)
             => ((uint)ReadWord(address, ref cycle, kind) << 16) | ReadWord(address + 2, ref cycle, kind);

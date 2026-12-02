@@ -14930,9 +14930,9 @@ namespace Copper68k
             M68kOperandSize size, int sourceMode, int sourceRegister, int destinationMode, uint destinationAddress)
         {
             // The 68000 polls after the successor opcode fetch and alignment check.
-            if (size == M68kOperandSize.Word && destinationMode == 5 &&
-                (sourceMode == 6 || (sourceMode == 7 && sourceRegister == 4)) &&
-                (destinationAddress & 1) == 0 && !UsesFormatWordExceptionFrames)
+            if (destinationMode == 5 && !UsesFormatWordExceptionFrames &&
+                (size == M68kOperandSize.Byte ||
+                    (size == M68kOperandSize.Word && (destinationAddress & 1) == 0)))
             {
                 SampleM68000IplAtCurrentBusPhase(immediate: true);
             }
