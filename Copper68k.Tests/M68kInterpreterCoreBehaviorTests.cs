@@ -844,6 +844,52 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(0x4021)] // NEGX.B -(A1)
+	[InlineData(0x4061)] // NEGX.W -(A1)
+	[InlineData(0x4221)] // CLR.B -(A1)
+	[InlineData(0x4261)] // CLR.W -(A1)
+	[InlineData(0x4421)] // NEG.B -(A1)
+	[InlineData(0x4461)] // NEG.W -(A1)
+	[InlineData(0x4621)] // NOT.B -(A1)
+	[InlineData(0x4661)] // NOT.W -(A1)
+	[InlineData(0x4A21)] // TST.B -(A1)
+	[InlineData(0x4A61)] // TST.W -(A1)
+	public void ShortPredecrementUnarySpendsAddressTimeBeforeRead(ushort opcode)
+	{
+		var size = (opcode & 0x40) == 0 ? M68kOperandSize.Byte : M68kOperandSize.Word;
+		var target = 0x2200u - (uint)size;
+		var writesOperand = (opcode & 0xFF00) != 0x4A00;
+		foreach (var dispatch in new[] { M68kOpcodePlanDispatch.Scalar, M68kOpcodePlanDispatch.KindTable, M68kOpcodePlanDispatch.PackedPlan })
+		{
+			var bus = new M68000CycleCountingBus();
+			Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0x4E71, 0x4E71));
+			Write(bus.Memory, 0x21FE, Words(0x1234));
+			using var cpu = CreateCycleParityCpu(bus, dispatch != M68kOpcodePlanDispatch.Scalar, dispatch);
+			cpu.State.A[1] = 0x2200;
+			cpu.ExecuteInstruction();
+			var previousFetch = bus.CpuBusPhases.Last(phase => phase.Address == 0x1006);
+			bus.CpuBusPhases.Clear();
+
+			var cycles = cpu.ExecuteInstruction();
+
+			var phases = bus.CpuBusPhases;
+			Assert.Equal(writesOperand ? new[] { target, 0x1008u, target } : new[] { target, 0x1008u },
+				phases.Select(phase => phase.Address));
+			Assert.Equal(M68kBusAccessKind.CpuDataRead, phases[0].AccessKind);
+			Assert.Equal(size, phases[0].Size);
+			Assert.Equal(previousFetch.RequestedCycle + 6, phases[0].RequestedCycle);
+			Assert.Equal(phases[0].RequestedCycle + 4, phases[1].RequestedCycle);
+			if (writesOperand)
+			{
+				Assert.True(phases[2].IsWrite);
+				Assert.Equal(phases[1].RequestedCycle + 4, phases[2].RequestedCycle);
+			}
+			Assert.Equal(target, cpu.State.A[1]);
+			Assert.Equal(writesOperand ? 14 : 10, cycles);
+		}
+	}
+
+	[Theory]
 	[InlineData(0)]
 	[InlineData(1)]
 	[InlineData(2)]
