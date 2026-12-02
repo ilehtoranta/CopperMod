@@ -14809,6 +14809,10 @@ namespace Copper68k
             var extensionWordCount = GetMoveSourcePrefetchCount(sourceMode, sourceRegister, size);
             if (extensionWordCount <= 0)
             {
+                // Register MOVEA polls IPL after selecting the next opcode and
+                // before refilling IRC. Keep the sample on the queued word.
+                if (destinationMode == 1 && sourceMode <= 1)
+                    SampleM68000IplAtQueuedOpcode();
                 return sampleIplBetweenWords;
             }
 

@@ -1016,6 +1016,38 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(0x2847, 0x1234ABCDu)] // MOVEA.L D7,A4
+	[InlineData(0x3847, 0xFFFFABCDu)] // MOVEA.W D7,A4
+	[InlineData(0x284B, 0x1234ABCDu)] // MOVEA.L A3,A4
+	[InlineData(0x384B, 0xFFFFABCDu)] // MOVEA.W A3,A4
+	public void RegisterMoveaSamplesIplBeforeRefillingTheQueue(ushort opcode, uint expected)
+	{
+		foreach (var dispatch in new[] { -1, 0, 1, 2 })
+		{
+			var bus = new M68000CycleCountingBus();
+			Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0x4E71, 0x4E71, 0x4E71));
+			using var cpu = CreateCycleParityCpu(bus, dispatch >= 0,
+				dispatch < 0 ? M68kOpcodePlanDispatch.KindTable : (M68kOpcodePlanDispatch)dispatch);
+			cpu.State.D[7] = cpu.State.A[3] = 0x1234ABCD;
+			cpu.ExecuteInstruction();
+			var queuedOpcode = bus.CpuBusPhases.Last(phase => phase.Address == 0x1006);
+			bus.CpuBusPhases.Clear();
+
+			cpu.ExecuteInstruction();
+
+			var recognition = (IM68000InterruptRecognition)cpu;
+			var refill = Assert.Single(bus.CpuBusPhases);
+			Assert.Equal(0x1008u, refill.Address);
+			Assert.Equal(queuedOpcode.CompletedCycle, recognition.LastInterruptSampleCycle);
+			Assert.Equal(expected, cpu.State.A[4]);
+			var pinChange = queuedOpcode.CompletedCycle - 2;
+			Assert.False(recognition.HasRecognizedInterrupt(1, pinChange, 0));
+			cpu.ExecuteInstruction();
+			Assert.True(recognition.HasRecognizedInterrupt(1, pinChange, 0));
+		}
+	}
+
+	[Theory]
 	[InlineData(-1, -2, true)]
 	[InlineData(0, -2, true)]
 	[InlineData(1, -2, true)]
