@@ -7544,8 +7544,9 @@ namespace Copper68k
             var timedPostincrement = IsM68000TimedPostincrementMove(size);
             var sampleIplBetweenWords = PrepareM68000LongMemoryOperand(3, sourceRegister, size);
             if (timedPostincrement)
-                SampleM68000IplAtCurrentBusPhase();
-            var value = ReadPostincrement(sourceRegister, size, sampleIplBetweenWords);
+                SampleM68000IplAtCurrentBusPhase(immediate: true);
+            var value = ReadPostincrement(sourceRegister, size, sampleIplBetweenWords,
+                sampleIplOnReadWait: timedPostincrement);
             WriteDataRegisterSized(destinationRegister, value, size);
             SetLogicFlags(value, size);
             if (timedPostincrement || sampleIplBetweenWords)
@@ -7601,29 +7602,29 @@ namespace Copper68k
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private uint ReadPostincrement(int register, M68kOperandSize size,
-            bool sampleIplBetweenWords = false, bool splitLongword = false)
+            bool sampleIplBetweenWords = false, bool splitLongword = false, bool sampleIplOnReadWait = false)
         {
             return size switch
             {
-                M68kOperandSize.Byte => ReadPostincrementByte(register),
-                M68kOperandSize.Word => ReadPostincrementWord(register),
+                M68kOperandSize.Byte => ReadPostincrementByte(register, sampleIplOnReadWait),
+                M68kOperandSize.Word => ReadPostincrementWord(register, sampleIplOnReadWait),
                 _ => ReadPostincrementLong(register, sampleIplBetweenWords, splitLongword)
             };
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private uint ReadPostincrementByte(int register)
+        private uint ReadPostincrementByte(int register, bool sampleIplOnReadWait = false)
         {
             var address = State.A[register];
             _dataAccessStackedProgramCounter = State.ProgramCounter;
             _dataReadFaultAccessKind = M68kBusAccessKind.CpuDataRead;
-            var value = ReadByte(address);
+            var value = ReadByte(address, sampleIplOnReadWait);
             SetAddressRegister(register, unchecked(address + AddressIncrement(register, M68kOperandSize.Byte)));
             return value;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private uint ReadPostincrementWord(int register)
+        private uint ReadPostincrementWord(int register, bool sampleIplOnReadWait = false)
         {
             var address = State.A[register];
             _dataAccessStackedProgramCounter = State.ProgramCounter;
@@ -7638,7 +7639,7 @@ namespace Copper68k
             }
 
             SetAddressRegister(register, unchecked(address + 2));
-            return ReadWord(address);
+            return ReadWord(address, sampleIplOnReadWait);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -9944,6 +9945,12 @@ namespace Copper68k
                 return true;
             }
 
+            if (srcMode == 3 && destMode == 0 && IsM68000TimedPostincrementMove(size))
+            {
+                ExecuteMovePostincrementToData(srcReg, destReg, size);
+                return true;
+            }
+
             SampleMoveImmediatePostincrementIpl(srcMode, srcReg, destMode, size);
             var moveWritesMemory = destMode != 1 && destMode != 0;
             var src = ResolveEaWithoutPrefetchTopUp(
@@ -9959,8 +9966,6 @@ namespace Copper68k
             var refillAfterAbsoluteLongWrite = M68000MoveRefillsAfterAbsoluteLongWrite(
                 srcMode, srcReg, destMode, destReg, size);
             var sampleIplBetweenWords = PrepareMoveSourceRead(srcMode, srcReg, destMode, size, src.Address);
-            if (srcMode == 3 && destMode == 0 && IsM68000TimedPostincrementMove(size))
-                SampleM68000IplAtCurrentBusPhase();
             var value = sampleIplBetweenWords
                 ? src.ReadLongWithIplSampleBetweenWords(immediateIpl: true)
                 : src.Read(splitLongword: destMode == 3 && IsTimedM68000LongMove(size));
@@ -15135,7 +15140,7 @@ namespace Copper68k
             => _useM68020BriefIndexedAddressing ? address : address & 0x00FF_FFFFu;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private byte ReadByte(uint address)
+        private byte ReadByte(uint address, bool sampleIplOnReadWait = false)
         {
             var busAddress = GetCpuBusAddress(address);
             var cycle = BeginCpuBusAccessCycle();
@@ -15148,6 +15153,8 @@ namespace Copper68k
                 isWrite: false,
                 requestedCycle,
                 cycle);
+            if (sampleIplOnReadWait)
+                SampleM68000IplOnReadWait(requestedCycle, cycle);
             RecordCpuBusPhase(
                 busAddress,
                 M68kOperandSize.Byte,
@@ -15159,7 +15166,7 @@ namespace Copper68k
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        protected ushort ReadWord(uint address)
+        protected ushort ReadWord(uint address, bool sampleIplOnReadWait = false)
         {
             if (!_useM68020BriefIndexedAddressing && (address & 1) != 0)
             {
@@ -15177,6 +15184,8 @@ namespace Copper68k
                 isWrite: false,
                 requestedCycle,
                 cycle);
+            if (sampleIplOnReadWait)
+                SampleM68000IplOnReadWait(requestedCycle, cycle);
             RecordCpuBusPhase(
                 busAddress,
                 M68kOperandSize.Word,
@@ -15185,6 +15194,22 @@ namespace Copper68k
                 M68kBusAccessKind.CpuDataRead,
                 isWrite: false);
             return value;
+        }
+
+        private void SampleM68000IplOnReadWait(long requestedCycle, long completedCycle)
+        {
+            var slot = _m68000BusCycleTiming!.M68000BusCycleStartDelay;
+            if (slot != 2 || _cpuBusCycle != completedCycle + slot ||
+                completedCycle - requestedCycle < 2 * slot)
+            {
+                return;
+            }
+
+            // The grant is one slot before data ready. A stretched
+            // operand-phase poll sees the pin at the last denied slot.
+            _instructionInterruptSample = new M68000InterruptSample(
+                completedCycle - 2 * slot, Immediate: true);
+            RegisterDeferredInterruptSamples();
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

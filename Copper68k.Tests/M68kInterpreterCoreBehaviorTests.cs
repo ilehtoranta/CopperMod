@@ -1343,7 +1343,10 @@ public sealed class M68kInterpreterCoreBehaviorTests
 				(0x100Eu, M68kBusAccessKind.CpuInstructionFetch)
 			},
 			bus.CpuBusPhases.Select(phase => (phase.Address, phase.AccessKind)));
-		Assert.Equal(bus.CpuBusPhases[1].CompletedCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+		var moveSample = !word && readDelay != 0
+			? bus.CpuBusPhases[2].CompletedCycle - 4
+			: bus.CpuBusPhases[1].CompletedCycle;
+		Assert.Equal(moveSample, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
 		Assert.Equal(0x12F6u, cpu.State.D[0]);
 		Assert.Equal(0x4Fu, cpu.State.D[2]);
 	}

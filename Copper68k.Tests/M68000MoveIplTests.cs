@@ -3,6 +3,47 @@ namespace Copper68k.Tests;
 public sealed class M68000MoveIplTests
 {
     [Theory]
+    [InlineData(0, 0x1019, 0, 0)]
+    [InlineData(1, 0x1019, 0, 0)]
+    [InlineData(2, 0x1019, 0, 0)]
+    [InlineData(0, 0x1019, 8, 0)]
+    [InlineData(1, 0x1019, 8, 0)]
+    [InlineData(2, 0x1019, 8, 0)]
+    [InlineData(0, 0x3019, 8, 0)]
+    [InlineData(1, 0x3019, 8, 0)]
+    [InlineData(2, 0x3019, 8, 0)]
+    [InlineData(0, 0x1019, 8, 1)]
+    [InlineData(1, 0x1019, 8, 1)]
+    [InlineData(2, 0x1019, 8, 1)]
+    public void PostincrementMovePollsAtTheLastDeniedOperandSlot(
+        int dispatch, ushort opcode, int wait, int pinDelay)
+    {
+        var bus = new WaitedWriteBus { DataReadWait = wait };
+        bus.Words[0x1000] = 0x6002;
+        bus.Words[0x1004] = opcode;
+        bus.Words[0x1006] = 0x4E71;
+        bus.Words[0x1008] = 0x4E71;
+        bus.Words[0x2000] = 0x002A;
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[1] = 0x2000;
+        cpu.State.StatusRegister = 0x2000;
+        cpu.ExecuteInstruction();
+        var previousReady = bus.Accesses[^1].Cycle;
+        bus.Accesses.Clear();
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(new uint[] { 0x2000, 0x1008 }, bus.Accesses.Select(access => access.Address));
+        Assert.Equal(0x2Au, cpu.State.D[0]);
+        Assert.Equal(opcode == 0x1019 ? 0x2001u : 0x2002u, cpu.State.A[1]);
+        var expectedSample = wait == 0 ? previousReady : bus.Accesses[0].Cycle - 4;
+        var recognition = (IM68000InterruptRecognition)cpu;
+        Assert.Equal(expectedSample, recognition.LastInterruptSampleCycle);
+        Assert.Equal(pinDelay == 0, recognition.HasRecognizedInterrupt(3, expectedSample + pinDelay, 0));
+    }
+
+    [Theory]
     [InlineData(0, 0x2000, 0)]
     [InlineData(0, 0x2000, 2)]
     [InlineData(0, 0x2002, 2)]
@@ -342,6 +383,7 @@ public sealed class M68000MoveIplTests
         internal List<(uint Address, long Cycle)> Accesses { get; } = [];
         internal uint? WaitedAddress { get; init; }
         internal int WriteWait { get; init; } = 12;
+        internal int DataReadWait { get; init; }
         internal bool PublishInstructionFetchEarly { get; init; }
         internal ushort WrittenValue { get; private set; }
         public int M68000BusCycleStartDelay => 2;
@@ -358,6 +400,8 @@ public sealed class M68000MoveIplTests
         {
             if (!PublishesEarly(kind))
                 cycle += 2;
+            if (kind == M68kBusAccessKind.CpuDataRead)
+                cycle += DataReadWait;
             Accesses.Add((address, cycle));
             return Words.GetValueOrDefault(address);
         }
