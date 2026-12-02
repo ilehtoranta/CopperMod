@@ -7100,7 +7100,7 @@ namespace Copper68k
                 return;
             }
 
-            AddInstructionCycles(12);
+            CompleteTrueDbccFallthrough();
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -8460,7 +8460,7 @@ namespace Copper68k
                 return;
             }
 
-            AddInstructionCycles(12);
+            CompleteTrueDbccFallthrough();
         }
 
         private PlannedRetireMode ExecutePackedQuickRegister(in M68kPackedOpcodePlan plan)
@@ -11399,7 +11399,7 @@ namespace Copper68k
                 }
                 else
                 {
-                    AddInstructionCycles(12);
+                    CompleteTrueDbccFallthrough();
                 }
 
                 return true;
@@ -13914,6 +13914,19 @@ namespace Copper68k
                 targetExtensionReadyCycle);
 			_skipRetirePrefetchTopUp = true;
 		}
+
+        private void CompleteTrueDbccFallthrough()
+        {
+            AddInstructionCycles(12);
+            if (!UsesFormatWordExceptionFrames && _m68000BusCycleTiming is not null)
+            {
+                // DBcc polls IPL between its two fall-through fetches. A
+                // waited first fetch must not defer the second to its successor.
+                CommitRequiredSequentialFinalPrefetch(
+                    sampleIplBeforeFetch: true,
+                    requireTransferRetirementEdge: true);
+            }
+        }
 
 		private void CompleteExpiredDbccRefill(uint abandonedTarget, uint stackedProgramCounter)
         {

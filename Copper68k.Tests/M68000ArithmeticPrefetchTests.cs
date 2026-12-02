@@ -292,6 +292,47 @@ public sealed class M68000ArithmeticPrefetchTests
     }
 
     [Theory]
+    [InlineData(0, 0x1008)]
+    [InlineData(1, 0x1008)]
+    [InlineData(2, 0x1008)]
+    [InlineData(0, 0x100A)]
+    [InlineData(1, 0x100A)]
+    [InlineData(2, 0x100A)]
+    public void TrueDbccCompletesBothFallthroughReadsWhenPrefetchWaits(int dispatch, uint waitedAddress)
+    {
+        var bus = new WaitedFetchBus(waitedAddress)
+        {
+            Words =
+            {
+                [0x1000] = 0x6002, // Fill the opcode queue with a taken BRA.
+                [0x1004] = 0x5AC9, // DBPL D1. The condition is true.
+                [0x1006] = 0x0003,
+                [0x1008] = 0x6B02, // The following BMI must also fall through.
+                [0x100A] = 0x4E71,
+                [0x100C] = 0x4E71
+            }
+        };
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.StatusRegister = M68kCpuState.Supervisor;
+        cpu.State.D[1] = 2;
+        cpu.ExecuteInstruction();
+        var start = bus.Fetches.Count;
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(0x1008u, cpu.State.ProgramCounter);
+        Assert.Equal(2u, cpu.State.D[1]);
+        var reads = bus.Fetches.Skip(start).ToArray();
+        Assert.Equal(new uint[] { 0x1008, 0x100A }, reads.Select(read => read.Address));
+        Assert.Equal(reads[0].ReadyCycle + bus.M68000BusCycleStartDelay, reads[1].RequestedCycle);
+        Assert.Equal(reads[0].ReadyCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+        Assert.Equal(reads[1].ReadyCycle, cpu.State.Cycles);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x100Au, cpu.State.ProgramCounter);
+    }
+
+    [Theory]
     [InlineData(0xC3F1, 0x3000, 4, 66)]
     [InlineData(0xC2F1, 0x3000, 4, 50)]
     [InlineData(0xC3FB, 0x3800, 4, 66)]
