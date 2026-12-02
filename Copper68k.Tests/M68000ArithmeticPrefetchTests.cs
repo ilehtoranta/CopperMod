@@ -291,10 +291,70 @@ public sealed class M68000ArithmeticPrefetchTests
         Assert.Equal(0x10, cpu.State.StatusRegister & 0x1F);
     }
 
+    [Theory]
+    [InlineData(0xC3F1, 0x3000, 4, 66)]
+    [InlineData(0xC2F1, 0x3000, 4, 50)]
+    [InlineData(0xC3FB, 0x3800, 4, 66)]
+    [InlineData(0xC2FB, 0x3800, 4, 50)]
+    [InlineData(0xC3E1, 0x4E71, 4, 66)]
+    [InlineData(0xC2E1, 0x4E71, 4, 50)]
+    [InlineData(0xC3E9, 0, 2, 66)]
+    [InlineData(0xC2E9, 0, 2, 50)]
+    public void WordMultiplyPlacesEffectiveAddressClocksBeforeTheFirstTransfer(
+        ushort opcode, ushort extension, int firstTransferDelay, int internalTail)
+    {
+        const uint operandAddress = 0x2000;
+        var predecrement = extension == 0x4E71;
+        var pcIndexed = extension == 0x3800;
+        var bus = new WaitedFetchBus(operandAddress, waitedDataRead: true)
+        {
+            Words =
+            {
+                [0x1000] = 0x6002,
+                [0x1004] = opcode,
+                [0x1006] = extension,
+                [0x1008] = 0x4E71,
+                [0x100A] = 0x4E71,
+                [operandAddress] = 0x5555
+            }
+        };
+        using var cpu = new M68kInterpreter(bus);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[1] = predecrement ? operandAddress + 2 : operandAddress;
+        cpu.State.D[1] = 3;
+        cpu.State.D[3] = pcIndexed ? operandAddress - 0x1006 : 0;
+        cpu.ExecuteInstruction();
+        var queuedWordReady = bus.Fetches[^1].ReadyCycle;
+
+        cpu.ExecuteInstruction();
+
+        var operandRequest = Assert.IsType<long>(bus.OperandRequestedCycle);
+        var operandReady = Assert.IsType<long>(bus.OperandReadyCycle);
+        var refill = bus.Fetches[^1];
+        if (predecrement)
+        {
+            Assert.Equal(queuedWordReady + firstTransferDelay, operandRequest);
+            Assert.Equal(0x1008u, refill.Address);
+            Assert.Equal(operandAddress, cpu.State.A[1]);
+        }
+        else
+        {
+            var successor = bus.Fetches[^2];
+            Assert.Equal(0x1008u, successor.Address);
+            Assert.Equal(queuedWordReady + firstTransferDelay, successor.RequestedCycle);
+            Assert.Equal(successor.ReadyCycle + bus.M68000BusCycleStartDelay, operandRequest);
+            Assert.Equal(0x100Au, refill.Address);
+        }
+        Assert.Equal(operandReady + bus.M68000BusCycleStartDelay, refill.RequestedCycle);
+        Assert.Equal(refill.ReadyCycle + internalTail, cpu.State.Cycles);
+        Assert.Equal(0xFFFFu, cpu.State.D[1]);
+    }
+
     private sealed class WaitedFetchBus(uint finalAddress, bool waitedDataRead = false) : IM68kBus, IM68000BusCycleTiming
     {
         internal Dictionary<uint, ushort> Words { get; } = [];
         internal List<(uint Address, long RequestedCycle, long ReadyCycle)> Fetches { get; } = [];
+        internal long? OperandRequestedCycle { get; private set; }
         internal long? OperandReadyCycle { get; private set; }
         public int M68000BusCycleStartDelay => 2;
         public bool RequiresExactM68000PipelineFallback => true;
@@ -308,6 +368,7 @@ public sealed class M68000ArithmeticPrefetchTests
             if (waitedDataRead && address == finalAddress)
             {
                 Assert.Equal(M68kBusAccessKind.CpuDataRead, kind);
+                OperandRequestedCycle = cycle;
                 cycle += 20;
                 OperandReadyCycle = cycle;
                 return Words[address];

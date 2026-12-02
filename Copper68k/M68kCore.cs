@@ -12192,7 +12192,7 @@ namespace Copper68k
                 return true;
             }
 
-            if (line == 0xC && opmode == 3)
+            if (line == 0xC && opmode is 3 or 7)
             {
                 if (!IsDataReadableEffectiveAddress(mode, eaReg))
                 {
@@ -12200,8 +12200,15 @@ namespace Copper68k
                     return true;
                 }
 
-                var timedDisplacement = mode == 5 && _m68000BusCycleTiming is not null &&
-                    !UsesFormatWordExceptionFrames;
+                var signed = opmode == 7;
+                var timedM68000 = _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
+                if (timedM68000 && (mode is 4 or 6 || (mode == 7 && eaReg == 3)))
+                {
+                    // The two EA clocks precede the indexed refill or predecrement read.
+                    AddPendingInternalCycles(2);
+                }
+
+                var timedDisplacement = !signed && mode == 5 && timedM68000;
                 var sourceEa = timedDisplacement
                     ? ResolveEaWithoutPrefetchTopUp(mode, eaReg, M68kOperandSize.Word)
                     : ResolveEa(mode, eaReg, M68kOperandSize.Word, completeWordPostIncrementBeforeRead: true);
@@ -12216,39 +12223,14 @@ namespace Copper68k
                     AddInstructionCyclesFromBase(_instructionCycleFloor, 4);
                 }
 
-                var source = sourceEa.Read();
-                State.D[reg] = (uint)((ushort)State.D[reg] * (ushort)source);
+                var source = (ushort)sourceEa.Read();
+                State.D[reg] = (uint)(signed
+                    ? (short)State.D[reg] * (short)source
+                    : (ushort)State.D[reg] * source);
                 State.SetNegativeZeroLong(State.D[reg]);
                 State.SetFlag(M68kCpuState.Overflow, false);
                 State.SetFlag(M68kCpuState.Carry, false);
-                CompleteMultiply(sourceEa.EaCycles, (ushort)source, signed: false);
-                return true;
-            }
-
-            if (line == 0xC && opmode == 7)
-            {
-                if (!IsDataReadableEffectiveAddress(mode, eaReg))
-                {
-                    RaiseException(4, State.LastInstructionProgramCounter, 34);
-                    return true;
-                }
-
-                var sourceEa = ResolveEa(
-                    mode,
-                    eaReg,
-                    M68kOperandSize.Word,
-                    completeWordPostIncrementBeforeRead: true);
-                if (!sourceEa.IsRegister)
-                {
-                    AddInstructionCyclesFromBase(_instructionCycleFloor, 4);
-                }
-
-                var source = unchecked((short)sourceEa.Read());
-                State.D[reg] = (uint)(unchecked((short)State.D[reg]) * source);
-                State.SetNegativeZeroLong(State.D[reg]);
-                State.SetFlag(M68kCpuState.Overflow, false);
-                State.SetFlag(M68kCpuState.Carry, false);
-                CompleteMultiply(sourceEa.EaCycles, (ushort)source, signed: true);
+                CompleteMultiply(sourceEa.EaCycles, source, signed);
                 return true;
             }
 
