@@ -6025,6 +6025,52 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		Assert.Equal(0x1000u, ReadBigEndianUInt32(bus.Memory, 0x2FFC, "saved program counter"));
 	}
 	[Fact]
+	public void StopDoesNotRefillTheFallthroughQueue()
+	{
+		foreach (var dispatch in new[] { -1, 0, 1, 2 })
+		{
+			var bus = new M68000CycleCountingBus();
+			Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, 0x4E72, 0x2000, 0x4E71, 0x4E71));
+			using var cpu = CreateCycleParityCpu(bus, dispatch >= 0,
+				dispatch < 0 ? M68kOpcodePlanDispatch.KindTable : (M68kOpcodePlanDispatch)dispatch);
+			cpu.ExecuteInstruction();
+			Assert.Contains(bus.CpuBusPhases, phase => phase.Address == 0x1006);
+			bus.CpuBusPhases.Clear();
+
+			cpu.ExecuteInstruction();
+
+			Assert.True(cpu.State.Stopped);
+			Assert.Equal(0x1008u, cpu.State.ProgramCounter);
+			Assert.Empty(bus.CpuBusPhases);
+		}
+	}
+	[Theory]
+	[InlineData(0, 4)]
+	[InlineData(2, 6)]
+	public void StoppedCpuSamplesIplBeforeCompletingThePollingInterval(int phase, int sampleDelay)
+	{
+		var bus = new M68000CycleCountingBus();
+		Write(bus.Memory, 0x1000, Words(0x4E72, 0x2000, 0x4E71));
+		Write(bus.Memory, 0x64, Words(0x0000, 0x2000));
+		using var cpu = CreateCycleParityCpu(bus, enableOpcodePlan: false);
+		cpu.ExecuteInstruction();
+		var recognition = (IM68000InterruptRecognition)cpu;
+		var stopCycle = cpu.State.Cycles;
+		var pinChange = stopCycle + 16 + phase;
+		var pollCycle = pinChange + sampleDelay;
+
+		Assert.True(recognition.HasRecognizedInterrupt(1, stopCycle - 8, 0));
+		cpu.State.Cycles = pollCycle - 1;
+		Assert.False(recognition.HasRecognizedInterrupt(1, pinChange, 0));
+		cpu.State.Cycles = pollCycle;
+		Assert.False(recognition.HasRecognizedInterrupt(1, pinChange, 1));
+		Assert.True(recognition.HasRecognizedInterrupt(1, pinChange, 0));
+		bus.CpuBusPhases.Clear();
+		cpu.RequestInterrupt(1, 0x64);
+		Assert.Equal(0x2000u, cpu.State.ProgramCounter);
+		Assert.Equal(pollCycle + 10, bus.CpuBusPhases.First(transfer => transfer.Address == 0x7FFE).RequestedCycle);
+	}
+	[Fact]
 	public void TimedWritesReachBusInProgramOrder()
 	{
 		var bus = new TestBus();

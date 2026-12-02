@@ -2376,6 +2376,7 @@ namespace Copper68k
         private ulong _instructionEntryTimingToken1;
         private M68000InterruptSample _instructionInterruptSample;
         private M68000InterruptSample _lastInterruptSample;
+        private int _stoppedInterruptResumeCycles;
         private ulong _cpuBusReadyTimingToken;
         private bool _hasRegisteredDeferredInterruptSamples;
         private long _instructionInterruptSampleCycle
@@ -9633,6 +9634,7 @@ namespace Copper68k
             ResetPrefetchPipeline();
             State.Halted = false;
             State.Stopped = false;
+            _stoppedInterruptResumeCycles = 0;
             State.LastOpcode = 0;
             State.LastInstructionProgramCounter = 0;
             State.RecordException(-1, 0, 0);
@@ -9661,7 +9663,32 @@ namespace Copper68k
         {
             if (State.Stopped)
             {
-                return pinLevel > (interruptMask & 7);
+                _stoppedInterruptResumeCycles = 0;
+                if (pinLevel <= (interruptMask & 7))
+                {
+                    return false;
+                }
+
+                if (_useM68020BriefIndexedAddressing || State.LastOpcode != 0x4E72)
+                {
+                    return true;
+                }
+
+                // STOP polls on the four-clock phase established by the
+                // instruction. Finish the sampling interval before entry.
+                const int pollClocks = 4;
+                var firstPoll = _cpuRetireBusCycle - pollClocks;
+                var ready = Math.Max(firstPoll, pinChangeCycle + pollClocks);
+                var poll = firstPoll + ((ready - firstPoll + pollClocks - 1) & ~(pollClocks - 1L));
+                if (State.Cycles < poll)
+                {
+                    return false;
+                }
+
+                // The retired STOP already paid for its first poll. A later
+                // poll captures the interrupt before its final four clocks.
+                _stoppedInterruptResumeCycles = poll == firstPoll ? 0 : pollClocks;
+                return true;
             }
 
             if (_lastInterruptSampleCycle == long.MinValue)
@@ -9706,6 +9733,8 @@ namespace Copper68k
 
             try
             {
+                var resumeCycles = State.Stopped ? _stoppedInterruptResumeCycles : 0;
+                _stoppedInterruptResumeCycles = 0;
                 State.Stopped = false;
                 // Recognition has already enforced the MC68000 IPL setup window
                 // against the instruction's late poll. Exception entry begins at
@@ -9727,7 +9756,7 @@ namespace Copper68k
                         _exceptionEntryNotBeforeCycle,
                         _prefetchCompletedCycle0);
                 var interruptStartCycle = Math.Max(
-                    State.Cycles + _interruptEntryBranchTailAdjustmentCycles,
+                    State.Cycles + resumeCycles + _interruptEntryBranchTailAdjustmentCycles,
                     interruptFenceCycle);
                 _interruptEntryBranchTailAdjustmentCycles = 0;
                 _deferredCpuInstructionTiming?.FlushDeferredCpuInstructionTiming(ref interruptStartCycle);
@@ -10827,8 +10856,14 @@ namespace Copper68k
                         return true;
                     }
 
+                    // The 68000 and 68010 stop after the status word and leave
+                    // the successor fetch to the eventual exception return.
+                    _consumeWithoutPrefetch = !_useM68020BriefIndexedAddressing;
                     State.StatusRegister = FetchWord();
+                    _skipRetirePrefetchTopUp = _consumeWithoutPrefetch;
+                    _consumeWithoutPrefetch = false;
                     FlushDeferredCpuTimingBoundary();
+                    _stoppedInterruptResumeCycles = 0;
                     State.Stopped = true;
                     AddInstructionCycles(4);
                     return true;
