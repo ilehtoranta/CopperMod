@@ -9,9 +9,9 @@
     <Title>Copper68k</Title>
     <Authors>Ilkka Lehtoranta</Authors>
     <Description>Reusable Motorola 68000-family CPU emulation core with cycle-aware interpreter backends and an opt-in MC68040 JIT.</Description>
-    <Version>1.5.24</Version>
-    <PackageVersion>1.5.24</PackageVersion>
-    <PackageReleaseNotes>Compile MMU-guarded MC68040 Fast RAM loops on the existing JIT workers. Keep the emulator running when the compile queue is busy, with interpreter parity across FPU and division loop cutoffs. Correct EC020 TST operand timing and MC68000 absolute-long JMP prefetch timing.</PackageReleaseNotes>
+    <Version>1.5.25-dev.movem-indirect-refill.1</Version>
+    <PackageVersion>1.5.25-dev.movem-indirect-refill.1</PackageVersion>
+    <PackageReleaseNotes>Development build: complete the MC68000 MOVEM.L registers,(An) final instruction prefetch after waited stores, before the next instruction begins. Not a published release.</PackageReleaseNotes>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ilehtoranta/CopperMod</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ilehtoranta/CopperMod.git</RepositoryUrl>

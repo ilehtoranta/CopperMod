@@ -1,5 +1,37 @@
 # Copper68k
 
+## Development 1.5.25-dev.movem-indirect-refill.1
+
+This unpublished development version completes the MC68000
+`MOVEM.L registers,(An)` final instruction fetch after the register stores,
+including when a store's DTACK wait exceeds the nominal instruction floor.
+Previously that fetch could be left pending at instruction return. A following
+MOVEM with a displacement then entered with a cold instruction queue and fetched
+one successor word ahead of its operand reads. This is a shared CPU correction;
+no Amiga DMA priority or title-specific behaviour is changed.
+
+The ordering follows Jorge Cwik's [MOVEM prefetch description](https://pasti.fxatari.com/68kdocs/68kPrefetch.html)
+and the aligned WinUAE CE000 bus trace from Planet Rocklobster. The regression
+covers all three interpreter dispatch paths, empty/single/seven-register masks,
+and ordinary/waited stores. Six waited cases fail before the correction; all
+fifteen pass afterward. These are execution-order checks, not a physical CPU
+timing measurement. The development package is for local qualification and is
+not authorized for publication by this change.
+
+In the consumer's bounded unmodified replay, the correction makes all 181
+post-blit-start CPU transfers through the affected fractal store agree in order
+with the reference. The `$0450D6` CPU/blitter collision still occurs at the same
+native clocks, so this correction alone does not resolve that picture residual.
+It is not a basis for changing the consumer's published package pin or golden
+images.
+
+Qualification isolates this correction on published 1.5.24 source
+`98a8924514706bb03398b59f34256ce4b066d9ab`. The focused CPU suite passes
+1,055 tests with two optional skips; the .NET 10 consumer solution builds
+without warnings and its engine diagnostics pass 1,737 tests with seven
+optional skips. The full CPU suite was stopped during unrelated MC68040 fault
+matrices and is not counted as a complete pass.
+
 ## Development 1.5.5-nitro.1
 
 This unpublished development version samples MC68000 memory BTST interrupt
