@@ -21,6 +21,14 @@ owner profile, not an email address or credential; no GitHub secret is needed.
 
 ## Approved releases
 
+Revision `1.5.27` was authorized on 2026-12-04. It promotes the qualified
+MC68000 indexed-destination `MOVE.W` calculation-phase correction from
+`883ecad`, retaining the 1.5.26 MOVEM fix. Publish the explicit
+`copper68k-v1.5.27` tag after the release-source review. The CPU, accepted
+synthetic coverage, AHX and package-content gates remain required. Do not
+publish the earlier development package or replace an existing version/tag.
+The remaining small Planet Rocklobster raster differences remain separate.
+
 Revision `1.5.26` was authorized on 2026-12-04. It adds the qualified MC68000
 indirect MOVEM final-prefetch correction on top of current main's 1.5.25
 maintenance release. Publish with the explicit `copper68k-v1.5.26` tag.

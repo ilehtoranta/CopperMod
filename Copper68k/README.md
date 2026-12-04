@@ -1,6 +1,6 @@
 # Copper68k
 
-## Development 1.5.27-dev.indexed-word.1
+## Mainline release 1.5.27
 
 MC68000 `MOVE.W` now spends the indexed destination's two calculation clocks
 after the source read completes and before the destination extension refill.
@@ -14,7 +14,15 @@ and Planet Rocklobster bus history independently locate the destination clocks
 between the source data read and next fetch. Regression cases cover five memory
 source addressing modes, all three dispatch paths, and ordinary/waited reads.
 This is implementation evidence, not physical CPU timing qualification.
-This development revision is not published.
+The 30 focused regressions and full CPU suite pass (7,226 passes, 109 optional
+skips). The unmodified Planet Rocklobster replay completes 30,000 fields;
+both reported polygon images match the reference, with 370/381 dense polygon
+images exact. Eleven small raster differences remain. No physical CPU timing
+qualification is claimed. This revision retains the 1.5.26 MOVEM correction.
+
+Publication was authorized on 2026-12-04. The trusted-publishing workflow retains
+the full CPU, accepted synthetic coverage, AHX consumer and package-content gates.
+Existing published versions remain unchanged.
 
 ## Mainline release 1.5.26
 
