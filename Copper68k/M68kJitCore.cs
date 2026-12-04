@@ -1038,6 +1038,9 @@ namespace Copper68k
             _counters.CompiledTraces, _counters.DirectIlInstructions + _counters.HelperIlInstructions,
             _counters.FallbackInstructions, _counters.Invalidations);
 
+        private bool UsesM68040TranslationDispatch =>
+            _cpuModel == M68kJitCpuModel.M68040 && !State.M68040Mmu.DirectIdentityAccessEnabled;
+
         public int ExecuteInstructions(int maxInstructions, long? targetCycle, IM68kInstructionBoundary boundary)
         {
             ArgumentNullException.ThrowIfNull(boundary);
@@ -1065,12 +1068,13 @@ namespace Copper68k
                     continue;
                 }
 
+                var translationDispatch = UsesM68040TranslationDispatch;
                 int traced;
                 try
                 {
                     // Only the Fast RAM loop tier can prove that every access
                     // in the slice is already covered by an identity ATC entry.
-                    traced = _cpuModel == M68kJitCpuModel.M68040 && !State.M68040Mmu.DirectIdentityAccessEnabled
+                    traced = translationDispatch
                         ? TryExecuteMappedFastRamLoop(maxInstructions - instructions, targetCycle, boundary)
                         : TryExecuteTrace(maxInstructions - instructions, targetCycle, boundary);
                 }
@@ -1091,7 +1095,7 @@ namespace Copper68k
                     continue;
                 }
 
-                if (!ExecuteFallbackInstruction(boundary))
+                if (!ExecuteFallbackInstruction(boundary, translationDispatch))
                 {
                     break;
                 }
@@ -2550,7 +2554,7 @@ namespace Copper68k
             return executed;
         }
 
-        private bool ExecuteFallbackInstruction(IM68kInstructionBoundary boundary)
+        private bool ExecuteFallbackInstruction(IM68kInstructionBoundary boundary, bool translationDispatch)
         {
             if (!boundary.BeforeInstruction())
             {
@@ -2600,7 +2604,9 @@ namespace Copper68k
             _classicCompiledBusSynchronized = false;
             boundary.AfterInstruction(previousCycle, State.Cycles);
             _counters.FallbackInstructions++;
-            RecordFallbackAttribution(root, opcodeAvailable, opcode);
+            if (FallbackAttributionEnabled)
+                RecordFallbackAttribution(root, opcodeAvailable, opcode,
+                    translationDispatch ? M68kJitFallbackReason.M68040Translation : null);
             if (opcodeAvailable && _cpuModel == M68kJitCpuModel.M68040)
             {
                 RecordM68040FpuFallback(opcode);
@@ -3376,7 +3382,9 @@ namespace Copper68k
 
         private void ObserveHotRoot(uint pc)
         {
-            if (_amigaBus == null ||
+            // General traces cannot dispatch in this translation context.
+            // Mapped Fast RAM loop promotion observes its own backedges.
+            if (UsesM68040TranslationDispatch || _amigaBus == null ||
                 !CanUseJitForCacheState(pc) ||
                 _traces.ContainsKey(pc) ||
                 !IsJitEligibleInstructionAddress(pc))
@@ -10433,6 +10441,7 @@ namespace Copper68k
                 M68kJitFallbackReason.V2OnlyNoBatch => "v2-only-no-batch",
                 M68kJitFallbackReason.ClassicSideExit => "classic-side-exit",
                 M68kJitFallbackReason.ExactM68000Pipeline => "exact-68000-pipeline",
+                M68kJitFallbackReason.M68040Translation => "040-translation",
                 M68kJitFallbackReason.Stopped => "stopped",
                 _ => "unknown"
             };
@@ -18193,6 +18202,7 @@ namespace Copper68k
             V2OnlyNoBatch,
             ClassicSideExit,
             ExactM68000Pipeline,
+            M68040Translation,
             Stopped
         }
 

@@ -6,6 +6,44 @@ namespace Copper68k.Tests;
 public sealed class M68040UncachedJitTests
 {
     [Fact]
+    public void TransparentRomFallbackKeepsTimedAccessesWithoutWarmingGeneralTraces()
+    {
+        const uint code = 0x00F81A00;
+        const uint stack = 0x00700000;
+        const int steps = 128;
+        var jitBus = new WritableCodeBus(code);
+        var scalarBus = new WritableCodeBus(code);
+        foreach (var bus in new[] { jitBus, scalarBus })
+        {
+            bus.Initialize(code, 0x5280, 2);     // ADDQ.L #1,D0
+            bus.Initialize(code + 2, 0x60FC, 2); // BRA.S code
+        }
+
+        using var jit = M68kJitCore.CreateM68040ForTesting(jitBus, enableV2: true);
+        var scalar = new M68040Interpreter(scalarBus, M68020CpuProfile.Ocs68040JitMaxSpeed);
+        jit.FallbackAttributionEnabled = true;
+        foreach (IM68kCore cpu in new IM68kCore[] { jit, scalar })
+        {
+            cpu.Reset(code, stack);
+            cpu.State.CacheControlRegister = 0x8000;
+            cpu.State.M68040Mmu.InstructionTransparentTranslation0 = 0x00FFC000;
+        }
+
+        Assert.Equal(steps, jit.ExecuteInstructions(steps, 100000, new Boundary()));
+        for (var step = 0; step < steps; step++)
+            scalar.ExecuteInstruction();
+
+        Assert.Equal(scalar.State.ProgramCounter, jit.State.ProgramCounter);
+        Assert.Equal(scalar.State.D[0], jit.State.D[0]);
+        Assert.Equal(scalar.State.StatusRegister, jit.State.StatusRegister);
+        Assert.Equal(scalar.State.Cycles, jit.State.Cycles);
+        Assert.Equal(scalarBus.Accesses, jitBus.Accesses);
+        Assert.Equal(steps, jit.Counters.FallbackInstructions);
+        Assert.Equal(0, jit.Counters.CompiledTraces);
+        Assert.Equal("040-translation:128", jit.Counters.FallbackReasonTop);
+    }
+
+    [Fact]
     public void GuardedTierThreeBusTracePreservesAnUntouchedStackPointer()
     {
         const uint code = 0x00500000;
