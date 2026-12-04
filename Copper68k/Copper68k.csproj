@@ -9,9 +9,9 @@
     <Title>Copper68k</Title>
     <Authors>Ilkka Lehtoranta</Authors>
     <Description>Reusable Motorola 68000-family CPU emulation core with cycle-aware interpreter backends and an opt-in MC68040 JIT.</Description>
-    <Version>1.5.26</Version>
-    <PackageVersion>1.5.26</PackageVersion>
-    <PackageReleaseNotes>Complete the MC68000 MOVEM.L registers,(An) final instruction prefetch after waited stores, before the next instruction begins. Retain all Copper68k 1.5.25 maintenance corrections.</PackageReleaseNotes>
+    <Version>1.5.27-dev.indexed-word.1</Version>
+    <PackageVersion>1.5.27-dev.indexed-word.1</PackageVersion>
+    <PackageReleaseNotes>Preserve MC68000 MOVE.W indexed destination calculation clocks after a completed memory source read, including DTACK waits. Unpublished development revision based on Copper68k 1.5.26.</PackageReleaseNotes>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ilehtoranta/CopperMod</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ilehtoranta/CopperMod.git</RepositoryUrl>

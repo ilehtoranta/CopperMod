@@ -1,5 +1,21 @@
 # Copper68k
 
+## Development 1.5.27-dev.indexed-word.1
+
+MC68000 `MOVE.W` now spends the indexed destination's two calculation clocks
+after the source read completes and before the destination extension refill.
+Previously memory-source forms relied on the nominal instruction floor, which
+placed the clocks too late and could lose them entirely after DTACK waits.
+The shared helper covers all three interpreter dispatch paths.
+
+[Motorola MC68000UM table 8-2](https://datasheets.chipdb.org/Motorola/68000/MC68000UM.9.pdf#page=118)
+specifies the nominal totals; the [WinUAE CE000 implementation](https://github.com/tonioni/WinUAE/blob/master/cpuemu_13.cpp)
+and Planet Rocklobster bus history independently locate the destination clocks
+between the source data read and next fetch. Regression cases cover five memory
+source addressing modes, all three dispatch paths, and ordinary/waited reads.
+This is implementation evidence, not physical CPU timing qualification.
+This development revision is not published.
+
 ## Mainline release 1.5.26
 
 This revision retains the 1.5.25 maintenance corrections and completes the

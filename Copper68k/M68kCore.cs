@@ -14800,9 +14800,10 @@ namespace Copper68k
         {
             if (destinationMode == 6 && _m68000BusCycleTiming is { } busTiming &&
                 !UsesFormatWordExceptionFrames && !_useM68020BriefIndexedAddressing &&
-                (size == M68kOperandSize.Long || sourceMode == 0))
+                (size is M68kOperandSize.Word or M68kOperandSize.Long || sourceMode == 0))
             {
-                // Register sources also spend the index calculation clocks before the refill.
+                // Word memory sources must retain these clocks after their completed read,
+                // including DTACK waits; the nominal instruction floor cannot place them.
                 AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, 2);
             }
             else if (destinationMode == 4 && IsTimedM68000LongMove(size))
