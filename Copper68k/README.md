@@ -1,5 +1,27 @@
 # Copper68k
 
+## Mainline release 1.5.26
+
+This revision retains the 1.5.25 maintenance corrections and completes the
+MC68000 `MOVEM.L registers,(An)` final instruction fetch after the register
+stores, including when a store's DTACK wait exceeds the nominal instruction
+floor. Previously the fetch could remain pending at instruction return;
+a following MOVEM with a displacement then entered with a cold instruction
+queue and fetched one successor word ahead of its operand reads.
+
+The ordering follows Jorge Cwik's [MOVEM prefetch description](https://pasti.fxatari.com/68kdocs/68kPrefetch.html)
+and the aligned WinUAE CE000 bus trace from Planet Rocklobster. The regression
+covers all three interpreter dispatch paths, empty/single/seven-register masks,
+and ordinary/waited stores. Six waited cases fail before the correction; all
+fifteen pass afterward. This is a shared CPU correction, not a title-specific
+Amiga timing adjustment. It does not by itself resolve the fractal CPU/blitter
+write race or establish physical CPU timing qualification.
+
+Publication of this new revision was authorized on 2026-12-04. The existing
+trusted-publishing workflow runs the full CPU suite, accepted synthetic coverage,
+AHX consumer tests and two-target package validation before uploading the NuGet
+and symbol packages. Existing published versions remain unchanged.
+
 ## Development 1.5.5-nitro.1
 
 This unpublished development version samples MC68000 memory BTST interrupt

@@ -21,6 +21,14 @@ owner profile, not an email address or credential; no GitHub secret is needed.
 
 ## Approved releases
 
+Revision `1.5.26` was authorized on 2026-12-04. It adds the qualified MC68000
+indirect MOVEM final-prefetch correction on top of current main's 1.5.25
+maintenance release. Publish with the explicit `copper68k-v1.5.26` tag.
+The existing CPU, accepted synthetic coverage, AHX and package-content gates
+remain required. The earlier isolated development package is not published.
+This release does not claim that Planet Rocklobster's fractal write race is
+resolved; the pending chipset phase investigation remains separate.
+
 The stable `1.5.4` release was authorized on 2026-10-22. Tag the reviewed stable
 release commit as `copper68k-v1.5.4`. The existing policy and workflow path stay
 unchanged. The workflow runs the CPU suite, validates required synthetic reports

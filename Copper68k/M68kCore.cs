@@ -13207,6 +13207,8 @@ namespace Copper68k
 
             var m68000LongDisplacementStore = !directionMemoryToRegisters &&
                 size == M68kOperandSize.Long && mode == 5 && !UsesFormatWordExceptionFrames;
+            var m68000LongIndirectStore = !directionMemoryToRegisters && mode == 2 &&
+                size == M68kOperandSize.Long && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var ea = m68000LongDisplacementStore
                 ? ResolveEaWithoutPrefetchTopUp(mode, reg, size, write: true, addressOnly: true)
                 : ResolveEa(mode, reg, size, write: !directionMemoryToRegisters, addressOnly: true);
@@ -13298,8 +13300,11 @@ namespace Copper68k
                 _cpuRetireBusCycle = Math.Max(_cpuRetireBusCycle, readyCycle);
                 _skipRetirePrefetchTopUp = true;
             }
-            else if (m68000LongDisplacementStore)
+            else if (m68000LongDisplacementStore || m68000LongIndirectStore)
             {
+                // The indirect store also requires its final IRC refill after
+                // the transfers. A waited write cannot defer it into the next
+                // instruction, where a cold queue would fetch ahead of data.
                 CommitRequiredSequentialFinalPrefetch(
                     sampleIplBeforeFetch: true, requireTransferRetirementEdge: true);
             }
