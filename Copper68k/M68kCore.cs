@@ -8219,6 +8219,8 @@ namespace Copper68k
             }
             else
             {
+                if (size != M68kOperandSize.Long)
+                    SampleM68000IplAtQueuedOpcode();
                 AddInstructionCycles(cycles);
             }
         }
@@ -12679,6 +12681,10 @@ namespace Copper68k
                 (!_useM68020BriefIndexedAddressing && mode == 7 && eaReg == 4 && !writesEffectiveAddress))
             {
                 CommitRequiredSequentialFinalPrefetch();
+            }
+            else if (mode == 0 && operandSize != M68kOperandSize.Long)
+            {
+                SampleM68000IplAtQueuedOpcode();
             }
 
             var cycles = line == 0xB && opmode < 4

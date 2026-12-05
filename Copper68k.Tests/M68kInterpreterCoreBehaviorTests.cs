@@ -1446,6 +1446,61 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		Assert.True(recognition.HasRecognizedInterrupt(1, pinChange, 0));
 	}
 
+	public static TheoryData<int, ushort, uint> RegisterAluIplCases()
+	{
+		var cases = new TheoryData<int, ushort, uint>();
+		foreach (var dispatch in new[] { -1, 0, 1, 2 })
+		{
+			foreach (var size in new[] { 0, 0x40 })
+			{
+				cases.Add(dispatch, (ushort)(0x8404 | size), 7u); // OR D4,D2
+				cases.Add(dispatch, (ushort)(0x9404 | size), 4u); // SUB D4,D2
+				cases.Add(dispatch, (ushort)(0xB404 | size), 7u); // CMP D4,D2
+				cases.Add(dispatch, (ushort)(0xB902 | size), 4u); // EOR D4,D2
+				cases.Add(dispatch, (ushort)(0xC404 | size), 3u); // AND D4,D2
+				cases.Add(dispatch, (ushort)(0xD404 | size), 10u); // ADD D4,D2
+			}
+		}
+		return cases;
+	}
+
+	[Theory]
+	[MemberData(nameof(RegisterAluIplCases))]
+	public void M68000ShortRegisterAluSamplesIplBeforeAContendedRefill(int dispatch, ushort opcode, uint result)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = 0x1008,
+			DelayedInstructionFetchCycles = 20
+		};
+		Write(bus.Memory, 0x1000, Words(
+			0x6002, 0x4E71,
+			opcode, 0x9245, // Short register ALU; SUB.W D5,D1
+			0x9645, 0x6100, 0x4E71));
+		using var cpu = CreateCycleParityCpu(bus, dispatch >= 0,
+			dispatch < 0 ? M68kOpcodePlanDispatch.KindTable : (M68kOpcodePlanDispatch)dispatch);
+		cpu.State.D[1] = 9;
+		cpu.State.D[2] = 0x12340007;
+		cpu.State.D[4] = 3;
+		cpu.State.D[5] = 1;
+		cpu.ExecuteInstruction();
+		var queuedOpcode = bus.CpuBusPhases.Last(phase => phase.Address == 0x1006);
+		var pinChange = queuedOpcode.CompletedCycle - 2;
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var recognition = (IM68000InterruptRecognition)cpu;
+		Assert.Equal(0x1008u, Assert.Single(bus.CpuBusPhases).Address);
+		Assert.Equal(0x12340000u | result, cpu.State.D[2]);
+		Assert.Equal(queuedOpcode.CompletedCycle, recognition.LastInterruptSampleCycle);
+		Assert.False(recognition.HasRecognizedInterrupt(1, pinChange, 0));
+
+		cpu.ExecuteInstruction();
+		Assert.Equal(8u, cpu.State.D[1]);
+		Assert.True(recognition.HasRecognizedInterrupt(1, pinChange, 0));
+	}
+
 	[Theory]
 	[InlineData(-1, -2, true)]
 	[InlineData(0, -2, true)]
