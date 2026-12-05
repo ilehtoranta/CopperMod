@@ -1,5 +1,18 @@
 # Copper68k
 
+## Mainline release 1.5.28
+
+MC68000 long immediate instructions retain their internal execution clocks
+after a contended refill. Memory-source ADDA.W and SUBA.W spend the
+predecrement and indexed effective-address calculation clocks before their
+first bus transfer and preserve the execution clocks after the refill.
+Short register ALU instructions sample interrupts before the queue refill.
+
+At a matched clear launch, Planet Rocklobster Voxel agrees with WinUAE
+through the first queued blit on all 7,828 CPU accesses and 8,000 blitter
+destination writes. The normal replay checks the exit threshold 304 times
+and exits at interrupt 1,203. These results compare emulator replays.
+
 ## Mainline release 1.5.27
 
 MC68000 `MOVE.W` now spends the indexed destination's two calculation clocks

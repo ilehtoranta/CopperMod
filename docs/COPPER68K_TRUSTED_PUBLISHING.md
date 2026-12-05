@@ -21,6 +21,11 @@ owner profile, not an email address or credential; no GitHub secret is needed.
 
 ## Approved releases
 
+Revision `1.5.28` was authorized on 2026-12-05. It promotes the Voxel fixes
+from `e6bd9ef` and `42cc9e4` and includes the short register ALU IPL correction
+`a817bf9`. Publish with the explicit `copper68k-v1.5.28` tag. The CPU, accepted
+synthetic coverage, AHX and package-content gates remain required.
+
 Revision `1.5.27` was authorized on 2026-12-04. It promotes the qualified
 MC68000 indexed-destination `MOVE.W` calculation-phase correction from
 `883ecad`, retaining the 1.5.26 MOVEM fix. Publish the explicit
