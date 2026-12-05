@@ -12415,7 +12415,7 @@ namespace Copper68k
             {
                 var size = opmode == 3 ? M68kOperandSize.Word : M68kOperandSize.Long;
                 var timedLongMemory = PrepareM68000LongMemoryOperand(mode, eaReg, size);
-                var timedShortCompare = line == 0xB && PrepareM68000ShortCompareOperand(mode, eaReg, size);
+                var timedShortEa = PrepareM68000ShortSourceEaCalculation(mode, eaReg, size);
                 uint value;
                 bool sourceIsRegister;
                 int sourceEaCycles;
@@ -12463,7 +12463,7 @@ namespace Copper68k
                 if (line == 0xB)
                 {
                     var compareCycles = GetCompareAddressCycles(mode, eaReg, sourceIsRegister, sourceEaCycles, size);
-                    if (timedLongMemory || timedShortCompare)
+                    if (timedLongMemory || timedShortEa)
                     {
                         CompleteM68000PrefetchWithInternalTail(compareCycles, 2);
                     }
@@ -12480,7 +12480,9 @@ namespace Copper68k
                 else
                 {
                     var addressCycles = GetAddressArithmeticCycles(mode, eaReg, sourceIsRegister, sourceEaCycles, size);
-                    if (!UsesFormatWordExceptionFrames && (sourceIsRegister || (mode == 7 && eaReg == 4)))
+                    if (!UsesFormatWordExceptionFrames &&
+                        (sourceIsRegister || (mode == 7 && eaReg == 4) ||
+                            (size == M68kOperandSize.Word && _m68000BusCycleTiming is not null && !_useM68020BriefIndexedAddressing)))
                     {
                         CompleteM68000PrefetchWithInternalTail(addressCycles, 4, sampleIplBeforeFetch: true);
                     }
@@ -12535,7 +12537,7 @@ namespace Copper68k
             var timedWordMemoryAlu = HasM68000WordMemoryAluTiming(mode, eaReg, operandSize);
             var timedWordSource = timedWordMemoryAlu && !writesEffectiveAddress;
             var timedShortCompareOperand = line == 0xB && !writesEffectiveAddress && !timedWordMemoryAlu &&
-                PrepareM68000ShortCompareOperand(mode, eaReg, operandSize);
+                PrepareM68000ShortSourceEaCalculation(mode, eaReg, operandSize);
             var timedIndexedSource = !timedLongMemoryOperand && !timedWordSource && !writesEffectiveAddress && mode == 6 &&
                 (line is 0x9 or 0xD || (line == 0x8 && operandSize == M68kOperandSize.Byte)) &&
                 _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
@@ -14549,7 +14551,7 @@ namespace Copper68k
 
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool PrepareM68000ShortCompareOperand(int mode, int register, M68kOperandSize size)
+        private bool PrepareM68000ShortSourceEaCalculation(int mode, int register, M68kOperandSize size)
         {
             if (size == M68kOperandSize.Long || _m68000BusCycleTiming is null ||
                 UsesFormatWordExceptionFrames || _useM68020BriefIndexedAddressing ||

@@ -4126,6 +4126,53 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(0xDCE4, 0x21FEu, 0x21FEu, 0x2FFEu, 14)] // ADDA.W -(A4),A6
+	[InlineData(0x9CE4, 0x21FEu, 0x21FEu, 0x3002u, 14)] // SUBA.W -(A4),A6
+	[InlineData(0xDCD4, 0x2200u, 0x2200u, 0x2FFEu, 12)] // ADDA.W (A4),A6
+	[InlineData(0x9CDC, 0x2200u, 0x2202u, 0x3002u, 12)] // SUBA.W (A4)+,A6
+	[InlineData(0xDCF4, 0x2202u, 0x2200u, 0x2FFEu, 18)] // ADDA.W (2,A4,D0.W),A6
+	[InlineData(0x9CF4, 0x2202u, 0x2200u, 0x3002u, 18)] // SUBA.W (2,A4,D0.W),A6
+	public void M68000WordAddressArithmeticTimesOperandAndContendedRefill(
+		ushort opcode, uint source, uint sourceRegisterAfter, uint destinationAfter, int nominalCycles)
+	{
+		const int refillWait = 6;
+		var mode = (opcode >> 3) & 7;
+		var indexed = mode == 6;
+		var finalRefill = indexed ? 0x100Au : 0x1008u;
+		var code = indexed
+			? Words(0x6002, 0x4E71, opcode, 0x0002, 0x4E71, 0x4E71)
+			: Words(0x6002, 0x4E71, opcode, 0x4E71, 0x4E71);
+		foreach (var dispatch in new[] { M68kOpcodePlanDispatch.Scalar, M68kOpcodePlanDispatch.KindTable, M68kOpcodePlanDispatch.PackedPlan })
+		{
+			var bus = new M68000CycleCountingBus
+			{
+				DelayedInstructionFetchAddress = finalRefill,
+				DelayedInstructionFetchCycles = refillWait
+			};
+			Write(bus.Memory, 0x1000, code);
+			Write(bus.Memory, (int)source, Words(0xFFFE));
+			using var cpu = CreateCycleParityCpu(bus, dispatch != M68kOpcodePlanDispatch.Scalar, dispatch);
+			cpu.State.A[4] = 0x2200;
+			cpu.State.A[6] = 0x3000;
+			cpu.ExecuteInstruction();
+			var previousFetch = bus.CpuBusPhases.Last(phase => phase.Address == 0x1006);
+			bus.CpuBusPhases.Clear();
+
+			var elapsed = cpu.ExecuteInstruction();
+
+			var phases = bus.CpuBusPhases;
+			Assert.Equal(indexed ? new[] { 0x1008u, source, finalRefill } : new[] { source, finalRefill },
+				phases.Select(phase => phase.Address));
+			Assert.Equal(previousFetch.RequestedCycle + (mode is 4 or 6 ? 6 : 4), phases[0].RequestedCycle);
+			Assert.Equal(M68kBusAccessKind.CpuDataRead, phases[^2].AccessKind);
+			Assert.Equal(phases[^2].RequestedCycle + 4, phases[^1].RequestedCycle);
+			Assert.Equal(nominalCycles + refillWait, elapsed);
+			Assert.Equal(sourceRegisterAfter, cpu.State.A[4]);
+			Assert.Equal(destinationAfter, cpu.State.A[6]);
+		}
+	}
+
+	[Theory]
 	[MemberData(nameof(OpcodePlanDispatchVariants))]
 	public void BatchedM68000QuickArithmeticRetainsInternalCyclesAfterDmaWait(int dispatchValue)
 	{
