@@ -3996,17 +3996,29 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
-	[InlineData(0xC141, 6, 0x1008u, false)]
-	[InlineData(0xC149, 6, 0x1008u, true)]
-	[InlineData(0xC189, 6, 0x1008u, false)]
-	[InlineData(0xD0B9, 22, 0x100Cu, false)]
-	[InlineData(0x90B9, 22, 0x100Cu, true)]
-	[InlineData(0x5280, 8, 0x1008u, false)] // ADDQ.L #1,D0
-	[InlineData(0x5380, 8, 0x1008u, true)] // SUBQ.L #1,D0
-	[InlineData(0x5889, 8, 0x1008u, false)] // ADDQ.L #4,A1
-	[InlineData(0x5548, 8, 0x1008u, true)] // SUBQ.W #2,A0
+	[InlineData(0xC141, 6, 0x1008u, (int)M68kOpcodePlanDispatch.Scalar)]
+	[InlineData(0xC149, 6, 0x1008u, (int)M68kOpcodePlanDispatch.PackedPlan)]
+	[InlineData(0xC189, 6, 0x1008u, (int)M68kOpcodePlanDispatch.Scalar)]
+	[InlineData(0xD0B9, 22, 0x100Cu, (int)M68kOpcodePlanDispatch.Scalar)]
+	[InlineData(0x90B9, 22, 0x100Cu, (int)M68kOpcodePlanDispatch.PackedPlan)]
+	[InlineData(0x5280, 8, 0x1008u, (int)M68kOpcodePlanDispatch.Scalar)] // ADDQ.L #1,D0
+	[InlineData(0x5380, 8, 0x1008u, (int)M68kOpcodePlanDispatch.PackedPlan)] // SUBQ.L #1,D0
+	[InlineData(0x5889, 8, 0x1008u, (int)M68kOpcodePlanDispatch.Scalar)] // ADDQ.L #4,A1
+	[InlineData(0x5548, 8, 0x1008u, (int)M68kOpcodePlanDispatch.PackedPlan)] // SUBQ.W #2,A0
+	[InlineData(0x0080, 16, 0x100Cu, (int)M68kOpcodePlanDispatch.Scalar)] // ORI.L #$2000,D0
+	[InlineData(0x0080, 16, 0x100Cu, (int)M68kOpcodePlanDispatch.KindTable)]
+	[InlineData(0x0080, 16, 0x100Cu, (int)M68kOpcodePlanDispatch.PackedPlan)]
+	[InlineData(0x0280, 16, 0x100Cu, (int)M68kOpcodePlanDispatch.Scalar)] // ANDI.L #$2000,D0
+	[InlineData(0x0280, 16, 0x100Cu, (int)M68kOpcodePlanDispatch.KindTable)]
+	[InlineData(0x0280, 16, 0x100Cu, (int)M68kOpcodePlanDispatch.PackedPlan)]
+	[InlineData(0x0A80, 16, 0x100Cu, (int)M68kOpcodePlanDispatch.Scalar)] // EORI.L #$2000,D0
+	[InlineData(0x0A80, 16, 0x100Cu, (int)M68kOpcodePlanDispatch.KindTable)]
+	[InlineData(0x0A80, 16, 0x100Cu, (int)M68kOpcodePlanDispatch.PackedPlan)]
+	[InlineData(0x0C80, 14, 0x100Cu, (int)M68kOpcodePlanDispatch.Scalar)] // CMPI.L #$2000,D0
+	[InlineData(0x0C80, 14, 0x100Cu, (int)M68kOpcodePlanDispatch.KindTable)]
+	[InlineData(0x0C80, 14, 0x100Cu, (int)M68kOpcodePlanDispatch.PackedPlan)]
 	public void M68000InternalTailFollowsTheFinalPrefetchAfterDmaWait(
-		ushort opcode, int nominalCycles, uint delayedFetchAddress, bool enableOpcodePlan)
+		ushort opcode, int nominalCycles, uint delayedFetchAddress, int dispatchValue)
 	{
 		const int wait = 6;
 		var bus = new M68000CycleCountingBus
@@ -4017,12 +4029,45 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		};
 		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0, 0x2000, 0x4E71, 0x4E71));
 		Write(bus.Memory, 0x2000, Words(0, 1));
-		using var cpu = CreateCycleParityCpu(bus, enableOpcodePlan, M68kOpcodePlanDispatch.PackedPlan);
+		var dispatch = (M68kOpcodePlanDispatch)dispatchValue;
+		using var cpu = CreateCycleParityCpu(bus, dispatch != M68kOpcodePlanDispatch.Scalar, dispatch);
 		cpu.ExecuteInstruction();
 
 		var elapsed = cpu.ExecuteInstruction();
 
 		Assert.Equal(nominalCycles + wait, elapsed);
+	}
+
+	[Theory]
+	[MemberData(nameof(OpcodePlanDispatchVariants))]
+	public void BatchedM68000LongImmediateDataInstructionsKeepInternalCyclesAfterDmaWait(int dispatchValue)
+	{
+		const int wait = 6;
+		var dispatch = (M68kOpcodePlanDispatch)dispatchValue;
+		var instructions = new (ushort Opcode, int Cycles)[]
+		{
+			(0x0080, 16), // ORI.L #$0B4A0003,D0
+			(0x0280, 16), // ANDI.L #$0B4A0003,D0
+			(0x0A80, 16), // EORI.L #$0B4A0003,D0
+			(0x0C80, 14), // CMPI.L #$0B4A0003,D0
+		};
+		foreach (var (opcode, cycles) in instructions)
+		{
+			var bus = new M68000CycleCountingBus
+			{
+				DelayedInstructionFetchAddress = 0x100C,
+				DelayedInstructionFetchCycles = wait
+			};
+			Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0x0B4A, 0x0003, 0x4843, 0x3605));
+			using var cpu = CreateCycleParityCpu(bus, true, dispatch, enableCpuBusPhaseTrace: false);
+			cpu.ExecuteInstruction();
+			var start = cpu.State.Cycles;
+			var boundary = new BusAccessBatchBoundary();
+
+			Assert.Equal(2, ((IM68kBatchCore)cpu).ExecuteInstructions(2, long.MaxValue, boundary));
+			Assert.Equal(cycles + wait + 4, cpu.State.Cycles - start);
+			Assert.Equal(0x100Cu, cpu.State.ProgramCounter);
+		}
 	}
 
 	[Theory]

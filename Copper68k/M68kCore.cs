@@ -7885,9 +7885,12 @@ namespace Copper68k
                     break;
             }
 
-            if (longImmediateRegisterArithmetic && _m68000BusCycleTiming is not null)
+            var nominalCycles = isCompare
+                ? GetCmpiCycles(size, mode, register)
+                : GetImmediateAluCycles(mode, register, size);
+            if (mode == 0 && size == M68kOperandSize.Long && _m68000BusCycleTiming is not null)
             {
-                CompleteM68000PrefetchWithInternalTail(GetImmediateAluCycles(mode, register, size), 4);
+                CompleteM68000PrefetchWithInternalTail(nominalCycles, isCompare ? 2 : 4);
                 return;
             }
 
@@ -7896,9 +7899,7 @@ namespace Copper68k
                 CommitRequiredSequentialFinalPrefetch();
             }
 
-            AddInstructionCycles(isCompare
-                ? GetCmpiCycles(size, mode, register)
-                : GetImmediateAluCycles(mode, register, size));
+            AddInstructionCycles(nominalCycles);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -8841,9 +8842,12 @@ namespace Copper68k
                     break;
             }
 
-            if (longImmediateRegisterArithmetic && _m68000BusCycleTiming is not null)
+            var nominalCycles = writesEffectiveAddress
+                ? GetImmediateAluCycles(plan.DestinationMode, plan.DestinationRegister, plan.Size)
+                : GetCmpiCycles(plan.Size, plan.DestinationMode, plan.DestinationRegister);
+            if (plan.DestinationMode == 0 && plan.Size == M68kOperandSize.Long && _m68000BusCycleTiming is not null)
             {
-                CompleteM68000PrefetchWithInternalTail(GetImmediateAluCycles(plan.DestinationMode, plan.DestinationRegister, plan.Size), 4);
+                CompleteM68000PrefetchWithInternalTail(nominalCycles, writesEffectiveAddress ? 4 : 2);
                 return;
             }
 
@@ -8852,9 +8856,7 @@ namespace Copper68k
                 CommitRequiredSequentialFinalPrefetch();
             }
 
-            AddInstructionCycles(plan.Variant == 5
-                ? GetCmpiCycles(plan.Size, plan.DestinationMode, plan.DestinationRegister)
-                : GetImmediateAluCycles(plan.DestinationMode, plan.DestinationRegister, plan.Size));
+            AddInstructionCycles(nominalCycles);
         }
 
         private void ExecutePackedImmediateBtst(ushort opcode, in M68kPackedOpcodePlan plan)
@@ -10682,9 +10684,12 @@ namespace Copper68k
                     break;
             }
 
-            if (longImmediateRegisterArithmetic && _m68000BusCycleTiming is not null)
+            var nominalCycles = writesEffectiveAddress
+                ? GetImmediateAluCycles(mode, reg, size)
+                : GetCmpiCycles(size, mode, reg);
+            if (mode == 0 && size == M68kOperandSize.Long && _m68000BusCycleTiming is not null)
             {
-                CompleteM68000PrefetchWithInternalTail(GetImmediateAluCycles(mode, reg, size), 4);
+                CompleteM68000PrefetchWithInternalTail(nominalCycles, writesEffectiveAddress ? 4 : 2);
                 return true;
             }
 
@@ -10693,9 +10698,7 @@ namespace Copper68k
                 CommitRequiredSequentialFinalPrefetch();
             }
 
-            AddInstructionCycles(high == 0x0C00
-                ? GetCmpiCycles(size, mode, reg)
-                : GetImmediateAluCycles(mode, reg, size));
+            AddInstructionCycles(nominalCycles);
             return true;
         }
 
