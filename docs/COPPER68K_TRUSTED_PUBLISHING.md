@@ -21,6 +21,11 @@ owner profile, not an email address or credential; no GitHub secret is needed.
 
 ## Approved releases
 
+Revision 1.5.32 was authorized on 2026-12-06. It promotes the qualified
+MC68000 displacement TST.B operand sample and successor fetch fix from
+32866bd. Publish with the explicit copper68k-v1.5.32 tag. The CPU,
+accepted synthetic coverage, AHX and package-content gates remain required.
+
 Revision `1.5.31` was authorized on 2026-12-06. It promotes the qualified
 MC68000 indexed JMP correction and the companion NOT.B interrupt sampling
 correction from `1f25523`. Publish with the explicit

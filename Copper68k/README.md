@@ -1,5 +1,13 @@
 # Copper68k
 
+## Mainline release 1.5.32
+
+The MC68000 displacement TST.B instruction samples IPL before the byte read
+and completes the successor fetch before retiring, including when the operand
+bus access waits. Six regressions cover all three interpreter dispatch paths
+with and without an operand wait. The correction restores the successor fetch
+slot in the CIA-phase-aligned Planet Rocklobster trace.
+
 ## Mainline release 1.5.31
 
 MC68000 indexed `JMP` spends its internal clocks before reading the two
