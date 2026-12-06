@@ -1,5 +1,16 @@
 # Copper68k
 
+## Mainline release 1.5.29
+
+MC68000 indexed `BTST` spends two address calculation clocks before the index
+extension refills the prefetch queue. This applies to both register-supplied
+and immediate bit numbers with address-register or PC-relative indexing.
+The nominal instruction length is unchanged.
+
+The original 40kb Tracktro disk matched WinUAE 6.0.3 pixel for pixel across
+946 consecutive PAL fields, including the point morph that previously ran
+one field early in CopperScreen.
+
 ## Mainline release 1.5.28
 
 MC68000 long immediate instructions retain their internal execution clocks

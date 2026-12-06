@@ -21,6 +21,11 @@ owner profile, not an email address or credential; no GitHub secret is needed.
 
 ## Approved releases
 
+Revision `1.5.29` was authorized on 2026-12-06. It promotes the qualified
+MC68000 indexed `BTST` bus-timing correction from `519c188`. Publish with
+the explicit `copper68k-v1.5.29` tag. The CPU, accepted synthetic coverage,
+AHX and package-content gates remain required.
+
 Revision `1.5.28` was authorized on 2026-12-05. It promotes the Voxel fixes
 from `e6bd9ef` and `42cc9e4` and includes the short register ALU IPL correction
 `a817bf9`. Publish with the explicit `copper68k-v1.5.28` tag. The CPU, accepted

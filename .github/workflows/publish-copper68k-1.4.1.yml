@@ -3,6 +3,7 @@ name: Publish Copper68k approved tags
 on:
   push:
     tags:
+      - copper68k-v1.5.29
       - copper68k-v1.5.28
       - copper68k-v1.5.27
       - copper68k-v1.5.26
@@ -89,6 +90,7 @@ jobs:
         shell: pwsh
         run: |
           $version = switch -Regex ($env:GITHUB_REF_NAME) {
+            '^copper68k-v1\.5\.29$' { '1.5.29'; break }
             '^copper68k-v1\.5\.28$' { '1.5.28'; break }
             '^copper68k-v1\.5\.27$' { '1.5.27'; break }
             '^copper68k-v1\.5\.26$' { '1.5.26'; break }
