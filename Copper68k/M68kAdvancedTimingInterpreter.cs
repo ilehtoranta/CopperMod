@@ -10622,6 +10622,8 @@ namespace Copper68k
             var address = State.A[destination] - 2u;
             WriteGeneralRegister(true, destination, address);
             var value = (ushort)State.D[source];
+            if (UsesCachedA1200ChipInstructionQueue)
+                PrefetchA1200Successor(fillHoldingTail: true);
             WriteWord(address, value);
             SetMoveFlags(value, M68kOperandSize.Word);
             CompleteTiming(M68kInstructionTimingKey.MoveWordDataToPredecrement);
@@ -11633,10 +11635,16 @@ namespace Copper68k
             _ = FetchWord();
             var destination = (opcode >> 9) & 7;
             var address = FetchLong();
+            var chipQueue = UsesCachedA1200ChipInstructionQueue;
+            // Consuming the address extensions refills the pipe before the data grant.
+            if (chipQueue) PrefetchA1200Successor();
+            var readStart = chipQueue ? State.NativeCycles : -1;
             var value = ReadWord(address);
+            if (chipQueue && (State.ProgramCounter & 2) != 0)
+                PrefetchA1200Successor(fillHoldingTail: true);
             WriteDataRegisterWord(destination, value);
             SetMoveFlags(value, M68kOperandSize.Word);
-            CompleteTiming(M68kInstructionTimingKey.MoveWordAbsoluteLongToData);
+            CompleteTiming(M68kInstructionTimingKey.MoveWordAbsoluteLongToData, readStart);
         }
 
         private void ExecuteMoveWordAbsoluteLongToAddress(ushort opcode)
@@ -15735,6 +15743,8 @@ namespace Copper68k
             _ = FetchWord();
             var register = opcode & 7;
             var immediate = FetchWord();
+            if (UsesCachedA1200ChipInstructionQueue)
+                PrefetchA1200Successor(fillHoldingTail: true);
             var result = (ushort)(State.D[register] & immediate);
             WriteDataRegisterWord(register, result);
             State.SetNegativeZero(result, M68kOperandSize.Word);
@@ -19103,6 +19113,10 @@ namespace Copper68k
                 return false;
             }
         }
+
+        private bool UsesCachedA1200ChipInstructionQueue =>
+            ReferenceEquals(_profile, M68020CpuProfile.A1200Ec02014Mhz) && _timing.InstructionCache.Enabled &&
+            _profile.GetBusTimingTarget(State.LastInstructionProgramCounter) == M68020MemoryTarget.ChipRam;
 
         private void PrefetchA1200Successor(bool fillHoldingTail = false)
         {

@@ -300,6 +300,45 @@ public sealed class M68020AdditionalAgaOperandTests
     }
 
     [Fact]
+    public void Ec020CachedChipPollingLoopOrdersFetchesAroundTheOperandTransfers()
+    {
+        const uint entry = 0x1200;
+        const uint operand = 0x2800;
+        var bus = new Synthetic.SparseRecordingBus();
+        bus.Initialize(Code, 0x70014E7B, 4);
+        bus.Initialize(Code + 4, 0x00024ED0, 4); // Enable cache, then JMP (A0).
+        bus.Initialize(entry, 0x3F003039, 4); // MOVE.W D0,-(A7) followed by MOVE.W (abs.l),D0.
+        bus.Initialize(entry + 4, operand, 4);
+        bus.Initialize(entry + 8, 0x024000FC, 4); // ANDI.W #$FC,D0
+        bus.Initialize(entry + 12, 0x0C400060, 4); // CMPI.W #$60,D0
+        bus.Initialize(entry + 16, 0x66F0301F, 4); // BNE to the read, then MOVE.W (A7)+,D0.
+        bus.Initialize(entry + 20, 0x4E714E71, 4);
+        bus.Initialize(operand, 0x63, 2);
+        using var cpu = M68kCoreFactory.Default.CreateA1200Ec020(bus);
+        cpu.Reset(Code, 0x4000);
+        cpu.State.A[0] = entry;
+        cpu.ExecuteInstruction();
+        cpu.ExecuteInstruction();
+
+        bus.Accesses.Clear();
+        for (var i = 0; i < 5; i++) cpu.ExecuteInstruction(); // JMP through CMPI.
+
+        Assert.Equal(entry + 16, cpu.State.ProgramCounter);
+        Assert.Equal(0x60u, cpu.State.D[0]);
+        var transfers = bus.Accesses.Where(a =>
+            a.Address >= entry + 8 && a.Address <= entry + 20 || a.Address == 0x3FFE || a.Address == operand);
+        Assert.Equal(new[]
+        {
+            (entry + 8, M68kBusAccessKind.CpuInstructionFetch),
+            (0x3FFEu, M68kBusAccessKind.CpuDataWrite),
+            (entry + 12, M68kBusAccessKind.CpuInstructionFetch),
+            (operand, M68kBusAccessKind.CpuDataRead),
+            (entry + 16, M68kBusAccessKind.CpuInstructionFetch),
+            (entry + 20, M68kBusAccessKind.CpuInstructionFetch)
+        }, transfers.Select(a => (a.Address, a.Kind)));
+    }
+
+    [Fact]
     public void Ec020MovemPostincrementAccountsForEachBlockingReadOnce()
     {
         var bus = new ZeroWaitCodeBus { ReadMachineDelay = 7 };
