@@ -7935,6 +7935,7 @@ namespace Copper68k
             }
 
             var bit = FetchWord() & 31;
+            ChargeM68000IndexedBtstAddressCycles(mode, register);
             var bitEa = ResolvePlannedEa(mode, register, M68kOperandSize.Byte);
             SampleM68000IplAtCurrentBusPhase(immediate: !UsesFormatWordExceptionFrames);
             var value = ReadPlannedEaValue(in bitEa);
@@ -8876,6 +8877,7 @@ namespace Copper68k
             }
 
             var bit = FetchWord() & 31;
+            ChargeM68000IndexedBtstAddressCycles(plan.DestinationMode, plan.DestinationRegister);
             var bitEa = ResolvePlannedEa(plan.DestinationMode, plan.DestinationRegister, plan.Size);
             SampleM68000IplAtCurrentBusPhase(immediate: !UsesFormatWordExceptionFrames);
             var value = ReadPlannedEaValue(in bitEa);
@@ -10544,6 +10546,8 @@ namespace Copper68k
                 var timedIndirectBset = operation == 3 && bitMode is 2 or 5 && !UsesFormatWordExceptionFrames;
                 if (timedIndexedBitChange)
                     AddPendingInternalCycles(2);
+                else if (operation == 0)
+                    ChargeM68000IndexedBtstAddressCycles(bitMode, bitReg);
 
                 var bitEa = ResolveEa(bitMode, bitReg, bitSize, write: operation != 0);
                 if (operation == 0 || timedIndexedBitChange || timedIndirectBset)
@@ -11598,6 +11602,7 @@ namespace Copper68k
                 return true;
             }
 
+            ChargeM68000IndexedBtstAddressCycles(mode, reg);
             var bitEa = ResolveEa(mode, reg, M68kOperandSize.Byte);
             SampleM68000IplAtCurrentBusPhase(immediate: !UsesFormatWordExceptionFrames);
             var value = bitEa.Read();
@@ -11607,6 +11612,17 @@ namespace Copper68k
                 CommitRequiredSequentialFinalPrefetch();
             AddInstructionCycles(GetImmediateBtstCycles(mode, reg));
             return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ChargeM68000IndexedBtstAddressCycles(int mode, int register)
+        {
+            // The 68000 spends the indexed address cycles before the index extension refills the queue.
+            if ((mode == 6 || (mode == 7 && register == 3)) &&
+                _m68000BusCycleTiming is { } busTiming && !UsesFormatWordExceptionFrames)
+            {
+                AdvanceM68000InternalCyclesAfterBusTransfer(busTiming, 2);
+            }
         }
 
         private static bool IsValidImmediateBtstEa(int mode, int reg)

@@ -11,7 +11,15 @@ public sealed class M68000BtstPrefetchTests
         { 0, 0x0810, 12, 12 }, { 1, 0x0810, 12, 12 }, { 2, 0x0810, 12, 12 },
         { 0, 0x0839, 20, 12 }, { 1, 0x0839, 20, 12 }, { 2, 0x0839, 20, 12 },
         { 0, 0x0310, 8, 12 }, { 1, 0x0310, 8, 12 }, { 2, 0x0310, 8, 12 },
-        { 0, 0x0339, 16, 12 }, { 1, 0x0339, 16, 12 }, { 2, 0x0339, 16, 12 }
+        { 0, 0x0339, 16, 12 }, { 1, 0x0339, 16, 12 }, { 2, 0x0339, 16, 12 },
+        { 0, 0x0330, 14, 0 }, { 1, 0x0330, 14, 0 }, { 2, 0x0330, 14, 0 },
+        { 0, 0x033b, 14, 0 }, { 1, 0x033b, 14, 0 }, { 2, 0x033b, 14, 0 },
+        { 0, 0x0830, 18, 0 }, { 1, 0x0830, 18, 0 }, { 2, 0x0830, 18, 0 },
+        { 0, 0x083b, 18, 0 }, { 1, 0x083b, 18, 0 }, { 2, 0x083b, 18, 0 },
+        { 0, 0x0330, 14, 12 }, { 1, 0x0330, 14, 12 }, { 2, 0x0330, 14, 12 },
+        { 0, 0x033b, 14, 12 }, { 1, 0x033b, 14, 12 }, { 2, 0x033b, 14, 12 },
+        { 0, 0x0830, 18, 12 }, { 1, 0x0830, 18, 12 }, { 2, 0x0830, 18, 12 },
+        { 0, 0x083b, 18, 12 }, { 1, 0x083b, 18, 12 }, { 2, 0x083b, 18, 12 }
     };
 
     [Theory]
@@ -20,8 +28,12 @@ public sealed class M68000BtstPrefetchTests
     {
         var bus = new WaitedReadBus(wait);
         var words = new List<ushort> { opcode };
-        if ((opcode & 0x0100) == 0) words.Add(7);
-        if ((opcode & 0x3F) == 0x39) words.AddRange([0, 0x2000]);
+        var immediate = (opcode & 0x0100) == 0;
+        var ea = opcode & 0x3F;
+        var indexed = ea is 0x30 or 0x3b;
+        if (immediate) words.Add(7);
+        if (ea == 0x39) words.AddRange([0, 0x2000]);
+        if (indexed) words.Add(0); // 0 displacement, D0.W index.
         var next = 0x1004u + (uint)words.Count * 2;
         words.AddRange([0x4E71, 0x60FE]);
         bus.Words[0x1000] = 0x6002; // prime IR/IRC through an ordinary taken branch
@@ -31,6 +43,7 @@ public sealed class M68000BtstPrefetchTests
         bus.ReadStatus = () => cpu.State.StatusRegister;
         cpu.Reset(0x1000, 0x3000);
         cpu.State.A[0] = 0x2000;
+        if (ea == 0x3b) cpu.State.D[0] = 0x2000u - (next - 2);
         cpu.State.D[1] = 7;
         cpu.State.StatusRegister = 0x271F;
         cpu.ExecuteInstruction();
@@ -40,6 +53,13 @@ public sealed class M68000BtstPrefetchTests
         var elapsed = cpu.ExecuteInstruction();
 
         var data = Assert.Single(bus.Accesses.Where(a => a.Address == 0x2000));
+        if (indexed)
+        {
+            var extensionReady = immediate ? Assert.Single(bus.Accesses.Where(a => a.Address == next - 2)).Cycle : priorReady;
+            var refill = Assert.Single(bus.Accesses.Where(a => a.Address == next));
+            Assert.Equal(6, refill.Cycle - extensionReady);
+            Assert.Equal(4 + wait, data.Cycle - refill.Cycle);
+        }
         // CE000 and Moira perform this fetch after the operand read even when
         // DTACK has already carried execution past the nominal cycle count.
         var final = Assert.Single(bus.Accesses.Where(a => a.Cycle > data.Cycle));
