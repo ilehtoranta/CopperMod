@@ -267,6 +267,38 @@ public sealed class M68020AdditionalAgaOperandTests
         Assert.Equal(fetches, bus.InstructionFetchWords);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public void Ec020CompareWordImmediateRefillsInOrderBeforeTheFollowingBranch(int wordOffset)
+    {
+        const uint line = 0x1200;
+        var entry = line + (uint)wordOffset;
+        var bus = new Synthetic.SparseRecordingBus();
+        bus.Initialize(Code, 0x70014E7B, 4); // Enable the instruction cache using MOVEC D0,CACR.
+        bus.Initialize(Code + 4, 0x00024ED0, 4); // JMP (A0)
+        bus.Initialize(entry, 0x0C400001, 4); // CMPI.W #1,D0
+        bus.Initialize(entry + 4, 0x66FA4E71, 4); // BNE to comparison, NOP
+        using var cpu = M68kCoreFactory.Default.CreateA1200Ec020(bus);
+        cpu.Reset(Code, 0x4000);
+        cpu.State.A[0] = entry;
+        cpu.ExecuteInstruction();
+        cpu.ExecuteInstruction();
+
+        bus.Accesses.Clear();
+        cpu.ExecuteInstruction(); // JMP
+        cpu.ExecuteInstruction(); // CMPI
+
+        Assert.Equal(entry + 4, cpu.State.ProgramCounter);
+        Assert.True((cpu.State.StatusRegister & M68kCpuState.Zero) != 0);
+        var expected = wordOffset == 0
+            ? new uint[] { line, line + 4, line + 8 }
+            : new uint[] { line, line + 4, line + 8, line + 12 };
+        Assert.Equal(expected, bus.Accesses
+            .Where(a => a.Kind == M68kBusAccessKind.CpuInstructionFetch && a.Address >= line && a.Address < line + 16)
+            .Select(a => a.Address));
+    }
+
     [Fact]
     public void Ec020MovemPostincrementAccountsForEachBlockingReadOnce()
     {
