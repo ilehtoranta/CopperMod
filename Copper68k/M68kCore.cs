@@ -6988,8 +6988,13 @@ namespace Copper68k
             _dataAccessStackedProgramCounter = extensionAddress;
             _dataReadFaultAccessKind = M68kBusAccessKind.CpuDataRead;
             AddInstructionCyclesFromBase(_instructionCycleFloor, 8);
+            var timedTest = _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
+            if (timedTest)
+                SampleM68000IplAtCurrentBusPhase(immediate: true);
             var value = ReadByte(address);
             State.SetSizedLogicFlags(value, M68kOperandSize.Byte);
+            if (timedTest)
+                CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
             AddInstructionCycles(12);
         }
 
@@ -11946,8 +11951,10 @@ namespace Copper68k
             var timedAbsoluteTest = unary == 0x4A00 && size is M68kOperandSize.Byte or M68kOperandSize.Word &&
                 mode == 7 && reg == 1 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var timedAbsoluteByteTest = timedAbsoluteTest && size == M68kOperandSize.Byte;
-            var timedWordMemoryTest = unary == 0x4A00 && size == M68kOperandSize.Word &&
-                mode is 2 or 3 or 5 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
+            var timedMemoryTest = unary == 0x4A00 &&
+                (size == M68kOperandSize.Word && mode is 2 or 3 or 5 ||
+                 size == M68kOperandSize.Byte && mode == 5) &&
+                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var addressErrorStackedProgramCounterOffset = writesEffectiveAddress &&
                 size == M68kOperandSize.Long &&
                 mode is 4 or 5 or 6
@@ -11998,7 +12005,7 @@ namespace Copper68k
             }
             if (timedAbsoluteWordClear)
                 SampleM68000IplAtQueuedOpcode();
-            if (timedWordMemoryTest && (ea.Address & 1) == 0)
+            if (timedMemoryTest && (size == M68kOperandSize.Byte || (ea.Address & 1) == 0))
                 SampleM68000IplAtCurrentBusPhase(immediate: true);
 
             var value = isMemoryTstLong || timedLongReadModifyWrite
@@ -12020,7 +12027,7 @@ namespace Copper68k
                     break;
                 case 0x4A00:
                     State.SetSizedLogicFlags(value, size);
-                    if (isMemoryTstLong || timedAbsoluteTest || timedWordMemoryTest)
+                    if (isMemoryTstLong || timedAbsoluteTest || timedMemoryTest)
                     {
                         // The tested operand and the successor refill both
                         // complete before the following instruction starts.

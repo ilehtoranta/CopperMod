@@ -620,6 +620,40 @@ public sealed class M68kInterpreterCoreBehaviorTests
 	}
 
 	[Theory]
+	[InlineData(0, 0)]
+	[InlineData(0, 10)]
+	[InlineData(1, 0)]
+	[InlineData(1, 10)]
+	[InlineData(2, 0)]
+	[InlineData(2, 10)]
+	public void ByteDisplacementTestRefillsBeforeTheFollowingWordBranch(int dispatch, int readWait)
+	{
+		var bus = new M68000CycleCountingBus { DataByteReadDelayCycles = readWait };
+		Write(bus.Memory, 0x1000, Words(
+			0x6002, 0x4E71, 0x4A2D, 0x0009, 0x6700, 0x0008, 0x4E71, 0x4E71));
+		bus.Memory[0x2009] = 0xF0;
+		using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+		cpu.Reset(0x1000, 0x8000);
+		cpu.State.A[5] = 0x2000;
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		Assert.Equal(new uint[] { 0x1008, 0x2009, 0x100A }, bus.CpuBusPhases.Select(phase => phase.Address));
+		Assert.Equal(M68kBusAccessKind.CpuDataRead, bus.CpuBusPhases[1].AccessKind);
+		Assert.Equal(M68kBusAccessKind.CpuInstructionFetch, bus.CpuBusPhases[2].AccessKind);
+		Assert.Equal(bus.CpuBusPhases[0].CompletedCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+		Assert.Equal(0x1008u, cpu.State.ProgramCounter);
+		Assert.Equal(0, cpu.State.StatusRegister & M68kCpuState.Zero);
+
+		bus.CpuBusPhases.Clear();
+		cpu.ExecuteInstruction();
+		Assert.Equal(0x100Cu, cpu.State.ProgramCounter);
+		Assert.Equal(new uint[] { 0x100C, 0x100E }, bus.CpuBusPhases.Select(phase => phase.Address));
+	}
+
+	[Theory]
 	[InlineData(0, false)]
 	[InlineData(0, true)]
 	[InlineData(1, false)]
