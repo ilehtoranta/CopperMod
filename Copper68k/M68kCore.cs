@@ -12070,7 +12070,8 @@ namespace Copper68k
                 SampleM68000IplBeforeSequentialRefill(immediate: true);
             else
                 SampleM68000IplAtCurrentBusPhase(immediate: true);
-            var value = destination.Read();
+            // BSET can see an IPL change while its operand read waits for the bus.
+            var value = destination.ReadByte(sampleIplOnReadWait: operation == 3);
             CommitRequiredSequentialFinalPrefetch(requireTransferRetirementEdge: true);
 
             var mask = 1u << (int)(bit & 7);
@@ -16605,7 +16606,7 @@ namespace Copper68k
                 };
             }
 
-            private byte ReadByte()
+            public byte ReadByte(bool sampleIplOnReadWait = false)
             {
                 _cpu._dataAccessStackedProgramCounter = _addressErrorStackedProgramCounter;
                 _cpu._dataReadFaultAccessKind = _readFaultAccessKind;
@@ -16615,7 +16616,7 @@ namespace Copper68k
                 }
 
                 CompleteBeforeReadMemoryAccess();
-                var value = _cpu.ReadByte(Address);
+                var value = _cpu.ReadByte(Address, sampleIplOnReadWait);
                 CompleteReadMemoryAccess();
                 return value;
             }
