@@ -1,5 +1,17 @@
 # Copper68k
 
+## Mainline release 1.5.31
+
+MC68000 indexed `JMP` spends its internal clocks before reading the two
+target words and samples IPL between those reads. Register `NOT.B` samples
+IPL before a waited successor refill in single-instruction and batched
+execution.
+
+With the track-93 disk read aligned, the indexed jump correction makes all
+381 Planet Rocklobster polygon captures match WinUAE 6.0.3. The regression
+covers both indexed addressing forms across all three interpreter dispatch
+modes.
+
 ## Mainline release 1.5.30
 
 MC68000 memory `BSET` refreshes its interrupt sample during a waited operand
