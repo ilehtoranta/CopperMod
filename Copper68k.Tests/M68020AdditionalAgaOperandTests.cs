@@ -207,6 +207,7 @@ public sealed class M68020AdditionalAgaOperandTests
     [InlineData(0x003C, 0x0004, 0x2000, 0x2004)] // ORI to CCR
     [InlineData(0x023C, 0x00FB, 0x2004, 0x2000)] // ANDI to CCR
     [InlineData(0x0A3C, 0x0004, 0x2000, 0x2004)] // EORI to CCR
+    [InlineData(0x003C, 0x0004, 0x0000, 0x0004)] // User-mode ORI to CCR
     public void Ec020ImmediateLogicalStatusOperationsUseTwelveNativeClocks(
         ushort opcode, ushort operand, ushort status, ushort result)
     {
@@ -221,6 +222,30 @@ public sealed class M68020AdditionalAgaOperandTests
         Assert.Equal(result, cpu.State.StatusRegister);
         Assert.Equal(Code + 4, cpu.State.ProgramCounter);
         Assert.Equal(12, cpu.State.NativeCycles);
+    }
+
+    [Theory]
+    [InlineData(0x007C)]
+    [InlineData(0x027C)]
+    [InlineData(0x0A7C)]
+    public void Ec020UserModeLogicalToSrTrapsBeforeFetchingImmediate(ushort opcode)
+    {
+        const uint entry = Code + 2; // The immediate occupies a different fetch longword.
+        const uint handler = Code + 0x40;
+        var bus = new Synthetic.SparseRecordingBus();
+        bus.Initialize(entry, opcode, 2);
+        bus.Initialize(entry + 2, 0x2000, 2);
+        bus.Initialize(8 * 4, handler, 4);
+        using var cpu = M68kCoreFactory.Default.CreateA1200Ec020(bus);
+        cpu.Reset(entry, 0x4000);
+        cpu.State.StatusRegister = 0x0004;
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(handler, cpu.State.ProgramCounter);
+        Assert.Equal(entry, bus.Peek(0x3FFA, 4));
+        Assert.Equal(0x0004u, bus.Peek(0x3FF8, 2));
+        Assert.DoesNotContain(bus.Accesses, access =>
+            access.Kind == M68kBusAccessKind.CpuInstructionFetch && access.Address == entry + 2);
     }
 
     [Fact]

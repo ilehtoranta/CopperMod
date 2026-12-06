@@ -8545,9 +8545,16 @@ namespace Copper68k
             BeginInstruction(opcode);
             var instructionPc = State.ProgramCounter;
             _ = FetchWord();
+            var status = State.StatusRegister;
+            var targetsSr = (opcode & 0x0040) != 0;
+            if (targetsSr && (status & M68kCpuState.Supervisor) == 0)
+            {
+                RaiseFormat0Exception(8, instructionPc, M68kInstructionTimingKey.PrivilegeViolation);
+                return true;
+            }
+
             var immediate = FetchWord();
             var operation = opcode & 0x0F00;
-            var status = State.StatusRegister;
             var result = operation switch
             {
                 0x0000 => status | immediate,
@@ -8556,16 +8563,10 @@ namespace Copper68k
                 _ => status
             };
 
-            if ((opcode & 0x0040) == 0)
+            if (!targetsSr)
             {
                 State.StatusRegister = (ushort)((State.StatusRegister & 0xFFE0) | (result & 0x001F));
                 CompleteImmediateLogicalStatusTiming(M68kInstructionTimingKey.ImmediateWordToConditionCodeRegister);
-                return true;
-            }
-
-            if ((State.StatusRegister & M68kCpuState.Supervisor) == 0)
-            {
-                RaiseFormat0Exception(8, instructionPc, M68kInstructionTimingKey.PrivilegeViolation);
                 return true;
             }
 
