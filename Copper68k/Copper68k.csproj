@@ -9,9 +9,9 @@
     <Title>Copper68k</Title>
     <Authors>Ilkka Lehtoranta</Authors>
     <Description>Reusable Motorola 68000-family CPU emulation core with cycle-aware interpreter backends and an opt-in MC68040 JIT.</Description>
-    <Version>1.5.29</Version>
-    <PackageVersion>1.5.29</PackageVersion>
-    <PackageReleaseNotes>Correct MC68000 indexed BTST bus timing for register-supplied and immediate bit numbers. Spend the indexed address calculation clocks before the extension refills the queue, preserving the nominal instruction length.</PackageReleaseNotes>
+    <Version>1.5.30</Version>
+    <PackageVersion>1.5.30</PackageVersion>
+    <PackageReleaseNotes>Refresh the MC68000 memory BSET interrupt sample during operand read waits so an interrupt raised before the final denied bus slot can be recognized at BSET retirement.</PackageReleaseNotes>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ilehtoranta/CopperMod</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ilehtoranta/CopperMod.git</RepositoryUrl>

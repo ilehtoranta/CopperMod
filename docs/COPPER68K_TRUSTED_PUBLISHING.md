@@ -21,6 +21,11 @@ owner profile, not an email address or credential; no GitHub secret is needed.
 
 ## Approved releases
 
+Revision `1.5.30` was authorized on 2026-12-06. It promotes the qualified
+MC68000 memory `BSET` operand-read interrupt sampling correction from
+`d2655cd`. Publish with the explicit `copper68k-v1.5.30` tag. The CPU,
+accepted synthetic coverage, AHX and package-content gates remain required.
+
 Revision `1.5.29` was authorized on 2026-12-06. It promotes the qualified
 MC68000 indexed `BTST` bus-timing correction from `519c188`. Publish with
 the explicit `copper68k-v1.5.29` tag. The CPU, accepted synthetic coverage,

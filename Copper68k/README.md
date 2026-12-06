@@ -1,5 +1,17 @@
 # Copper68k
 
+## Mainline release 1.5.30
+
+MC68000 memory `BSET` refreshes its interrupt sample during a waited operand
+read. An interrupt that reaches the pins by the final denied bus slot can be
+recognized when `BSET` retires. The indexed regression checks the stacked PC
+and status register across all three interpreter dispatch modes and covers an
+uncontended read and a late assertion at the bus grant.
+
+A CopperScreen replay built with the correction matches all 200,364 normalized
+RGB pixels of WinUAE 6.0.3 frame 6903 in 40kb Tracktro. Electrical confirmation
+of the operand-wait sample on a physical MC68000 remains open.
+
 ## Mainline release 1.5.29
 
 MC68000 indexed `BTST` spends two address calculation clocks before the index
