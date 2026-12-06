@@ -6184,6 +6184,21 @@ namespace Copper68k
             PlannedRetireMode retireMode)
         {
             context.PendingInternalCycles = 0;
+            if ((context.LastOpcode & 0xFFF8) == 0x4600 &&
+                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames &&
+                !_useM68020BriefIndexedAddressing &&
+                context.PrefetchCount != 0 && context.PrefetchAddress == context.ProgramCounter)
+            {
+                // Preserve NOT.B's pre-refill IPL sample across a batch deadline.
+                var successorReady = context.PrefetchReadyCycle0;
+                context.Cycles = Math.Max(context.Cycles, successorReady);
+                context.RetireBusCycle = Math.Max(context.RetireBusCycle, successorReady);
+                var timingToken = context.Cycles == successorReady ? context.PrefetchTimingToken0 : 0;
+                context.InstructionInterruptSample = new M68000InterruptSample(
+                    context.Cycles, timingToken, Immediate: true);
+                RegisterDeferredInterruptSamples(in context);
+            }
+
             if (retireMode == PlannedRetireMode.SequentialOneWordRefill)
             {
                 System.Diagnostics.Debug.Assert(context.PrefetchCount == 1);
@@ -11293,21 +11308,31 @@ namespace Copper68k
                     return true;
                 }
 
-                var timedAbsoluteLongJump = mode == 7 && reg == 1 &&
-                    _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames &&
+                var busTiming = _m68000BusCycleTiming;
+                var timedM68000 = busTiming is not null && !UsesFormatWordExceptionFrames &&
                     !_useM68020BriefIndexedAddressing;
-                var ea = timedAbsoluteLongJump
+                var timedAbsoluteLongJump = timedM68000 && mode == 7 && reg == 1;
+                var timedIndexedJump = timedM68000 && (mode == 6 || (mode == 7 && reg == 3));
+                var ea = timedAbsoluteLongJump || timedIndexedJump
                     ? ResolveEaWithoutPrefetchTopUp(mode, reg, M68kOperandSize.Long, addressOnly: true)
                     : ResolveEa(mode, reg, M68kOperandSize.Long, addressOnly: true);
+                var jumpCycles = GetJmpCycles(mode, reg);
+                if (timedIndexedJump)
+                {
+                    // The queued index extension is followed by six internal
+                    // clocks, then the two target fetches.
+                    AdvanceM68000InternalCyclesAfterBusTransfer(busTiming!, jumpCycles - 8);
+                }
                 if (timedAbsoluteLongJump)
                 {
                     // The low target word supplies the last extension. Poll
                     // IPL on that transfer before refilling at the jump target.
                     SampleM68000IplAtCurrentBusPhase(immediate: true);
                 }
-                AddInstructionCycles(GetJmpCycles(mode, reg));
-                var targetQueueReady = BranchTo(ea.Address, targetStackedProgramCounter);
-                if (timedAbsoluteLongJump)
+                AddInstructionCycles(jumpCycles);
+                var targetQueueReady = BranchTo(
+                    ea.Address, targetStackedProgramCounter, sampleIplAfterOpcode: timedIndexedJump);
+                if (timedAbsoluteLongJump || timedIndexedJump)
                 {
                     _cpuRetireBusCycle = Math.Max(_cpuRetireBusCycle, targetQueueReady);
                     _exceptionEntryNotBeforeCycle = Math.Max(_exceptionEntryNotBeforeCycle, targetQueueReady);
@@ -11824,6 +11849,13 @@ namespace Copper68k
             {
                 // MC68000 refills IRC before its two internal clear clocks.
                 CompleteM68000PrefetchWithInternalTail(6, 2, sampleIplBeforeFetch: true);
+            }
+            else if (operation == 0x4600 && size == M68kOperandSize.Byte &&
+                _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames &&
+                !_useM68020BriefIndexedAddressing)
+            {
+                // A contended successor refill does not move NOT.B's IPL poll.
+                SampleM68000IplBeforeSequentialRefill(immediate: true);
             }
 
             ExecuteDataRegisterUnaryOperationWithoutCycles(operation, register, size);
@@ -13856,7 +13888,7 @@ namespace Copper68k
             FlushPrefetch();
         }
 
-        private long BranchTo(uint target, uint stackedProgramCounter)
+        private long BranchTo(uint target, uint stackedProgramCounter, bool sampleIplAfterOpcode = false)
         {
             if ((target & 1) != 0)
             {
@@ -13869,7 +13901,7 @@ namespace Copper68k
             }
 
             SetProgramCounterAndFlushPrefetch(target);
-            return FullPrefetch(target);
+            return FullPrefetch(target, sampleIplAfterOpcode);
         }
 
         private void BranchToAndPrimeTargetOpcode(uint target, uint stackedProgramCounter)
@@ -14270,7 +14302,7 @@ namespace Copper68k
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private long FullPrefetch(uint address)
+        private long FullPrefetch(uint address, bool sampleIplAfterOpcode = false)
         {
             if (_hasPendingPrefetch &&
                 _pendingPrefetchAddressPhaseIssued &&
@@ -14297,6 +14329,8 @@ namespace Copper68k
             _prefetchDeferredCpuBusBatchEligible0 = false;
             _prefetchDeferredCpuBusBatchEligible1 = false;
             TopUpPrefetchOne();
+            if (sampleIplAfterOpcode)
+                SampleM68000IplAtQueuedOpcode();
             return TopUpPrefetchOne(
                 out _,
                 M68kInstructionFetchPublicationPhase.Required,

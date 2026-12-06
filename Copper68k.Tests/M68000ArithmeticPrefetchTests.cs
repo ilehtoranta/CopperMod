@@ -458,7 +458,125 @@ public sealed class M68000ArithmeticPrefetchTests
         Assert.True(cpu.State.GetFlag(M68kCpuState.Extend));
     }
 
-    private sealed class WaitedFetchBus(uint finalAddress, bool waitedDataRead = false) : IM68kBus, IM68000BusCycleTiming
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    public void NotByteRegisterSamplesIplBeforeAWaitedFinalRefill(int dispatch, bool batch)
+    {
+        var bus = new WaitedFetchBus(0x1008)
+        {
+            Words =
+            {
+                [0x1000] = 0x6002, // Prime the queue at $1004.
+                [0x1004] = 0x4606, // NOT.B D6
+                [0x1006] = 0x4E71,
+                [0x1008] = 0x4E71,
+                [0x100A] = 0x4E71
+            }
+        };
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.StatusRegister = 0x2010;
+        cpu.State.D[6] = 0x12345600;
+        cpu.ExecuteInstruction();
+        var startCycle = cpu.State.Cycles;
+        var pinRise = startCycle + 4;
+
+        if (batch)
+        {
+            var boundary = new TraceBatchBoundary();
+            Assert.Equal(1, ((IM68kBatchCore)cpu).ExecuteInstructions(2, pinRise, boundary));
+            Assert.Equal(1, boundary.BatchedInstructions);
+        }
+        else
+        {
+            cpu.ExecuteInstruction();
+        }
+
+        var refill = bus.Fetches[^1];
+        var interrupt = (IM68000InterruptRecognition)cpu;
+        Assert.Equal(0x1008u, refill.Address);
+        Assert.True(refill.RequestedCycle < pinRise && pinRise < refill.ReadyCycle);
+        Assert.Equal(startCycle, interrupt.LastInterruptSampleCycle);
+        Assert.False(interrupt.HasRecognizedInterrupt(3, pinRise, interruptMask: 0));
+        Assert.Equal(refill.ReadyCycle, cpu.State.Cycles);
+        Assert.Equal(0x123456FFu, cpu.State.D[6]);
+        Assert.True(cpu.State.GetFlag(M68kCpuState.Extend));
+
+        cpu.ExecuteInstruction();
+
+        Assert.True(interrupt.HasRecognizedInterrupt(3, pinRise, interruptMask: 0));
+    }
+
+    [Theory]
+    [InlineData(0, 0x4EF0)]
+    [InlineData(1, 0x4EF0)]
+    [InlineData(2, 0x4EF0)]
+    [InlineData(0, 0x4EFB)]
+    [InlineData(1, 0x4EFB)]
+    [InlineData(2, 0x4EFB)]
+    public void IndexedJumpSpendsSixClocksBeforeRefillingOnlyTheTarget(int dispatch, ushort opcode)
+    {
+        const uint target = 0x1020;
+        var bus = new WaitedFetchBus(target + 2)
+        {
+            Words =
+            {
+                [0x1000] = 0x6002, // Prime the queue at $1004.
+                [0x1004] = opcode,
+                [0x1006] = 0x1004, // 4(An,D1.W) or 4(PC,D1.W)
+                [0x1008] = 0x4E71,
+                [target] = 0x4E71,
+                [target + 2] = 0x4E71
+            }
+        };
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[0] = 0x1006;
+        cpu.State.D[1] = 0x0016;
+        cpu.ExecuteInstruction();
+        var startCycle = cpu.State.Cycles;
+        bus.Fetches.Clear();
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(target, cpu.State.ProgramCounter);
+        Assert.Equal(new[] { target, target + 2 }, bus.Fetches.Select(fetch => fetch.Address));
+        Assert.Equal(startCycle + 6 + bus.M68000BusCycleStartDelay, bus.Fetches[0].RequestedCycle);
+        Assert.Equal(bus.Fetches[1].ReadyCycle, cpu.State.Cycles);
+        Assert.Equal(bus.Fetches[0].ReadyCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+    }
+
+    private sealed class TraceBatchBoundary : IM68kBusAccessTraceBatchBoundary, IM68kPureCpuTraceBatchBoundary
+    {
+        internal int BatchedInstructions { get; private set; }
+
+        public bool BeforeInstruction() => true;
+        public void AfterInstruction(long previousCycle, long currentCycle) { }
+
+        public bool TryBeginBusAccessTraceBatch(M68kCpuState state, long targetCycle, out long batchTargetCycle)
+        {
+            batchTargetCycle = targetCycle;
+            return true;
+        }
+
+        public void AfterBusAccessTraceBatch(long previousCycle, long currentCycle, int instructionCount)
+            => BatchedInstructions += instructionCount;
+
+        public bool TryBeginPureCpuTraceBatch(M68kCpuState state, long targetCycle, out long batchTargetCycle)
+        {
+            batchTargetCycle = targetCycle;
+            return false;
+        }
+
+        public void AfterPureCpuTraceBatch(long previousCycle, long currentCycle, int instructionCount) { }
+    }
+
+    private sealed class WaitedFetchBus(uint finalAddress, bool waitedDataRead = false)
+        : IM68kBus, IM68000BusCycleTiming, IM68kFixedPlanRunBus
     {
         internal Dictionary<uint, ushort> Words { get; } = [];
         internal List<(uint Address, long RequestedCycle, long ReadyCycle)> Fetches { get; } = [];
@@ -466,6 +584,12 @@ public sealed class M68000ArithmeticPrefetchTests
         internal long? OperandReadyCycle { get; private set; }
         public int M68000BusCycleStartDelay => 2;
         public bool RequiresExactM68000PipelineFallback => true;
+
+        public bool TryGetFixedPlanRunWindow(uint address, out M68kFixedPlanRunWindow window)
+        {
+            window = default;
+            return false;
+        }
 
         public M68000BusAccessTiming GetM68000BusAccessTiming(
             uint address, M68kOperandSize size, M68kBusAccessKind kind, bool write, long requested, long completed)
