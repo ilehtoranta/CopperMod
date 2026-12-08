@@ -13212,6 +13212,13 @@ namespace Copper68k
             var directionMemoryToRegisters = (opcode & 0x0400) != 0;
             var mode = (opcode >> 3) & 7;
             var reg = opcode & 7;
+            if (directionMemoryToRegisters && mode == 3 &&
+                _m68000BusCycleTiming is not null && !_useM68020BriefIndexedAddressing)
+            {
+                // Postincrement loads sample IPL before the mask refill. An
+                // interrupt arriving during the loads waits for the successor.
+                SampleM68000IplAtCurrentBusPhase(immediate: true);
+            }
             var m68000LongPredecrementStore = !directionMemoryToRegisters && mode == 4 &&
                 size == M68kOperandSize.Long && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames;
             var registerMask = m68000LongPredecrementStore

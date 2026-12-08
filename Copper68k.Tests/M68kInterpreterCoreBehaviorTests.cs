@@ -758,6 +758,46 @@ public sealed class M68kInterpreterCoreBehaviorTests
 		Assert.Equal(0x2000u, cpu.State.A[1]);
 	}
 
+	[Theory]
+	[InlineData(0, false)]
+	[InlineData(0, true)]
+	[InlineData(1, false)]
+	[InlineData(1, true)]
+	[InlineData(2, false)]
+	[InlineData(2, true)]
+	public void PostincrementMovemDefersInterruptThatArrivesDuringTheLoads(int dispatch, bool longOperands)
+	{
+		var bus = new M68000CycleCountingBus
+		{
+			DelayedInstructionFetchAddress = 0x1008,
+			DelayedInstructionFetchCycles = 10
+		};
+		var opcode = longOperands ? (ushort)0x4CDF : (ushort)0x4C9F;
+		Write(bus.Memory, 0x1000, Words(0x6002, 0x4E71, opcode, 0x0001, 0x4E75, 0x4E71));
+		Write(bus.Memory, 0x8000, longOperands ? Words(0xCAFE, 0x1234, 0, 0x1100) : Words(0xCAFE, 0, 0x1100));
+		Write(bus.Memory, 0x1100, Words(0x4E71, 0x4E71));
+		using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+		cpu.Reset(0x1000, 0x8000);
+		cpu.ExecuteInstruction();
+		bus.CpuBusPhases.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var phases = bus.CpuBusPhases;
+		var interrupt = (IM68000InterruptRecognition)cpu;
+		Assert.Equal(0x1008u, phases[0].Address);
+		Assert.Equal(0x100Au, phases[^1].Address);
+		Assert.Equal(0x1008u, cpu.State.ProgramCounter);
+		Assert.InRange(interrupt.LastInterruptSampleCycle, 0, phases[0].RequestedCycle);
+		var pinRise = phases[1].CompletedCycle;
+		Assert.False(interrupt.HasRecognizedInterrupt(6, pinRise, 0));
+
+		cpu.ExecuteInstruction();
+
+		Assert.Equal(0x1100u, cpu.State.ProgramCounter);
+		Assert.True(interrupt.HasRecognizedInterrupt(6, pinRise, 0));
+	}
+
 	[Fact]
 	public void CpuDataReadWaitsBehindPendingPrefetch()
 	{
