@@ -11052,10 +11052,10 @@ namespace Copper68k
             _ = FetchWord();
             var destination = (opcode >> 9) & 7;
             var source = opcode & 7;
-            var displacement = unchecked((int)(short)FetchWord());
             var sourceAddress = State.A[source];
             var value = ReadLong(sourceAddress);
             WriteGeneralRegister(true, source, sourceAddress + 4);
+            var displacement = unchecked((int)(short)FetchWord());
             var destinationAddress = unchecked((uint)(State.A[destination] + displacement));
             WriteLong(destinationAddress, value);
             SetMoveFlags(value, M68kOperandSize.Long);
@@ -15800,6 +15800,7 @@ namespace Copper68k
                 return;
             }
 
+            PrefetchA1200Successor(fillHoldingTail: true);
             WriteWord(State.A[opcode & 7], State.StatusRegister);
             CompleteTiming(M68kInstructionTimingKey.MoveWordStatusRegisterToAddressIndirect);
         }

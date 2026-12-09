@@ -302,6 +302,53 @@ public sealed class M68020InterpreterTests
 	}
 
 	[Fact]
+	public void Ec020FetchesTheSuccessorBeforeStoringSrThroughA7()
+	{
+		const uint opcode = 0x00F80B16;
+		const uint stack = 0x001FFFBE;
+		var bus = new Synthetic.SparseRecordingBus();
+		bus.Initialize(opcode, 0x40D7, 2); // MOVE SR,(A7)
+		bus.Initialize(opcode + 2, 0x4E714E71, 4);
+		var cpu = new M68020Interpreter(bus, M68020CpuProfile.A1200Ec02014Mhz);
+		cpu.Reset(opcode, stack);
+		bus.Accesses.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var refill = bus.Accesses.FindIndex(a =>
+			a.Kind == M68kBusAccessKind.CpuInstructionFetch && a.Address == opcode + 2);
+		var store = bus.Accesses.FindIndex(a =>
+			a.Kind == M68kBusAccessKind.CpuDataWrite && a.Address == stack);
+		Assert.True(refill >= 0 && refill < store, string.Join(", ", bus.Accesses));
+		Assert.Equal(cpu.State.StatusRegister, bus.Accesses[store].Value);
+	}
+
+	[Fact]
+	public void Ec020ReadsPostincrementLongBeforeFetchingDestinationDisplacement()
+	{
+		const uint opcode = 0x00F81002;
+		const uint source = 0x00003000;
+		var bus = new Synthetic.SparseRecordingBus();
+		bus.Initialize(opcode, 0x2B5F, 2); // MOVE.L (A7)+,8(A5)
+		bus.Initialize(opcode + 2, 8, 2);
+		bus.Initialize(source, 0x12345678, 4);
+		var cpu = new M68020Interpreter(bus, M68020CpuProfile.A1200Ec02014Mhz);
+		cpu.Reset(opcode, source);
+		cpu.State.A[5] = 0x4000;
+		bus.Accesses.Clear();
+
+		cpu.ExecuteInstruction();
+
+		var read = bus.Accesses.FindIndex(a =>
+			a.Kind == M68kBusAccessKind.CpuDataRead && a.Address == source);
+		var extension = bus.Accesses.FindIndex(a =>
+			a.Kind == M68kBusAccessKind.CpuInstructionFetch && a.Address == opcode + 2);
+		Assert.True(read >= 0 && read < extension, string.Join(", ", bus.Accesses));
+		Assert.Equal(source + 4, cpu.State.A[7]);
+		Assert.Equal(0x12345678u, bus.Peek(0x4008, 4));
+	}
+
+	[Fact]
 	public void MoveStatusRegisterToAddressIndirectWritesEntireStatusWithoutChangingIt()
 	{
 		var bus = new ZeroWaitCodeBus();
