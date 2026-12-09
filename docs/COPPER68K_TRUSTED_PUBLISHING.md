@@ -21,6 +21,9 @@ owner profile, not an email address or credential; no GitHub secret is needed.
 
 ## Approved releases
 
+Revision 1.5.33 promotes the MOVEM IPL fix (94d5094) and SR privilege
+fix (e8230bc). Publish with copper68k-v1.5.33 and the required release gates.
+
 Revision 1.5.32 was authorized on 2026-12-06. It promotes the qualified
 MC68000 displacement TST.B operand sample and successor fetch fix from
 32866bd. Publish with the explicit copper68k-v1.5.32 tag. The CPU,

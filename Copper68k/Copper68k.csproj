@@ -9,9 +9,9 @@
     <Title>Copper68k</Title>
     <Authors>Ilkka Lehtoranta</Authors>
     <Description>Reusable Motorola 68000-family CPU emulation core with cycle-aware interpreter backends and an opt-in MC68040 JIT.</Description>
-    <Version>1.5.32</Version>
-    <PackageVersion>1.5.32</PackageVersion>
-    <PackageReleaseNotes>Sample interrupts before the MC68000 TST.B displacement operand read and complete the successor fetch before the instruction retires.</PackageReleaseNotes>
+    <Version>1.5.33</Version>
+    <PackageVersion>1.5.33</PackageVersion>
+    <PackageReleaseNotes>Sample IPL before timed postincrement MOVEM loads and check 68EC020 SR privilege before fetching a logical immediate.</PackageReleaseNotes>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ilehtoranta/CopperMod</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ilehtoranta/CopperMod.git</RepositoryUrl>

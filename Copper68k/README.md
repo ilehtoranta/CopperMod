@@ -1,5 +1,9 @@
 # Copper68k
 
+## Mainline release 1.5.33
+
+Sample IPL before timed postincrement MOVEM loads and check 68EC020 SR privilege before fetching a logical immediate.
+
 ## Mainline release 1.5.32
 
 The MC68000 displacement TST.B instruction samples IPL before the byte read
