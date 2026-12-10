@@ -1763,8 +1763,14 @@ public sealed class M68kInterpreterCoreBehaviorTests
 
 			var phases = bus.CpuBusPhases;
 			Assert.Equal(addresses.Select(address => (uint)address), phases.Select(phase => phase.Address));
-			Assert.Equal(samplePhase < 0 ? entryReady : phases[samplePhase].CompletedCycle,
-				((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
+			var sampleCycle = samplePhase < 0 ? entryReady : phases[samplePhase].CompletedCycle;
+			if (samplePhase >= 0 && phases[samplePhase] is { IsWrite: true, Address: 0x3000 } &&
+				phases[samplePhase + 1] is { IsWrite: true, Address: 0x3002 } waitedLowWord)
+			{
+				// A poll armed by the first write observes the last denied slot of the second.
+				sampleCycle = waitedLowWord.CompletedCycle - 4;
+			}
+			Assert.Equal(sampleCycle, ((IM68000InterruptRecognition)cpu).LastInterruptSampleCycle);
 			if (sourceMode == 4)
 				Assert.Equal(entryReady + 2, phases[0].RequestedCycle);
 			if (destinationMode == 6)

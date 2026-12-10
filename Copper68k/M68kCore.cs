@@ -15316,7 +15316,7 @@ namespace Copper68k
                 requestedCycle,
                 cycle);
             if (sampleIplOnReadWait)
-                SampleM68000IplOnReadWait(requestedCycle, cycle);
+                SampleM68000IplOnOperandWait(requestedCycle, cycle);
             RecordCpuBusPhase(
                 busAddress,
                 M68kOperandSize.Byte,
@@ -15347,7 +15347,7 @@ namespace Copper68k
                 requestedCycle,
                 cycle);
             if (sampleIplOnReadWait)
-                SampleM68000IplOnReadWait(requestedCycle, cycle);
+                SampleM68000IplOnOperandWait(requestedCycle, cycle);
             RecordCpuBusPhase(
                 busAddress,
                 M68kOperandSize.Word,
@@ -15358,7 +15358,7 @@ namespace Copper68k
             return value;
         }
 
-        private void SampleM68000IplOnReadWait(long requestedCycle, long completedCycle)
+        private void SampleM68000IplOnOperandWait(long requestedCycle, long completedCycle)
         {
             var slot = _m68000BusCycleTiming!.M68000BusCycleStartDelay;
             if (slot != 2 || _cpuBusCycle != completedCycle + slot ||
@@ -15475,7 +15475,7 @@ namespace Copper68k
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void WriteWord(uint address, ushort value)
+        private void WriteWord(uint address, ushort value, bool sampleIplOnWriteWait = false)
         {
             if (!_useM68020BriefIndexedAddressing && (address & 1) != 0)
             {
@@ -15493,6 +15493,8 @@ namespace Copper68k
                 isWrite: true,
                 requestedCycle,
                 cycle);
+            if (sampleIplOnWriteWait)
+                SampleM68000IplOnOperandWait(requestedCycle, cycle);
             RecordCpuBusPhase(
                 busAddress,
                 M68kOperandSize.Word,
@@ -15514,9 +15516,11 @@ namespace Copper68k
                 (!_useM68020BriefIndexedAddressing && GetCpuBusAddress(address) == 0x00fffffe))
             {
                 WriteWord(address, (ushort)(value >> 16));
-                if (moveIplSample == M68000LongMoveIplSample.BetweenWrites)
+                var sampleIplBetweenWrites = moveIplSample == M68000LongMoveIplSample.BetweenWrites &&
+                    _instructionInterruptSampleCycle == long.MinValue;
+                if (sampleIplBetweenWrites)
                     SampleM68000IplAtCurrentBusPhase(immediate: true);
-                WriteWord(unchecked(address + 2), (ushort)value);
+                WriteWord(unchecked(address + 2), (ushort)value, sampleIplOnWriteWait: sampleIplBetweenWrites);
                 if (moveIplSample is M68000LongMoveIplSample.AfterWrites or M68000LongMoveIplSample.ImmediatelyAfterWrites)
                 {
                     // This poll uses the physical write completion. The pin can

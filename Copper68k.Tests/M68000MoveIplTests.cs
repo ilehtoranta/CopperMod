@@ -406,6 +406,49 @@ public sealed class M68000MoveIplTests
         Assert.True(recognition.HasRecognizedInterrupt(1, pinChange, 0));
     }
 
+    [Theory]
+    [InlineData(0, 0, 0)]
+    [InlineData(0, 2, 0)]
+    [InlineData(0, 20, 0)]
+    [InlineData(1, 20, 0)]
+    [InlineData(2, 20, 0)]
+    [InlineData(1, 20, 2)]
+    public void IndexedLongToIndirectSamplesIplDuringWaitedLowWrite(
+        int dispatch, int writeWait, int pinDelay)
+    {
+        const uint destination = 0x2000;
+        var bus = new WaitedWriteBus { WaitedAddress = destination + 2, WriteWait = writeWait };
+        bus.Words[0x1000] = 0x6002; // Taken branch fills the opcode queue.
+        bus.Words[0x1004] = 0x2CB0; // MOVE.L (A0,D1.L),(A6)
+        bus.Words[0x1006] = 0x1800;
+        bus.Words[0x1008] = 0x4E71;
+        bus.Words[0x100A] = 0x4E71;
+        bus.Words[0x2104] = 0x017D;
+        bus.Words[0x2106] = 0xBC16;
+        using var cpu = new M68kInterpreter(bus, (M68kOpcodePlanDispatch)dispatch);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[0] = 0x2100;
+        cpu.State.D[1] = 4;
+        cpu.State.A[6] = destination;
+        cpu.State.StatusRegister = M68kCpuState.Supervisor;
+        cpu.ExecuteInstruction();
+        bus.Accesses.Clear();
+
+        cpu.ExecuteInstruction();
+
+        var highWrite = Assert.Single(bus.Accesses, access => access.Address == destination);
+        var lowWrite = Assert.Single(bus.Accesses, access => access.Address == destination + 2);
+        var refill = Assert.Single(bus.Accesses, access => access.Address == 0x100A);
+        Assert.Equal((ushort)0x017D, bus.Words[destination]);
+        Assert.Equal((ushort)0xBC16, bus.Words[destination + 2]);
+        Assert.Equal(highWrite.Cycle + 4 + writeWait, lowWrite.Cycle);
+        Assert.True(lowWrite.Cycle < refill.Cycle);
+        var sample = writeWait == 0 ? highWrite.Cycle : lowWrite.Cycle - 4;
+        var recognition = (IM68000InterruptRecognition)cpu;
+        Assert.Equal(sample, recognition.LastInterruptSampleCycle);
+        Assert.Equal(pinDelay == 0, recognition.HasRecognizedInterrupt(3, sample + pinDelay, 0));
+    }
+
     private sealed class WaitedWriteBus : IM68kBus, IM68000BusCycleTiming
     {
         internal Dictionary<uint, ushort> Words { get; } = [];
