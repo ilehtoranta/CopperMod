@@ -19,7 +19,7 @@
     <Using Include="Xunit" />
     <ProjectReference Include="..\CopperMod.Amiga.CyberGraphics\CopperMod.Amiga.CyberGraphics.csproj" />
     <ProjectReference Include="..\CopperMod.Amiga\CopperMod.Amiga.csproj" />
-    <ProjectReference Include="..\Copper68k\Copper68k.csproj" />
+    <PackageReference Include="Copper68k" Version="[1.5.33]" />
   </ItemGroup>
 
 </Project>
