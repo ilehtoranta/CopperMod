@@ -14983,6 +14983,14 @@ namespace Copper68k
                 SampleM68000IplAtCurrentBusPhase(immediate: true);
 
             PrefetchFallthroughBeforeMemoryWriteback();
+            if (sourceMode == 7 && sourceRegister == 4 && size == M68kOperandSize.Long &&
+                destinationMode is 2 or 3 && _m68000BusCycleTiming is not null &&
+                UsesFormatWordExceptionFrames && !_useM68020BriefIndexedAddressing)
+            {
+                // MC68010 immediate longword stores through An leave the
+                // successor opcode queued and refill IRC after both writes.
+                return sampleIplBetweenWords;
+            }
             if (sourceMode == 7 && _m68000BusCycleTiming is not null && !UsesFormatWordExceptionFrames)
             {
                 if (sourceRegister is 1 or 4 && IsTimedM68000LongMove(size))

@@ -325,6 +325,35 @@ public sealed class M68000MoveIplTests
     }
 
     [Theory]
+    [InlineData(0x20BC, false)] // MOVE.L #imm,(A0)
+    [InlineData(0x20FC, true)]  // MOVE.L #imm,(A0)+
+    public void M68010ImmediateLongToIndirectRefillsAfterBothDestinationWrites(
+        ushort opcode, bool postincrement)
+    {
+        var bus = new WaitedWriteBus { WriteWait = 0 };
+        bus.Words[0x1000] = 0x6002;
+        bus.Words[0x1004] = opcode;
+        bus.Words[0x1006] = 0x1234;
+        bus.Words[0x1008] = 0xABCD;
+        bus.Words[0x100A] = 0x4E71;
+        bus.Words[0x100C] = 0x4E71;
+        using var cpu = new M68010Interpreter(bus);
+        cpu.Reset(0x1000, 0x3000);
+        cpu.State.A[0] = 0x2000;
+        cpu.State.StatusRegister = M68kCpuState.Supervisor;
+        cpu.ExecuteInstruction();
+        bus.Accesses.Clear();
+
+        cpu.ExecuteInstruction();
+
+        Assert.Equal(new uint[] { 0x1008, 0x100A, 0x2000, 0x2002, 0x100C },
+            bus.Accesses.Select(access => access.Address));
+        Assert.Equal((ushort)0x1234, bus.Words[0x2000]);
+        Assert.Equal((ushort)0xABCD, bus.Words[0x2002]);
+        Assert.Equal(postincrement ? 0x2004u : 0x2000u, cpu.State.A[0]);
+    }
+
+    [Theory]
     [InlineData(0, 0x156B)]
     [InlineData(1, 0x156B)]
     [InlineData(2, 0x156B)]
