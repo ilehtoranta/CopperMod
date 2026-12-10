@@ -43,7 +43,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\Copper68k\Copper68k.csproj" />
+    <PackageReference Include="Copper68k" Version="[1.5.33]" />
     <PackageReference Include="HotPathGuard.Abstractions" Version="0.1.0" />
     <PackageReference Include="HotPathGuard.Analyzers" Version="0.1.0" PrivateAssets="all" />
   </ItemGroup>
