@@ -29,4 +29,14 @@
     <PackageReference Include="Terminal.Gui" Version="2.4.1" />
   </ItemGroup>
 
+  <!-- The player hosts the exporter in-process. Only the standalone tools
+       executable needs its own runtime configuration. -->
+  <Target Name="ExcludeToolsRuntimeConfigFromPlayerBundle" AfterTargets="PrepareForBundle"
+          Condition="'$(PublishSingleFile)' == 'true'">
+    <ItemGroup>
+      <FilesToBundle Remove="@(FilesToBundle)"
+                     Condition="'%(FilesToBundle.RelativePath)' == 'CopperMod.Tools.runtimeconfig.json'" />
+    </ItemGroup>
+  </Target>
+
 </Project>
