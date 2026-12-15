@@ -803,7 +803,6 @@ internal sealed class MmdSong : IModuleSong, IAmigaHardwareStateProvider, IModul
         initialOffset = FloorToEvenByteCount(Clamp(initialOffset, 0, sampleLength));
         voice.PaulaInitialSampleOffset = voice.SampleWindowOffset + initialOffset;
         voice.PaulaPointerUpdatedThisTick = true;
-        voice.PaulaStartDelaySeconds = MmdConstants.PaulaDmaStartDelaySeconds;
         voice.PendingReloadLeftSamples = Array.Empty<float>();
         voice.PendingReloadRightSamples = Array.Empty<float>();
         voice.PendingReloadSampleLength = 0;
@@ -840,7 +839,6 @@ internal sealed class MmdSong : IModuleSong, IAmigaHardwareStateProvider, IModul
         voice.PaulaReloadSampleLength = 0;
         voice.PaulaReloadsSilence = false;
         voice.PaulaPointerUpdatedThisTick = false;
-        voice.PaulaStartDelaySeconds = 0.0;
         voice.PendingReloadLeftSamples = Array.Empty<float>();
         voice.PendingReloadRightSamples = Array.Empty<float>();
         voice.PendingReloadSampleLength = 0;
@@ -1100,7 +1098,6 @@ internal sealed class MmdSong : IModuleSong, IAmigaHardwareStateProvider, IModul
             volume *= Clamp(voice.SynthVolume, 0, 64) / 64.0f;
             volume *= Clamp(voice.TrackVolume, 0, 64) / 64.0f;
             volume *= master * volAdj * normalization;
-            var startDelayFrames = ConsumeStartDelayFrames(voice, frames, sampleRate);
 
             var step = MmdPeriodTables.GetSampleStep(voice.ArpeggioPeriod > 0 ? voice.ArpeggioPeriod : voice.Period, sampleRate);
             if (step <= 0.0)
@@ -1115,11 +1112,6 @@ internal sealed class MmdSong : IModuleSong, IAmigaHardwareStateProvider, IModul
 
             for (var frame = 0; frame < frames; frame++)
             {
-                if (frame < startDelayFrames)
-                {
-                    continue;
-                }
-
                 if (!voice.AdvanceLoopIfNeeded())
                 {
                     break;
@@ -1188,18 +1180,6 @@ internal sealed class MmdSong : IModuleSong, IAmigaHardwareStateProvider, IModul
         return new ModuleChannelWaveform(channels, frames, sampleRate);
     }
 
-    private static int ConsumeStartDelayFrames(VoiceState voice, int frames, int sampleRate)
-    {
-        if (voice.PaulaStartDelaySeconds <= 0.0 || frames <= 0 || sampleRate <= 0)
-        {
-            return 0;
-        }
-
-        var delayFrames = Math.Min(frames, (int)Math.Ceiling(voice.PaulaStartDelaySeconds * sampleRate));
-        voice.PaulaStartDelaySeconds = Math.Max(0.0, voice.PaulaStartDelaySeconds - (delayFrames / (double)sampleRate));
-        return delayFrames;
-    }
-
     private MmdTickTrace CaptureTrace(int frames, int sampleRate)
     {
         var block = CurrentBlock();
@@ -1249,9 +1229,6 @@ internal sealed class MmdSong : IModuleSong, IAmigaHardwareStateProvider, IModul
                 PaulaReloadSampleLength = voice.PaulaReloadSampleLength,
                 PaulaReloadsSilence = voice.PaulaReloadsSilence,
                 PaulaPointerUpdatedThisTick = voice.PaulaPointerUpdatedThisTick,
-                PaulaStartDelayFrames = voice.PaulaStartDelaySeconds <= 0.0
-                    ? 0
-                    : Math.Min(frames, (int)Math.Ceiling(voice.PaulaStartDelaySeconds * sampleRate)),
                 SynthPeriodChange = voice.Synth == null ? 0 : voice.Synth.PeriodChange,
                 SynthPeriodChangeSpeed = voice.Synth == null ? 0 : voice.Synth.PeriodChangeSpeed,
                 SynthVibratoDepth = voice.Synth == null ? 0 : voice.Synth.SynthVibratoDepth,
@@ -1756,7 +1733,6 @@ internal sealed class MmdSong : IModuleSong, IAmigaHardwareStateProvider, IModul
         public int PaulaReloadSampleLength { get; set; }
         public bool PaulaReloadsSilence { get; set; }
         public bool PaulaPointerUpdatedThisTick { get; set; }
-        public double PaulaStartDelaySeconds { get; set; }
         public float[] PendingReloadLeftSamples { get; set; } = Array.Empty<float>();
         public float[] PendingReloadRightSamples { get; set; } = Array.Empty<float>();
         public int PendingReloadSampleLength { get; set; }
@@ -1820,7 +1796,6 @@ internal sealed class MmdSong : IModuleSong, IAmigaHardwareStateProvider, IModul
             PaulaReloadSampleLength = 0;
             PaulaReloadsSilence = false;
             PaulaPointerUpdatedThisTick = false;
-            PaulaStartDelaySeconds = 0.0;
             PendingReloadLeftSamples = Array.Empty<float>();
             PendingReloadRightSamples = Array.Empty<float>();
             PendingReloadSampleLength = 0;

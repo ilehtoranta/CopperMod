@@ -34,7 +34,6 @@ public sealed class AssemblyGuidedAuditTests
         Assert.Equal(-1, voice.HoldTicks);
         Assert.True(voice.SampleStep > 0.0);
         Assert.True(voice.IsAudible);
-        Assert.InRange(voice.PaulaStartDelayFrames, 1, 16);
     }
 
     [Fact]
@@ -389,10 +388,8 @@ public sealed class AssemblyGuidedAuditTests
         var frames = song.GetCurrentTickFrameCount(options);
         var buffer = new float[options.GetSampleCount(frames)];
         song.RenderTick(buffer, options);
-        var delayFrames = song.LastTrace!.Voices[0].PaulaStartDelayFrames;
 
-        Assert.InRange(delayFrames, 1, 16);
-        for (var i = delayFrames; i < delayFrames + 8; i++)
+        for (var i = 0; i < 8; i++)
         {
             Assert.Equal(-0.5f, buffer[i], precision: 6);
         }
@@ -415,10 +412,9 @@ public sealed class AssemblyGuidedAuditTests
         var frames = song.GetCurrentTickFrameCount(options);
         var buffer = new float[options.GetSampleCount(frames)];
         song.RenderTick(buffer, options);
-        var delayFrames = song.LastTrace!.Voices[0].PaulaStartDelayFrames;
 
-        Assert.True(song.LastTrace.Voices[0].SamplePosition < 16.0);
-        Assert.InRange(buffer[delayFrames], 0.49f, 0.50f);
+        Assert.True(song.LastTrace!.Voices[0].SamplePosition < 16.0);
+        Assert.InRange(buffer[0], 0.49f, 0.50f);
     }
 
     [Fact]
@@ -452,7 +448,6 @@ public sealed class AssemblyGuidedAuditTests
         Assert.Equal(MmdInstrumentKind.Synth, first.InstrumentKind);
         Assert.Equal(MmdInstrumentKind.Synth, retriggered.InstrumentKind);
         Assert.True(retriggered.SamplePosition > 0.0);
-        Assert.Equal(0, retriggered.PaulaStartDelayFrames);
     }
 
     [Fact]

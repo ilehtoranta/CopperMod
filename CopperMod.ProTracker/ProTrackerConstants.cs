@@ -22,8 +22,6 @@ namespace CopperMod.ProTracker
         public const double PalCpuClock = 7_093_789.2;
         public const double PalCiaClock = 709_378.92;
         public const double PalBpmTimerDiv = 1_773_447.0;
-        public const double PalHorizontalHz = 15_625.0;
-        public const double DmaWaitSeconds = 7.0 / PalHorizontalHz;
 
         public static readonly ushort[] NormalPeriods =
         {

@@ -538,6 +538,19 @@ namespace CopperMod.Amiga.CustomChips.Paula
             return GetCpuWakeCandidateCycle(cpuInterruptMask) <= targetCycle;
         }
 
+        // Host callbacks observe the register timeline. Rendering may still be
+        // consuming audio from earlier in the same replay quantum.
+        internal long? GetNextAudioDmaTransitionCycle()
+        {
+            long next = long.MaxValue;
+            foreach (var channel in _registerTimeline.Channels)
+            {
+                next = Math.Min(next, channel.DmaStartOrStopCycle);
+            }
+
+            return next == long.MaxValue ? null : next;
+        }
+
         public PaulaChannelSnapshot GetChannelSnapshot(int channel)
         {
             if ((uint)channel >= _audioTimeline.Channels.Length)
@@ -2173,6 +2186,15 @@ namespace CopperMod.Amiga.CustomChips.Paula
             public sbyte CurrentSample { get; set; }
 
             public bool DmaEnabled { get; set; }
+
+            // Startup consumes a discard word and then the first playable word.
+            // On shutdown the current word can still be driving the output.
+            public long DmaStartOrStopCycle =>
+                _state is PaulaAudioState.DmaStartup or PaulaAudioState.DmaStartupData
+                    ? (_pendingDmaServed ? _pendingDmaLoadCycle : _pendingDmaServiceCycle)
+                    : !DmaEnabled && _hasDataWord && !_manualPlayback
+                        ? _nextSampleCycle
+                        : long.MaxValue;
 
             public long LastDmaEnableCycle { get; private set; }
 

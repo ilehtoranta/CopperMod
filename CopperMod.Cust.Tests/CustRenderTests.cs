@@ -1,11 +1,49 @@
 using CopperMod.Abstractions;
 using CopperMod.Amiga;
+using CopperMod.Amiga.CustomChips.Agnus;
 using CopperMod.Cust;
 
 namespace CopperMod.Cust.Tests;
 
 public sealed class CustRenderTests
 {
+	[Theory]
+	[InlineData(1, 0)]
+	[InlineData(8, 3)]
+	[InlineData(15, 3)]
+	public void WaitAudioDmaFollowsStartupAndShutdownOnly(int mask, int lastChannel)
+	{
+		var hunk = HunkParser.Parse(CreateNoInterruptFallbackHunk());
+		Assert.True(DeliTagParser.TryFindTags(hunk, out var tags));
+		var machine = new CustMachine(hunk, tags);
+		var state = machine.Cpu.State;
+		var start = state.Cycles;
+		machine.HostWaitAudioDma(state);
+		Assert.Equal(start, state.Cycles);
+
+		void SetDma(ushort value) => machine.Bus.WriteDeviceWord(
+			AmigaBusRequester.Host, AmigaBusAccessKind.CustomRegister, 0xDFF096, value, state.Cycles);
+		SetDma((ushort)(0x8200 | mask));
+		state.Cycles += 16;
+		machine.HostWaitAudioDma(state);
+		var ready = state.Cycles;
+		var line = AmigaConstants.A500PalCpuCyclesPerRasterLine;
+		Assert.InRange(ready - start, (long)line, 3L * line);
+		var buffer = new float[1];
+		machine.Bus.Paula.RenderSample(ready, buffer, 0, 1);
+		var playing = machine.Bus.Paula.GetChannelSnapshot(lastChannel);
+		Assert.True(playing.DmaEnabled);
+		var byteCycles = playing.Period * AmigaConstants.A500PalCpuCyclesPerColorClock;
+		Assert.Equal(ready + byteCycles, playing.NextSampleCycle);
+		machine.HostWaitAudioDma(state);
+		Assert.Equal(ready, state.Cycles);
+
+		SetDma((ushort)mask);
+		state.Cycles += 16;
+		machine.HostWaitAudioDma(state);
+		Assert.Equal(playing.NextSampleCycle + byteCycles, state.Cycles);
+	}
+
 	[Fact]
 	public void AlteredBeastFixtureIsRecognizedAndLoadsMetadata()
 	{

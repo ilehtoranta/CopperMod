@@ -57,8 +57,6 @@ namespace CopperMod.ProTracker
 
         public bool TriggeredThisTick { get; set; }
 
-        public int PaulaStartDelayFrames { get; set; }
-
         public int PaulaInitialSampleOffset { get; set; }
 
         public int PaulaInitialSampleLength { get; set; }

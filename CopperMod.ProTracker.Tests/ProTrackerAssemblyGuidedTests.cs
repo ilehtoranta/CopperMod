@@ -22,7 +22,38 @@ public sealed class ProTrackerAssemblyGuidedTests
         Assert.Equal(64, voice.Volume);
         Assert.True(voice.TriggeredThisTick);
         Assert.True(voice.IsAudible);
-        Assert.InRange(voice.PaulaStartDelayFrames, 15, 25);
+    }
+
+    [Theory]
+    [InlineData(44100, 0, 0, 0)]
+    [InlineData(48000, 0xE, 0xD2, 2)]
+    [InlineData(96000, 0xE, 0x92, 2)]
+    public void TriggerPlaysFirstSampleOnFirstFrame(int rate, int effect, int parameter, int tick)
+    {
+        var sample = new byte[64];
+        sample[0] = 0x40;
+        using var song = Load(ModFixtureBuilder.CreateProTracker31(
+            sampleData: sample, repeatLengthWords: 32, effect: effect, parameter: parameter));
+        var options = new AudioRenderOptions(rate, 1);
+        var buffer = new float[song.GetCurrentTickFrameCount(options)];
+
+        for (var i = 0; i < 16; i++)
+        {
+            song.RenderTick(buffer, options);
+            if (song.LastTrace!.NewRowProcessed)
+            {
+                break;
+            }
+        }
+        Assert.True(song.LastTrace!.NewRowProcessed);
+
+        for (var i = 0; i < tick; i++)
+        {
+            song.RenderTick(buffer, options);
+        }
+
+        Assert.True(song.LastTrace!.Voices[0].TriggeredThisTick);
+        Assert.True(buffer[0] > 0);
     }
 
     [Fact]

@@ -29,10 +29,8 @@ namespace CopperMod.Med
         public const int OutputStd = 0;
 
         public const double PalCiaHz = 709379.0;
-        public const double PalScanlineHz = 15625.0;
         public const double PalPaulaClock = 3546895.0;
         public const double PalTimerDiv = 470000.0;
         public const double PalBpmDiv = 3546895.0 / 2.0;
-        public const double PaulaDmaStartDelaySeconds = 2.0 / PalScanlineHz;
     }
 }

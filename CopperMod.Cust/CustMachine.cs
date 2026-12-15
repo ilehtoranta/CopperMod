@@ -855,10 +855,17 @@ namespace CopperMod.Cust
             _ = state;
         }
 
-        private void HostWaitAudioDma(M68kCpuState state)
+        internal void HostWaitAudioDma(M68kCpuState state)
         {
-            state.Cycles += AmigaConstants.A500PalMinimumAudioDmaPeriod;
             AdvanceTimedHardwareTo(state.Cycles);
+            // Two maximum-length byte periods fit within two PAL frames.
+            // Bound the wait even if a DMA request is repeatedly denied.
+            var deadline = state.Cycles + 2L * AmigaConstants.A500PalCpuCyclesPerFrame;
+            while (Bus.Paula.GetNextAudioDmaTransitionCycle() is long next && state.Cycles < deadline)
+            {
+                state.Cycles = Math.Min(deadline, Math.Max(state.Cycles + 1, next));
+                AdvanceTimedHardwareTo(state.Cycles);
+            }
         }
 
         private void HostDosOpen(M68kCpuState state)

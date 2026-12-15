@@ -81,8 +81,6 @@ namespace CopperMod.Med
 
         public bool PaulaPointerUpdatedThisTick { get; set; }
 
-        public int PaulaStartDelayFrames { get; set; }
-
         public int SynthPeriodChange { get; set; }
 
         public int SynthPeriodChangeSpeed { get; set; }

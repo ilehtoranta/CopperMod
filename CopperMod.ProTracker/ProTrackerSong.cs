@@ -230,7 +230,6 @@ internal sealed class ProTrackerSong : IModuleSong, IAmigaHardwareStateProvider,
         StepReplayTick();
         LastTrace = CaptureTrace(frames, sampleRate);
         Mix(destination.Slice(0, frames * channels), frames, channels, sampleRate);
-        AdvanceSampleDelays(frames, sampleRate);
         AdvancePlaybackPosition(frames, sampleRate);
         if (_newRowProcessedThisTick)
         {
@@ -249,7 +248,6 @@ internal sealed class ProTrackerSong : IModuleSong, IAmigaHardwareStateProvider,
     {
         StepReplayTick();
         var frames = GetCurrentTickFrameCount(AudioRenderOptions.Default);
-        AdvanceSampleDelays(frames, AudioRenderOptions.Default.SampleRate);
         AdvancePlaybackPosition(frames, AudioRenderOptions.Default.SampleRate);
         if (_newRowProcessedThisTick)
         {
@@ -416,7 +414,6 @@ internal sealed class ProTrackerSong : IModuleSong, IAmigaHardwareStateProvider,
         voice.InInitialPlayback = true;
         voice.IsAudible = true;
         voice.TriggeredThisTick = true;
-        voice.PaulaStartDelaySeconds = ProTrackerConstants.DmaWaitSeconds;
         voice.OutputPeriod = voice.Period;
         if ((voice.WaveControl & 0x04) == 0)
         {
@@ -983,7 +980,6 @@ internal sealed class ProTrackerSong : IModuleSong, IAmigaHardwareStateProvider,
                 continue;
             }
 
-            var delayFrames = ConsumeStartDelayFrames(voice, frames, sampleRate);
             var volume = Clamp(voice.OutputVolume, 0, 64) / 64.0f * PaulaVoiceScale;
             var step = GetSampleStep(voice.OutputPeriod, sampleRate);
             if (channelActive != null)
@@ -993,11 +989,6 @@ internal sealed class ProTrackerSong : IModuleSong, IAmigaHardwareStateProvider,
 
             for (var frame = 0; frame < frames; frame++)
             {
-                if (frame < delayFrames)
-                {
-                    continue;
-                }
-
                 var rawSample = ReadVoiceSampleAndAdvance(voice, step);
                 if (channelSamples != null)
                 {
@@ -1088,24 +1079,6 @@ internal sealed class ProTrackerSong : IModuleSong, IAmigaHardwareStateProvider,
         }
     }
 
-    private int ConsumeStartDelayFrames(VoiceState voice, int frames, int sampleRate)
-    {
-        if (voice.PaulaStartDelaySeconds <= 0.0)
-        {
-            return 0;
-        }
-
-        var delayFrames = Math.Min(frames, (int)Math.Ceiling(voice.PaulaStartDelaySeconds * sampleRate));
-        voice.PaulaStartDelaySeconds = Math.Max(0.0, voice.PaulaStartDelaySeconds - (delayFrames / (double)sampleRate));
-        return delayFrames;
-    }
-
-    private void AdvanceSampleDelays(int frames, int sampleRate)
-    {
-        _ = frames;
-        _ = sampleRate;
-    }
-
     private ProTrackerTickTrace CaptureTrace(int frames, int sampleRate)
     {
         var patternIndex = CurrentPatternIndex();
@@ -1142,7 +1115,6 @@ internal sealed class ProTrackerSong : IModuleSong, IAmigaHardwareStateProvider,
                 SampleStep = voice.OutputPeriod <= 0 ? 0.0 : GetSampleStep(voice.OutputPeriod, sampleRate),
                 IsAudible = voice.IsAudible,
                 TriggeredThisTick = voice.TriggeredThisTick,
-                PaulaStartDelayFrames = voice.PaulaStartDelaySeconds <= 0.0 ? 0 : (int)Math.Ceiling(voice.PaulaStartDelaySeconds * sampleRate),
                 PaulaInitialSampleOffset = voice.CurrentSampleOffset,
                 PaulaInitialSampleLength = voice.CurrentSampleLengthWords * 2,
                 PaulaReloadSampleOffset = voice.ReloadsSilence ? -1 : voice.ReloadStartOffset,
@@ -1344,7 +1316,6 @@ internal sealed class ProTrackerSong : IModuleSong, IAmigaHardwareStateProvider,
 
         public bool TriggeredThisTick { get; set; }
 
-        public double PaulaStartDelaySeconds { get; set; }
 
         public int TonePortamentoDirection { get; set; }
 
@@ -1403,7 +1374,6 @@ internal sealed class ProTrackerSong : IModuleSong, IAmigaHardwareStateProvider,
             Position = 0.0;
             IsAudible = false;
             TriggeredThisTick = false;
-            PaulaStartDelaySeconds = 0.0;
             TonePortamentoDirection = 0;
             TonePortamentoSpeed = 0;
             VibratoCommand = 0;
