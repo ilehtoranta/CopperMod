@@ -47,6 +47,12 @@ select it. The next track starts when a tune reaches its natural end;
 looping tunes require manual navigation. Companion files are read from the same
 archive directory. Nested archives are not supported.
 
+Use an 80-column or wider terminal. Prev file and Next file check the current
+folder and adjacent album folders, including their subfolders. They skip
+unrecognized files, archives without playable members, links and files over
+256 MiB. Use Load to open a file directly. Waveform controls require a
+Sixel-capable terminal on Windows 11 or later.
+
 `CopperMod.Amiga` imports the shared graphics.library image layout from
 `CopperStart/native/CopperStart.Graphics/Firmware`. The separate
 `CopperMod.Amiga.Emulator` integration imports its replacement-OS services and

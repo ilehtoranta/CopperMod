@@ -1,3 +1,7 @@
+using CopperMod.Abstractions;
+using CopperMod.Rendering;
+using CopperMod.Replayers;
+
 namespace CopperMod;
 
 internal static class ModuleFileNavigator
@@ -33,147 +37,80 @@ internal static class ModuleFileNavigator
 			return null;
 		}
 
-		var entries = EnumerateSortedEntries(directoryPath);
+		// Check the current directory and adjacent album folders. Probing
+		// candidates for playable content must not turn into a whole-drive scan.
+		var directory = new DirectoryInfo(directoryPath);
+		var entries = EnumerateSortedEntries(directory.FullName);
 		var index = FindEntryIndex(entries, fullPath);
-		if (index >= 0)
-		{
-			var adjacent = delta > 0
-				? FindFirstFileAfterEntry(entries, index)
-				: FindLastFileBeforeEntry(entries, index);
-			if (adjacent != null)
-			{
-				return adjacent;
-			}
-		}
+		if (index < 0) return null;
 
-		return delta > 0
-			? FindFirstFileInNextFolder(directoryPath)
-			: FindLastFileInPreviousFolder(directoryPath);
+		var adjacent = FindModule(entries, index, delta);
+		if (adjacent != null || directory.Parent?.Parent == null) return adjacent;
+
+		var siblings = EnumerateSortedEntries(directory.Parent.FullName);
+		var folderIndex = FindEntryIndex(siblings, directory.FullName);
+		return folderIndex < 0 ? null : FindModule(siblings, folderIndex, delta);
 	}
 
-	private static string? FindFirstFileInNextFolder(string directoryPath)
+	private static string? FindModule(IReadOnlyList<FileSystemEntry> entries, int index, int delta)
 	{
-		var directory = new DirectoryInfo(directoryPath);
-		while (directory.Parent != null)
-		{
-			var siblings = EnumerateSortedEntries(directory.Parent.FullName);
-			var index = FindEntryIndex(siblings, directory.FullName);
-			var candidate = FindFirstFileAfterEntry(siblings, index);
-			if (candidate != null)
-			{
-				return candidate;
-			}
-
-			directory = directory.Parent;
-		}
-
-		return null;
-	}
-
-	private static string? FindLastFileInPreviousFolder(string directoryPath)
-	{
-		var directory = new DirectoryInfo(directoryPath);
-		while (directory.Parent != null)
-		{
-			var siblings = EnumerateSortedEntries(directory.Parent.FullName);
-			var index = FindEntryIndex(siblings, directory.FullName);
-			var candidate = FindLastFileBeforeEntry(siblings, index);
-			if (candidate != null)
-			{
-				return candidate;
-			}
-
-			directory = directory.Parent;
-		}
-
-		return null;
-	}
-
-	private static string? FindFirstFileInTree(string directoryPath)
-	{
-		foreach (var entry in EnumerateSortedEntries(directoryPath))
-		{
-			if (!entry.IsDirectory)
-			{
-				return entry.Path;
-			}
-
-			var childFile = FindFirstFileInTree(entry.Path);
-			if (childFile != null)
-			{
-				return childFile;
-			}
-		}
-
-		return null;
-	}
-
-	private static string? FindLastFileInTree(string directoryPath)
-	{
-		var entries = EnumerateSortedEntries(directoryPath);
-		for (var i = entries.Count - 1; i >= 0; i--)
+		for (var i = index + delta; i >= 0 && i < entries.Count; i += delta)
 		{
 			var entry = entries[i];
 			if (!entry.IsDirectory)
 			{
-				return entry.Path;
+				if (IsModule(entry.Path)) return entry.Path;
+				continue;
 			}
 
-			var childFile = FindLastFileInTree(entry.Path);
-			if (childFile != null)
-			{
-				return childFile;
-			}
+			var children = EnumerateSortedEntries(entry.Path);
+			var match = FindModule(children, delta > 0 ? -1 : children.Count, delta);
+			if (match != null) return match;
 		}
 
 		return null;
 	}
 
-	private static string? FindFirstFileAfterEntry(IReadOnlyList<FileSystemEntry> entries, int index)
+	private static bool IsModule(string path)
 	{
-		for (var i = index + 1; i < entries.Count; i++)
+		// Avoid opening unrelated downloads. Amiga collections also use
+		// extensionless names and prefixes such as mod.name and mdat.name.
+		var name = Path.GetFileName(path);
+		var extension = Path.GetExtension(name).ToLowerInvariant();
+		if (extension is not ("" or ".mod" or ".med" or ".mmd0" or ".mmd1" or ".mmd2" or ".mmd3"
+			or ".ahx" or ".thx" or ".cust" or ".tfx" or ".tfmx" or ".sid" or ".prg" or ".crt"
+			or ".zip" or ".lha" or ".lzh") &&
+			name.Split('.', 2)[0].ToLowerInvariant() is not ("mod" or "med" or "ahx" or "thx" or "cust" or "mdat" or "tfmx"))
+			return false;
+
+		try
 		{
-			var entry = entries[i];
-			if (!entry.IsDirectory)
-			{
-				return entry.Path;
-			}
+			// Keep discovery bounded even for unrelated large, extensionless files.
+			if (new FileInfo(path).Length > 256L * 1024 * 1024) return false;
+			var data = File.ReadAllBytes(path);
+			if (ModuleArchive.IsArchive(data))
+				return ModuleFormatRegistry.GetArchiveMembers(ModuleArchive.Open(data), ModuleAudioPlayer.SupportedFormats).Count != 0;
 
-			var childFile = FindFirstFileInTree(entry.Path);
-			if (childFile != null)
-			{
-				return childFile;
-			}
+			var context = new ModuleLoadContext(data, path);
+			return ModuleAudioPlayer.SupportedFormats.Any(format => format is IModuleFormatWithContext contextual
+				? contextual.CanLoad(context)
+				: format.CanLoad(data));
 		}
-
-		return null;
-	}
-
-	private static string? FindLastFileBeforeEntry(IReadOnlyList<FileSystemEntry> entries, int index)
-	{
-		for (var i = index - 1; i >= 0; i--)
+		catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ModuleLoadException)
 		{
-			var entry = entries[i];
-			if (!entry.IsDirectory)
-			{
-				return entry.Path;
-			}
-
-			var childFile = FindLastFileInTree(entry.Path);
-			if (childFile != null)
-			{
-				return childFile;
-			}
+			return false;
 		}
-
-		return null;
 	}
 
 	private static List<FileSystemEntry> EnumerateSortedEntries(string directoryPath)
 	{
 		try
 		{
-			return Directory.EnumerateFileSystemEntries(directoryPath)
+			return Directory.EnumerateFileSystemEntries(directoryPath, "*", new EnumerationOptions
+				{
+					AttributesToSkip = FileAttributes.ReparsePoint,
+					IgnoreInaccessible = true
+				})
 				.Select(path => new FileSystemEntry(Path.GetFullPath(path), Directory.Exists(path)))
 				.OrderBy(entry => Path.GetFileName(entry.Path), NameComparer)
 				.ThenBy(entry => Path.GetFileName(entry.Path), StringComparer.Ordinal)

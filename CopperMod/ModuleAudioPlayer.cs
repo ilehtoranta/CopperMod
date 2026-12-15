@@ -25,9 +25,17 @@ internal sealed class ModuleAudioPlayer : IDisposable
 	private bool _waveformEnabled;
 	private WaveformDisplayMode _waveformDisplayMode = WaveformDisplayMode.MixedOutput;
 	private IWavePlayer? _output;
+	private readonly Func<IWavePlayer> _createOutput;
 	private bool _disposed;
 	private ModuleArchive? _archive;
 	private IReadOnlyList<string> _archiveMembers = Array.Empty<string>();
+
+	public ModuleAudioPlayer() : this(CreateOutputDevice) { }
+
+	internal ModuleAudioPlayer(Func<IWavePlayer> createOutput)
+	{
+		_createOutput = createOutput;
+	}
 
 	public event EventHandler? StateChanged;
 	public event EventHandler? SongEnded;
@@ -203,7 +211,7 @@ internal sealed class ModuleAudioPlayer : IDisposable
 			provider = new ModuleSampleProvider(song, SampleRate, ChannelCount, _outputProfile, InitialOutputLeadIn, _c64OutputProfile, _sidEmulationProfile);
 			provider.WaveformEnabled = _waveformEnabled;
 			provider.WaveformDisplayMode = _waveformDisplayMode;
-			output = CreateOutputDevice();
+			output = _createOutput();
 			output.Init(provider.ToWaveProvider());
 		}
 		catch
@@ -261,7 +269,7 @@ internal sealed class ModuleAudioPlayer : IDisposable
 			return;
 		}
 
-		_output.Pause();
+		_output.Stop();
 		_sampleProvider.Reset();
 		OnStateChanged();
 	}

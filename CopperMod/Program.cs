@@ -31,7 +31,7 @@ internal class Program
 
 		using var application = Application.Create().Init();
 		using var window = new PlayerWindow(application, startupOptions, autoPlay);
-		application.Run(window);
+		window.Run();
 		return 0;
 	}
 

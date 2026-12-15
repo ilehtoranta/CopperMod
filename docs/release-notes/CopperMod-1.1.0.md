@@ -9,6 +9,11 @@ Open ZIP and LhA/LZH archives directly. Use Tracks to select a song and the
 subtune controls to navigate within it. Keep companion files in the same
 archive directory.
 
+The terminal player fits 80-column windows. Archive controls appear when an
+archive is loaded, and waveform controls appear on terminals with Sixel support.
+Stop resets playback to the beginning. Previous and next file skip unrelated
+files and archives without recognized tracks.
+
 TFMX songs now load through the normal player and command-line exporter. Amiga
 EaglePlayer routines run inside CopperMod's existing 68k/Paula playback host,
 including companion samples, subsongs, reset, time seeking and channel waveforms.

@@ -3,6 +3,58 @@ namespace CopperMod.Tests;
 public sealed class ModuleFileNavigatorTests
 {
 	[Fact]
+	public void NavigationSkipsBrokenArchiveAndStopsAtTheMusicFolderBoundary()
+	{
+		using var workspace = TemporaryWorkspace.Create();
+		var collection = workspace.CreateDirectory("Music");
+		var album = workspace.CreateDirectory(collection, "Disc");
+		var current = workspace.CreateFile(album, "01.sid");
+		File.WriteAllBytes(Path.Combine(album, "02.zip"), [0x50, 0x4b, 3, 4]);
+		var archive = Path.Combine(album, "03.ZIP");
+		using (var zip = System.IO.Compression.ZipFile.Open(archive, System.IO.Compression.ZipArchiveMode.Create))
+		using (var stream = zip.CreateEntry("song.sid").Open())
+			stream.Write("PSID"u8);
+		workspace.CreateFile(workspace.Root, "outside.sid");
+
+		Assert.Equal(archive, ModuleFileNavigator.ResolveNextFilePath(current));
+		Assert.Equal(current, ModuleFileNavigator.ResolvePreviousFilePath(archive));
+		Assert.Null(ModuleFileNavigator.ResolveNextFilePath(archive));
+	}
+
+	[Fact]
+	public void BothDirectionsSkipUnrelatedFilesCompanionsAndEmptyArchives()
+	{
+		using var workspace = TemporaryWorkspace.Create();
+		var first = workspace.CreateFile(workspace.Root, "01.sid");
+		workspace.CreateFile(workspace.Root, "02.txt");
+		workspace.CreateFile(workspace.Root, "03.sam");
+		workspace.CreateFile(workspace.Root, "04.mod");
+		var archive = Path.Combine(workspace.Root, "05.zip");
+		using (var zip = System.IO.Compression.ZipFile.Open(archive, System.IO.Compression.ZipArchiveMode.Create))
+			zip.CreateEntry("notes.txt");
+		var last = workspace.CreateFile(workspace.Root, "06.SID");
+
+		Assert.Equal(last, ModuleFileNavigator.ResolveNextFilePath(first));
+		Assert.Equal(first, ModuleFileNavigator.ResolvePreviousFilePath(last));
+	}
+
+	[Theory]
+	[InlineData("mod.song")]
+	[InlineData("song")]
+	[InlineData("song.MOD")]
+	public void RecognizesAmigaNamingConventions(string name)
+	{
+		using var workspace = TemporaryWorkspace.Create();
+		var current = workspace.CreateFile(workspace.Root, "01.sid");
+		var module = workspace.CreateFile(workspace.Root, name);
+		var data = new byte[2108];
+		data[950] = 1;
+		"M.K."u8.CopyTo(data.AsSpan(1080));
+		File.WriteAllBytes(module, data);
+		Assert.Equal(module, ModuleFileNavigator.ResolveNextFilePath(current));
+	}
+
+	[Fact]
 	public void NextFileUsesAlphabeticOrderInsideCurrentFolder()
 	{
 		using var workspace = TemporaryWorkspace.Create();
@@ -196,7 +248,8 @@ public sealed class ModuleFileNavigatorTests
 		public string CreateFile(string directory, string name)
 		{
 			var path = Path.Combine(directory, name);
-			File.WriteAllBytes(path, Array.Empty<byte>());
+			File.WriteAllBytes(path, name.EndsWith(".sid", StringComparison.OrdinalIgnoreCase)
+				? "PSID"u8.ToArray() : Array.Empty<byte>());
 			return Path.GetFullPath(path);
 		}
 

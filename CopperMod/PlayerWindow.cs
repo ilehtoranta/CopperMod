@@ -12,7 +12,6 @@ namespace CopperMod;
 
 internal sealed class PlayerWindow : Window, IDisposable
 {
-	private static readonly bool WaveformUiEnabled = true;
 	private static readonly TimeSpan ViewRefreshInterval = TimeSpan.FromMilliseconds(200);
 	private static readonly TimeSpan WaveformRefreshInterval = TimeSpan.FromMilliseconds(50);
 	private static readonly TimeSpan WaveformDisplayDelay = TimeSpan.FromMilliseconds(250);
@@ -25,7 +24,7 @@ internal sealed class PlayerWindow : Window, IDisposable
 		Array.Empty<float>(),
 		sourceFrameCount: 0,
 		sampleRate: ModuleAudioPlayer.SampleRate);
-	private readonly ModuleAudioPlayer _player = new();
+	private readonly ModuleAudioPlayer _player;
 	private readonly IApplication _application;
 	private readonly TextField _pathField;
 	private readonly Label _titleLabel;
@@ -42,7 +41,7 @@ internal sealed class PlayerWindow : Window, IDisposable
 	private readonly Button _nextSubSongButton;
 	private readonly Button _waveformModeButton;
 	private readonly Button _c64FocusButton;
-	private readonly Button _infoButton;
+	private readonly View[] _archiveControls;
 	private readonly string? _initialPath;
 	private readonly bool _autoPlay;
 	private readonly object _waveformSync = new();
@@ -62,14 +61,17 @@ internal sealed class PlayerWindow : Window, IDisposable
 	private bool _c64KeyboardFocusActive;
 	private bool _disposed;
 
-	public PlayerWindow(IApplication application, PlayerStartupOptions startupOptions, bool autoPlay)
+	public PlayerWindow(IApplication application, PlayerStartupOptions startupOptions, bool autoPlay, ModuleAudioPlayer? player = null)
 	{
+		_player = player ?? new ModuleAudioPlayer();
 		_application = application ?? throw new ArgumentNullException(nameof(application));
 		_startupOptions = startupOptions ?? throw new ArgumentNullException(nameof(startupOptions));
 		_initialPath = startupOptions.InitialPath;
 		_autoPlay = autoPlay;
 
 		Title = "CopperMod";
+		// Adjacent toolbar rows cannot reserve a second line for button shadows.
+		Button.DefaultShadow = ShadowStyles.None;
 		Width = Dim.Fill();
 		Height = Dim.Fill();
 
@@ -81,102 +83,22 @@ internal sealed class PlayerWindow : Window, IDisposable
 			Text = _initialPath ?? string.Empty
 		};
 
-		var loadButton = new Button
-		{
-			X = Pos.AnchorEnd(12),
-			Y = 1,
-			Text = "Load"
-		};
-		loadButton.Accepted += (_, _) => LoadFromField(autoPlay: false);
+		var loadButton = CreateButton("Load", Pos.AnchorEnd(10), 1, () => LoadFromField(autoPlay: false));
 
-		var previousFileButton = new Button
-		{
-			X = 1,
-			Y = 2,
-			Text = "Prev file"
-		};
-		previousFileButton.Accepted += (_, _) => LoadAdjacentFile(-1);
+		var previousFileButton = CreateButton("Prev file", 1, 2, () => LoadAdjacentFile(-1));
+		var nextFileButton = CreateButton("Next file", 15, 2, () => LoadAdjacentFile(1));
+		_previousSubSongButton = CreateButton("-Sub", 30, 2, () => SelectRelativeSubSong(-1));
+		_nextSubSongButton = CreateButton("+Sub", 39, 2, () => SelectRelativeSubSong(1));
+		var infoButton = CreateButton("Info", Pos.AnchorEnd(20), 2, ShowInfoDialog);
+		var quitButton = CreateButton("Quit", Pos.AnchorEnd(10), 2, () => _application.RequestStop(this));
 
-		var nextFileButton = new Button
-		{
-			X = 14,
-			Y = 2,
-			Text = "Next file"
-		};
-		nextFileButton.Accepted += (_, _) => LoadAdjacentFile(1);
-
-		_playPauseButton = new Button
-		{
-			X = 1,
-			Y = 3,
-			Text = "Play"
-		};
-		_playPauseButton.Accepted += (_, _) => TogglePlayback();
-
-		var stopButton = new Button
-		{
-			X = 11,
-			Y = 3,
-			Text = "Stop"
-		};
-		stopButton.Accepted += (_, _) => RunPlayerAction(_player.Stop);
-
-		var rewindButton = new Button
-		{
-			X = 21,
-			Y = 3,
-			Text = "-10s"
-		};
-		rewindButton.Accepted += (_, _) => SeekRelative(TimeSpan.FromSeconds(-10));
-
-		var forwardButton = new Button
-		{
-			X = 31,
-			Y = 3,
-			Text = "+10s"
-		};
-		forwardButton.Accepted += (_, _) => SeekRelative(TimeSpan.FromSeconds(10));
-
-		_infoButton = new Button
-		{
-			X = Pos.AnchorEnd(22),
-			Y = 3,
-			Text = "Info"
-		};
-		_infoButton.Accepted += (_, _) => ShowInfoDialog();
-
-		var quitButton = new Button
-		{
-			X = Pos.AnchorEnd(12),
-			Y = 3,
-			Text = "Quit"
-		};
-		quitButton.Accepted += (_, _) => _application.RequestStop(this);
-
-		_outputProfileButton = new Button
-		{
-			X = 43,
-			Y = 3,
-			Text = "A500"
-		};
-		_outputProfileButton.Accepted += (_, _) => CycleOutputProfile();
-
-		_waveformModeButton = new Button
-		{
-			X = 53,
-			Y = 3,
-			Text = "Mix"
-		};
-		_waveformModeButton.Accepted += (_, _) => CycleWaveformDisplayMode();
-
-		_c64FocusButton = new Button
-		{
-			X = 1,
-			Y = 4,
-			Text = "Focus C64",
-			Visible = false
-		};
-		_c64FocusButton.Accepted += (_, _) => ToggleC64KeyboardFocus();
+		_playPauseButton = CreateButton("Play", 1, 3, () => RunPlayerAction(TogglePlayback));
+		var stopButton = CreateButton("Stop", 11, 3, () => RunPlayerAction(_player.Stop));
+		var rewindButton = CreateButton("-10s", 20, 3, () => SeekRelative(TimeSpan.FromSeconds(-10)));
+		var forwardButton = CreateButton("+10s", 29, 3, () => SeekRelative(TimeSpan.FromSeconds(10)));
+		_outputProfileButton = CreateButton("A500", 39, 3, CycleOutputProfile);
+		_waveformModeButton = CreateButton("Mix", 49, 3, CycleWaveformDisplayMode);
+		_c64FocusButton = CreateButton("Focus C64", 58, 3, ToggleC64KeyboardFocus);
 
 		_titleLabel = new Label
 		{
@@ -202,37 +124,13 @@ internal sealed class PlayerWindow : Window, IDisposable
 			Text = string.Empty
 		};
 
-		_previousSubSongButton = new Button
-		{
-			X = Pos.Right(nextFileButton) + 1,
-			Y = 2,
-			Text = "-Sub"
-		};
-		_previousSubSongButton.Accepted += (_, _) => SelectRelativeSubSong(-1);
-
-		_nextSubSongButton = new Button
-		{
-			X = Pos.Right(_previousSubSongButton),
-			Y = 2,
-			Text = "+Sub"
-		};
-		_nextSubSongButton.Accepted += (_, _) => SelectRelativeSubSong(1);
-
-		var previousTrackButton = new Button { X = Pos.Right(_nextSubSongButton) + 1, Y = 2, Text = "-Track" };
-		previousTrackButton.Accepted += (_, _) => SelectArchiveTrack(-1);
-		var nextTrackButton = new Button { X = Pos.Right(previousTrackButton), Y = 2, Text = "+Track" };
-		nextTrackButton.Accepted += (_, _) => SelectArchiveTrack(1);
-		_archiveTrackField = new TextField { X = 16, Y = 4, Width = 6, Text = "1" };
-		var chooseTrackButton = new Button { X = 23, Y = 4, Text = "Track" };
-		chooseTrackButton.Accepted += (_, _) => RunPlayerAction(() =>
-		{
-			if (!int.TryParse(_archiveTrackField.Text?.ToString(), out var number) || number < 1 || number > _player.ArchiveMembers.Count)
-				throw new InvalidOperationException("Enter a valid archive track number.");
-			SelectArchiveTrack(number - 1 - _player.ArchiveMemberIndex);
-		});
-		var listTracksButton = new Button { X = 34, Y = 4, Text = "Tracks" };
-		listTracksButton.Accepted += (_, _) => ShowModalDialog(() => MessageBox.Query(_application, ComputeInfoDialogWidth(), ComputeInfoDialogHeight(), "Archive tracks", string.Join("\n", _player.ArchiveMembers.Select((name, index) => $"{index + 1}. {name}")), "OK"));
-		_archiveLabel = new Label { X = 46, Y = 4, Width = Dim.Fill(2), Text = string.Empty };
+		var previousTrackButton = CreateButton("-Track", 1, 4, () => SelectArchiveTrack(-1));
+		var nextTrackButton = CreateButton("+Track", 12, 4, () => SelectArchiveTrack(1));
+		_archiveTrackField = new TextField { X = 24, Y = 4, Width = 5, Text = "1" };
+		var chooseTrackButton = CreateButton("Track", 30, 4, () => RunPlayerAction(ChooseArchiveTrack));
+		var listTracksButton = CreateButton("Tracks", 40, 4, ShowArchiveTracks);
+		_archiveLabel = new Label { X = 51, Y = 4, Width = Dim.Fill(1) };
+		_archiveControls = [previousTrackButton, nextTrackButton, _archiveTrackField, chooseTrackButton, listTracksButton, _archiveLabel];
 
 		_stateLabel = new Label
 		{
@@ -257,14 +155,23 @@ internal sealed class PlayerWindow : Window, IDisposable
 			Width = Dim.Fill(2)
 		};
 
-		Add(_pathField, loadButton, previousFileButton, nextFileButton, _previousSubSongButton, _nextSubSongButton, previousTrackButton, nextTrackButton, _archiveTrackField, chooseTrackButton, listTracksButton, _archiveLabel, _playPauseButton, stopButton, rewindButton, forwardButton, _outputProfileButton, _waveformModeButton, _c64FocusButton, _infoButton, quitButton,
-			_titleLabel, _formatLabel, _subSongLabel, _stateLabel, _timeLabel, _progressBar);
+		Add(_pathField, loadButton, previousFileButton, nextFileButton, _previousSubSongButton, _nextSubSongButton,
+			infoButton, quitButton, _playPauseButton, stopButton, rewindButton, forwardButton, _outputProfileButton,
+			_waveformModeButton, _c64FocusButton);
+		Add(_archiveControls);
+		Add(_titleLabel, _formatLabel, _subSongLabel, _stateLabel, _timeLabel, _progressBar);
+		UpdateControlVisibility();
+	}
 
-		if (WaveformUiEnabled)
-		{
-			_player.WaveformEnabled = true;
-		}
+	private static Button CreateButton(string text, Pos x, int y, Action action)
+	{
+		var button = new Button { X = x, Y = y, Text = text };
+		button.Accepted += (_, _) => action();
+		return button;
+	}
 
+	public void Run()
+	{
 		_player.StateChanged += (_, _) => _application.Invoke(RefreshView);
 		_player.SongEnded += (_, _) =>
 		{
@@ -272,46 +179,48 @@ internal sealed class PlayerWindow : Window, IDisposable
 			var index = _player.ArchiveMemberIndex;
 			_application.Invoke(() =>
 			{
-				if (!_disposed && path == _player.FilePath && index == _player.ArchiveMemberIndex && index >= 0 && index + 1 < _player.ArchiveMembers.Count)
+				if (!_disposed && _player.BufferStatus.EndOfSong && path == _player.FilePath &&
+					index == _player.ArchiveMemberIndex && index >= 0 && index + 1 < _player.ArchiveMembers.Count)
 					SelectArchiveTrack(1, true);
 			});
 		};
 		_application.Keyboard.KeyDown += OnApplicationKeyDown;
 		_application.Keyboard.KeyUp += OnApplicationKeyUp;
-		if (WaveformUiEnabled)
-		{
-			TryEnableWaveformDisplay();
-		}
-
-		_application.AddTimeout(ViewRefreshInterval, () =>
+		try
 		{
 			RefreshView();
-			return true;
-		});
-
-		if (WaveformUiEnabled)
-		{
+			_application.AddTimeout(ViewRefreshInterval, () =>
+			{
+				RefreshView();
+				return !_disposed;
+			});
 			_application.AddTimeout(WaveformRefreshInterval, () =>
 			{
 				ReleaseExpiredSyntheticC64Keys();
 				RefreshDisplayImage();
-				return true;
+				return !_disposed;
 			});
-		}
 
-		if (!string.IsNullOrWhiteSpace(_initialPath) && File.Exists(_initialPath))
-		{
-			_application.AddTimeout(TimeSpan.FromMilliseconds(1), () =>
+			if (!string.IsNullOrWhiteSpace(_initialPath))
 			{
-				LoadPath(_initialPath, _autoPlay);
-				return false;
-			});
+				_application.AddTimeout(TimeSpan.FromMilliseconds(1), () =>
+				{
+					LoadPath(_initialPath, _autoPlay);
+					return false;
+				});
+			}
+			_application.Run(this);
+		}
+		finally
+		{
+			_application.Keyboard.KeyDown -= OnApplicationKeyDown;
+			_application.Keyboard.KeyUp -= OnApplicationKeyUp;
 		}
 	}
 
 	private void TryEnableWaveformDisplay()
 	{
-		if (!WaveformUiEnabled || _waveformView != null || !SixelCapability.IsSupported(_application))
+		if (_waveformView != null || !SixelCapability.IsSupported(_application))
 		{
 			return;
 		}
@@ -336,6 +245,7 @@ internal sealed class PlayerWindow : Window, IDisposable
 		_waveformView.Image = C64VideoImageRenderer.Render(null);
 
 		Add(_waveformLabel, _waveformView);
+		_player.WaveformEnabled = true;
 		SetNeedsDraw();
 	}
 
@@ -347,8 +257,6 @@ internal sealed class PlayerWindow : Window, IDisposable
 		}
 
 		_disposed = true;
-		_application.Keyboard.KeyDown -= OnApplicationKeyDown;
-		_application.Keyboard.KeyUp -= OnApplicationKeyUp;
 		_player.ReleaseAllC64Keys();
 		_player.Dispose();
 		base.Dispose();
@@ -410,17 +318,8 @@ internal sealed class PlayerWindow : Window, IDisposable
 
 	private void LoadPathCore(string path, bool autoPlay)
 	{
-		ClearWaveforms();
-		_displayWaveform = null;
-		if (_waveformView != null)
-		{
-			_waveformView.Image = WaveformImageRenderer.Render(EmptyWaveform);
-		}
-
 		_player.Load(path, _startupOptions);
-		SetC64KeyboardFocus(false, refresh: false);
-		_displayMode = _player.HasC64Video ? PlayerDisplayMode.C64Video : PlayerDisplayMode.Waveform;
-		_lastVideoFrameNumber = -1;
+		ResetDisplayForSong();
 		_pathField.Text = _player.FilePath ?? Path.GetFullPath(path);
 		if (autoPlay)
 		{
@@ -428,38 +327,64 @@ internal sealed class PlayerWindow : Window, IDisposable
 		}
 	}
 
-	private void TogglePlayback()
+	private void ResetDisplayForSong()
 	{
-		RunPlayerAction(() =>
+		_archiveTrackField.Text = (_player.ArchiveMemberIndex + 1).ToString();
+		ClearWaveforms();
+		_displayWaveform = null;
+		if (_waveformView != null)
 		{
-			if (!_player.IsLoaded)
-			{
-				LoadFromField(autoPlay: false);
-			}
+			_waveformView.Image = WaveformImageRenderer.Render(EmptyWaveform);
+		}
 
-			if (_player.PlaybackState == PlaybackState.Playing)
-			{
-				_player.Pause();
-			}
-			else
-			{
-				_player.Play();
-			}
-		});
+		SetC64KeyboardFocus(false, refresh: false);
+		_displayMode = _player.HasC64Video ? PlayerDisplayMode.C64Video : PlayerDisplayMode.Waveform;
+		_lastVideoFrameNumber = -1;
+	}
+
+	internal void TogglePlayback()
+	{
+		if (!_player.IsLoaded)
+		{
+			LoadPathCore(_pathField.Text?.ToString() ?? string.Empty, autoPlay: true);
+		}
+		else if (_player.PlaybackState == PlaybackState.Playing)
+		{
+			_player.Pause();
+		}
+		else
+		{
+			_player.Play();
+		}
+	}
+
+	private void ShowArchiveTracks()
+	{
+		var tracks = _player.ArchiveMembers.Select((name, index) => $"{index + 1}. {name}");
+		ShowModalDialog(() => MessageBox.Query(_application, ComputeInfoDialogWidth(), ComputeInfoDialogHeight(),
+			"Archive tracks", string.Join("\n", tracks), "OK"));
+	}
+
+	private void ChooseArchiveTrack()
+	{
+		if (!int.TryParse(_archiveTrackField.Text?.ToString(), out var number) || number < 1 || number > _player.ArchiveMembers.Count)
+			throw new InvalidOperationException("Enter a valid archive track number.");
+
+		SelectArchiveTrackCore(number - 1, forcePlay: false);
 	}
 
 	private void SelectArchiveTrack(int delta, bool forcePlay = false)
 	{
-		RunPlayerAction(() =>
-		{
-			var index = _player.ArchiveMemberIndex + delta;
-			if (_player.ArchiveMemberIndex < 0 || index < 0 || index >= _player.ArchiveMembers.Count) return;
-			var play = forcePlay || _player.PlaybackState == PlaybackState.Playing;
-			_player.SelectArchiveMember(index);
-			SetC64KeyboardFocus(false, refresh: false);
-			_displayMode = _player.HasC64Video ? PlayerDisplayMode.C64Video : PlayerDisplayMode.Waveform;
-			if (play) _player.Play();
-		});
+		RunPlayerAction(() => SelectArchiveTrackCore(_player.ArchiveMemberIndex + delta, forcePlay));
+	}
+
+	private void SelectArchiveTrackCore(int index, bool forcePlay)
+	{
+		if (index < 0 || index >= _player.ArchiveMembers.Count) return;
+		var play = forcePlay || _player.PlaybackState == PlaybackState.Playing;
+		_player.SelectArchiveMember(index);
+		ResetDisplayForSong();
+		if (play) _player.Play();
 	}
 
 	private void SeekRelative(TimeSpan delta)
@@ -875,11 +800,22 @@ internal sealed class PlayerWindow : Window, IDisposable
 		return false;
 	}
 
-	private void RefreshView()
+	private void UpdateControlVisibility()
 	{
-		_archiveLabel.Text = _player.ArchiveMemberIndex < 0 ? string.Empty :
-			$"Track {_player.ArchiveMemberIndex + 1}/{_player.ArchiveMembers.Count}: {_player.ArchiveMembers[_player.ArchiveMemberIndex]}";
-		if (!CanRefreshWindow())
+		var hasArchive = _player.ArchiveMemberIndex >= 0;
+		foreach (var control in _archiveControls)
+			control.Visible = hasArchive;
+		_archiveLabel.Text = hasArchive
+			? $"Track {_player.ArchiveMemberIndex + 1}/{_player.ArchiveMembers.Count}: {_player.ArchiveMembers[_player.ArchiveMemberIndex]}"
+			: string.Empty;
+		_waveformModeButton.Visible = _waveformView != null;
+		_c64FocusButton.Visible = _waveformView != null && _player.HasC64Video;
+		_previousSubSongButton.Visible = _nextSubSongButton.Visible = _player.SubSongs is { SubSongCount: > 1 };
+	}
+
+	internal void RefreshView()
+	{
+		if (_disposed || !CanRefreshWindow())
 		{
 			return;
 		}
@@ -889,11 +825,8 @@ internal sealed class PlayerWindow : Window, IDisposable
 			SetC64KeyboardFocus(false, refresh: false);
 		}
 
-		if (WaveformUiEnabled)
-		{
-			TryEnableWaveformDisplay();
-		}
-
+		TryEnableWaveformDisplay();
+		UpdateControlVisibility();
 		var metadata = _player.Metadata;
 		_titleLabel.Text = metadata == null
 			? "No module loaded"
@@ -904,8 +837,6 @@ internal sealed class PlayerWindow : Window, IDisposable
 		var subSongs = _player.SubSongs;
 		var hasSubSongs = subSongs != null && subSongs.SubSongCount > 1;
 		_subSongLabel.Visible = hasSubSongs;
-		_previousSubSongButton.Visible = hasSubSongs;
-		_nextSubSongButton.Visible = hasSubSongs;
 		_subSongLabel.Text = hasSubSongs
 			? $"Subtune {subSongs!.CurrentSubSongIndex + 1}/{subSongs.SubSongCount}"
 			: string.Empty;
@@ -915,10 +846,9 @@ internal sealed class PlayerWindow : Window, IDisposable
 		_outputProfileButton.Text = _player.OutputFamily == ModuleOutputFamily.Commodore64
 			? FormatC64OutputProfile(_player.C64OutputProfile)
 			: FormatOutputProfile(_player.OutputProfile);
-		if (WaveformUiEnabled)
+		if (_waveformView != null)
 		{
 			_waveformModeButton.Text = FormatDisplayModeButton(ResolveDisplayMode(), _player.WaveformDisplayMode);
-			_c64FocusButton.Visible = _player.HasC64Video;
 			_c64FocusButton.Text = _c64KeyboardFocusActive ? "Release C64" : "Focus C64";
 			if (_waveformLabel != null)
 			{
@@ -935,7 +865,7 @@ internal sealed class PlayerWindow : Window, IDisposable
 			? Math.Clamp((float)(position.TotalSeconds / duration.Value.TotalSeconds), 0.0f, 1.0f)
 			: 0.0f;
 
-		if (WaveformUiEnabled)
+		if (_waveformView != null)
 		{
 			RefreshDisplayImage();
 		}
@@ -1216,7 +1146,7 @@ internal sealed class PlayerWindow : Window, IDisposable
 				" / " + subSongs.SubSongCount.ToString(System.Globalization.CultureInfo.InvariantCulture));
 		}
 
-		if (WaveformUiEnabled)
+		if (_waveformView != null)
 		{
 			lines.Insert(lines.Count - 2, "Display: " + FormatDisplayMode(ResolveDisplayMode(), _player.WaveformDisplayMode));
 		}
