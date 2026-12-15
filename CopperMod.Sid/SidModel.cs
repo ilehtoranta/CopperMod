@@ -171,6 +171,16 @@ namespace CopperMod.Sid
 
         public bool PreferRomBasic { get; }
 
+        // PlaySID repeats the 32 speed bits. Standard PSID v2+ extends the final bit.
+        public bool UsesCiaTiming(int subSongIndex)
+        {
+            if (Kind != SidFileKind.Psid) return false;
+            var repeat = Version == 1 || (Flags & 0x02) != 0;
+            var index = Math.Max(0, subSongIndex);
+            var bit = repeat ? index % 32 : Math.Min(index, 31);
+            return ((Speed >> bit) & 1U) != 0;
+        }
+
         public bool IsRsid => Kind == SidFileKind.Rsid;
 
         public bool IsCartridge => Kind == SidFileKind.Crt;

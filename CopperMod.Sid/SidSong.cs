@@ -317,7 +317,7 @@ namespace CopperMod.Sid
                 instrumentCount: 0,
                 sampleCount: 0,
                 initialSpeed: null,
-                initialTempo: UsesCiaTiming(module, module.DefaultSubSongIndex)
+                initialTempo: module.UsesCiaTiming(module.DefaultSubSongIndex)
                     ? SidConstants.CiaTimerRefreshHz
                     : module.Clock == SidClock.Ntsc ? SidConstants.NtscRefreshHz : SidConstants.PalRefreshHz,
                 tags: tags);
@@ -340,7 +340,7 @@ namespace CopperMod.Sid
 
         internal static long GetCurrentTickCycleCount(SidModule module, int subSongIndex, C64Machine machine)
         {
-            return UsesCiaTiming(module, subSongIndex)
+            return module.UsesCiaTiming(subSongIndex)
                 ? Math.Max(1, machine.PsidCiaTimerAIntervalCycles)
                 : machine.Clock.CyclesPerFrame;
         }
@@ -376,17 +376,6 @@ namespace CopperMod.Sid
             long tickCycles)
         {
             _machine.RenderFrame(destination, options, sampleTargetCycles, tickCycles, _sampleFractions.AsSpan(0, sampleTargetCycles.Length));
-        }
-
-        internal static bool UsesCiaTiming(SidModule module, int subSongIndex)
-        {
-            if (module.IsRsid)
-            {
-                return false;
-            }
-
-            var bitIndex = Math.Min(Math.Max(subSongIndex, 0), 31);
-            return ((module.Speed >> bitIndex) & 1U) != 0;
         }
     }
 }

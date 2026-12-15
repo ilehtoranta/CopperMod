@@ -113,6 +113,7 @@
         "maximumAcRatio": 1.50,
         "minimumSegmentReferenceAc": 0.005,
         "maximumSegmentRmsErrorDb": 3.0,
+        "maximumSegmentErrorDb": { "hp-res08-open": 9.0 },
         "maximumCutoffLocationErrorFraction": 0.10,
         "authority": "sidplayfp-provisional"
       }
@@ -165,7 +166,18 @@
       "binary": "binaries/sid-noise-edge-cases.sid",
       "sha256": "f6ac7d1f64e36050cc8d05b4817791ae85bc0b4c963adbad0d94d021a96da7cf",
       "chipModel": "mos6581", "clock": "pal",
-      "accuracy": { "minimumAcRatio": 0.80, "maximumAcRatio": 1.25, "authority": "sidplayfp-provisional" }
+      "accuracy": {
+        "minimumAcRatio": 0.80,
+        "maximumAcRatio": 1.25,
+        "minimumSegmentReferenceAc": 0.005,
+        "maximumSegmentErrorDb": {
+          "noise-reference": 2.0,
+          "noise-test-reset": 7.0,
+          "noise-test-release": 2.0,
+          "noise-triangle": 10.0
+        },
+        "authority": "sidplayfp-provisional"
+      }
     },
     {
       "id": "sid-combined-wave-edge-cases",

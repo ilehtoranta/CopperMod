@@ -100,6 +100,45 @@ public sealed class SidConformanceTests
 		}
 	}
 
+	[Theory]
+	[InlineData("hp-res08-open", "0")]
+	[InlineData("hp-res08-open", "missing")]
+	[InlineData("hp-res08-open", "duplicate")]
+	[InlineData("hp-res08-open", "NaN")]
+	[InlineData("hp-res08-open", "0.20")]
+	[InlineData("noise-reference", "0.02")]
+	[InlineData("noise-test-reset", "0.01")]
+	[InlineData("noise-test-release", "0.10")]
+	[InlineData("noise-triangle", "0.001")]
+	[InlineData("noise-saw", "0")]
+	public void PassingAggregateCannotHideBadSegmentEvidence(string name, string measurement)
+	{
+		var suite = SidConformance.LoadSuite(FixtureRoot());
+		var root = Directory.CreateTempSubdirectory("sid-segments-");
+		try
+		{
+			var comparison = Path.Combine(root.FullName, "comparison.csv");
+			var segments = Path.Combine(root.FullName, "conformance-segments.csv");
+			File.WriteAllLines(comparison, suite.Fixtures.Select(f => $"{f.Id},1").Prepend("id,ac_ratio"));
+			var rows = suite.Fixtures.SelectMany(f => f.Spec.Segments.Select(s => $"{f.Id},{s.Name},0.05,0.05"))
+				.Prepend("id,segment,ref_ac,cand_player_ac").ToList();
+			File.WriteAllLines(segments, rows);
+			Assert.Empty(SidConformance.ValidateAccuracyReport(suite, comparison));
+
+			var index = rows.FindIndex(row => row.Contains($",{name},", StringComparison.Ordinal));
+			Assert.True(index > 0);
+			if (measurement == "missing") rows.RemoveAt(index);
+			else if (measurement == "duplicate") rows.Add(rows[index]);
+			else rows[index] = rows[index][..^4] + measurement;
+			File.WriteAllLines(segments, rows);
+			Assert.Contains(SidConformance.ValidateAccuracyReport(suite, comparison), error => error.Contains(name));
+		}
+		finally
+		{
+			root.Delete(recursive: true);
+		}
+	}
+
 	[SidEvidenceFact("SID_CONFORMANCE_ORACLE_TESTS", "SIDPLAYFP_ORACLE_TESTS")]
 	public void OptionalSidConformanceFixturesCompareAgainstSidPlayFp()
 	{

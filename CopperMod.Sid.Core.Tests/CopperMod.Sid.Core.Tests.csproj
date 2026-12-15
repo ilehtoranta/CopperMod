@@ -13,6 +13,8 @@
     <Using Include="Xunit" />
     <!-- These sources also run in the full integration suite. Keep one copy. -->
     <Compile Include="../CopperMod.Sid.Tests/SidChipTests.cs" Link="SidChipTests.cs" />
+    <Compile Include="../CopperMod.Sid.Tests/SidDigitalRegressionTests.cs" Link="SidDigitalRegressionTests.cs" />
+    <Compile Include="../CopperMod.Sid.Tests/SidPlaybackRegressionTests.cs" Link="SidPlaybackRegressionTests.cs" />
     <Compile Include="../CopperMod.Sid.Tests/SidEnvelopeCycleTests.cs" Link="SidEnvelopeCycleTests.cs" />
     <Compile Include="../CopperMod.Sid.Tests/SidWaveformPipelineTests.cs" Link="SidWaveformPipelineTests.cs" />
     <Compile Include="../CopperMod.Sid.Tests/SidNoiseReferenceTests.cs" Link="SidNoiseReferenceTests.cs" />

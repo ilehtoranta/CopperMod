@@ -29,6 +29,8 @@ public sealed class SidReadbackTests
 		Assert.True(sid.TryWrite(0xD412, 0x20, 0));
 
 		Assert.True(sid.TryRead(0xD41B, cycle: 2, out var readback));
+		Assert.Empty(trace.Frames);
+		sid.AdvanceTo(2);
 
 		var frame = trace.Frames.Single(frame => frame.Cycle == 2 && frame.VoiceIndex == 2);
 		Assert.Equal(0x010u, frame.WaveformDac);
@@ -169,14 +171,14 @@ public sealed class SidReadbackTests
 		var shortDelay = CreateSid();
 		Assert.True(shortDelay.TryWrite(0xD418, 0x5A, 0));
 
-		Assert.True(shortDelay.TryRead(0xD400, cycle: SidChip.OpenBusDecayCycles - 1, out var retained));
+		Assert.True(shortDelay.TryRead(0xD400, cycle: shortDelay.Chips[0].OpenBusDecayCycles - 1, out var retained));
 
 		Assert.Equal(0x5A, retained);
 
 		var expired = CreateSid();
 		Assert.True(expired.TryWrite(0xD418, 0x5A, 0));
 
-		Assert.True(expired.TryRead(0xD400, cycle: SidChip.OpenBusDecayCycles, out var decayed));
+		Assert.True(expired.TryRead(0xD400, cycle: expired.Chips[0].OpenBusDecayCycles, out var decayed));
 
 		Assert.Equal(0x00, decayed);
 	}
@@ -187,8 +189,8 @@ public sealed class SidReadbackTests
 		var sid = CreateSid();
 		Assert.True(sid.TryWrite(0xD418, 0x3C, 0));
 
-		Assert.True(sid.TryRead(0xD400, cycle: SidChip.OpenBusDecayCycles - 1, out var first));
-		Assert.True(sid.TryRead(0xD401, cycle: (SidChip.OpenBusDecayCycles * 2) - 2, out var second));
+		Assert.True(sid.TryRead(0xD400, cycle: sid.Chips[0].OpenBusDecayCycles - 1, out var first));
+		Assert.True(sid.TryRead(0xD401, cycle: (sid.Chips[0].OpenBusDecayCycles * 2) - 2, out var second));
 
 		Assert.Equal(0x3C, first);
 		Assert.Equal(0, second);
@@ -202,7 +204,7 @@ public sealed class SidReadbackTests
 
 		Assert.True(sid.TryRead(0xD419, cycle: 10, out var pot));
 		Assert.True(sid.TryRead(0xD400, cycle: 11, out var refreshed));
-		Assert.True(sid.TryRead(0xD401, cycle: 11 + SidChip.OpenBusDecayCycles, out var decayed));
+		Assert.True(sid.TryRead(0xD401, cycle: 11 + sid.Chips[0].OpenBusDecayCycles, out var decayed));
 
 		Assert.Equal(0xFF, pot);
 		Assert.Equal(0xFF, refreshed);
@@ -239,7 +241,7 @@ public sealed class SidReadbackTests
 		var timingBefore = sid.CaptureTimingSnapshot();
 		var chipBefore = sid.Chips[0].DebugState;
 
-		Assert.True(sid.TryRead(0xD400, cycle: SidChip.OpenBusDecayCycles, out var openBus));
+		Assert.True(sid.TryRead(0xD400, cycle: sid.Chips[0].OpenBusDecayCycles, out var openBus));
 
 		Assert.Equal(0x00, openBus);
 		var timingAfter = sid.CaptureTimingSnapshot();

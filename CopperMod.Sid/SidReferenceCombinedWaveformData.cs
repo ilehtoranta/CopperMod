@@ -51,8 +51,10 @@ namespace CopperMod.Sid
         private static SidCombinedWaveformCalibration[] BuildMos6581ByMask()
         {
             var table = new SidCombinedWaveformCalibration[256];
-            Add(table, new(0x30, 2, 0.290000, -0.009000, 0x0F9F, 0x0021, 1));
-            Add(table, new(0x50, 2, 0.400000, 0.000000, 0x0FFF, 0x0000, 0));
+            // Check the 6581 triangle combinations against both isolated
+            // tones (relative to pure waves) and the multi-selector sweeps.
+            Add(table, new(0x30, 2, 0.650000, -0.009000, 0x0F9F, 0x0021, 1));
+            Add(table, new(0x50, 2, 0.700000, 0.000000, 0x0FFF, 0x0000, 0));
             Add(table, new(0x60, 2, 0.040000, -0.110000, 0x0F3F, 0x0021, 1));
             Add(table, new(0x70, 3, 0.105800, -0.018000, 0x0F1F, 0x0125, 2));
             Add(table, new(0x90, 2, 0.202400, 0.101200, 0x0ECF, 0x0001, 2));

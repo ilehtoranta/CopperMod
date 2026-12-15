@@ -23,7 +23,7 @@ The package contains `manifest.json` and SHA-256-pinned JSON bus-event files. Re
 | `filterCapacitancePf`, `outputLoadOhms`, `boardCoupling` | External circuit and measurement point |
 | `cases` | Entries containing `file`, `sha256`, `coverage` |
 
-Required coverage labels are `envelope`, `osc3`, `test-noise`, `ring-sync`, and `open-bus`. Each case is an array of ordered events. Each event has integer `cycle`, `register` (0–31), `value` (0–255), and `operation` (`write` or `read`). A read value is the measured byte. Same-cycle event order is retained. Tests replay each file on both profiles, with tracing enabled and disabled, and require exact values at the recorded cycles. Failure reports include cycle, register, expected/actual byte and pending digital state. This first schema qualifies 6581 readback only.
+Required coverage labels are `envelope`, `osc3`, `test-noise`, `ring-sync`, and `open-bus`. Each case is an array of ordered events. Each event has integer `cycle`, `register` (0–31), `value` (0–255), and `operation` (`write` or `read`). A read value is the measured byte. Same-cycle event order is retained. Tests replay each file on both profiles, with tracing enabled and disabled, and require exact values at the recorded cycles. Failure reports include cycle, register, expected/actual byte and pending digital state. The optional `chipModel` field selects `mos6581` or `mos8580`. Existing schema 1 packages without this field use `mos6581`. Use a separate package for each specimen. The traced run also compares the renderer’s OSC3 and ENV3 latches with CPU readback.
 
 Example event syntax (illustrative, not measured evidence):
 

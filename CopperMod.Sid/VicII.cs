@@ -125,14 +125,14 @@ namespace CopperMod.Sid
             }
         }
 
-        public void Reset()
+        public void Reset(int frameCycle = 0)
         {
             System.Array.Clear(_registers);
             _irqFlags = 0;
             _irqMask = 0;
             _rasterCompare = 0;
-            _rasterLine = 0;
-            _rasterCycle = 0;
+            _rasterLine = frameCycle / _clock.CyclesPerRasterLine;
+            _rasterCycle = frameCycle % _clock.CyclesPerRasterLine;
             _verticalDisplayLatch = false;
             _badlinePending = false;
             _badlineActive = false;
@@ -148,7 +148,8 @@ namespace CopperMod.Sid
             _badlineGraphicsAddress = 0;
             _badlineMatrixValue = 0;
             _badlineGraphicsValue = 0;
-            _rasterCompareMatched = true;
+            // Starting on the compare line must not synthesize a raster IRQ.
+            _rasterCompareMatched = _rasterLine == _rasterCompare;
             for (var i = 0; i < _sprites.Length; i++)
             {
                 _sprites[i] = new SpriteState
@@ -156,10 +157,6 @@ namespace CopperMod.Sid
                     LastPreparedRasterLine = -1
                 };
             }
-
-            // Reset starts on raster line 0 with compare 0, but the compare event has
-            // not crossed yet. Keep it matched so enabling $D01A does not inherit a
-            // stale raster IRQ before the first full frame wraps.
         }
 
         public byte Read(byte register)

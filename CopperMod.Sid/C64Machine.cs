@@ -177,7 +177,7 @@ namespace CopperMod.Sid
             _cpuBusCallbackThisCycle = false;
             _cpuCycleIrqSource = C64InterruptSource.None;
             _pendingIrqSource = C64InterruptSource.None;
-            var psidUsesCiaTiming = UsesPsidCiaTiming(subSongIndex);
+            var psidUsesCiaTiming = _module.UsesCiaTiming(subSongIndex);
             var psidOrRsid = _module.Kind == SidFileKind.Psid || _module.IsRsid;
             _cia1.Reset(
                 defaultTimerA60Hz: psidOrRsid,
@@ -185,7 +185,10 @@ namespace CopperMod.Sid
                 defaultTimerAIrq: _module.IsRsid || psidUsesCiaTiming);
             _cia2.Reset(defaultTimerA60Hz: false, _clock.CpuCyclesPerSecond);
             UpdateVicBankBase();
-            _vic.Reset();
+            // Anchor direct VBI calls to raster zero. Starting INIT at raster
+            // zero instead would put the scheduled PAL call on badline $33.
+            var directVbi = !_module.RunsContinuously && !psidUsesCiaTiming;
+            _vic.Reset(directVbi ? _clock.CyclesPerFrame - SidPlayFpPsidVbiFirstPlayCycleAfterInitEntry : 0);
             Sid.Reset();
             InstallPsidEnvironment(psidUsesCiaTiming);
             _digimax.Reset();
@@ -263,7 +266,7 @@ namespace CopperMod.Sid
             var frameStartCycle = Cpu.Cycles;
             var frameEndCycle = frameStartCycle + _clock.CyclesPerFrame;
             var offset = Math.Min(_psidPlayOffsetCycles, _clock.CyclesPerFrame);
-            AdvanceSidOnly(offset);
+            AdvanceIdleCycles(offset);
             BeginFrame();
             if (Cpu.Cycles < frameEndCycle)
             {
@@ -468,17 +471,17 @@ namespace CopperMod.Sid
                 return;
             }
 
-            _psidCiaTimerAIntervalCycles = Math.Max(1L, _cia1.TimerALatch);
+            _psidCiaTimerAIntervalCycles = _cia1.TimerALatch + 1L;
             _psidCiaTimerATouched = false;
         }
 
         private void CapturePsidInitCiaTimerInterval(int subSongIndex)
         {
             if (_module.Kind == SidFileKind.Psid &&
-                UsesPsidCiaTiming(subSongIndex) &&
+                _module.UsesCiaTiming(subSongIndex) &&
                 _psidCiaTimerATouched)
             {
-                _psidCiaTimerAIntervalCycles = Math.Max(1L, _cia1.TimerALatch);
+                _psidCiaTimerAIntervalCycles = _cia1.TimerALatch + 1L;
             }
 
             _psidCiaTimerATouched = false;
@@ -543,7 +546,7 @@ namespace CopperMod.Sid
             {
                 if (Cpu.Cycles < playCycle)
                 {
-                    AdvanceSidOnly(playCycle - Cpu.Cycles);
+                    AdvanceIdleCycles(playCycle - Cpu.Cycles);
                 }
 
                 _psidPlayActive = BeginPsidFrame();
@@ -562,17 +565,17 @@ namespace CopperMod.Sid
 
                 if (Cpu.Cycles < targetCycle)
                 {
-                    AdvanceSidOnly(targetCycle - Cpu.Cycles);
+                    AdvanceIdleCycles(targetCycle - Cpu.Cycles);
                 }
 
                 return;
             }
 
-            AdvanceSidOnly(Math.Max(0, targetCycle - Cpu.Cycles));
+            AdvanceIdleCycles(Math.Max(0, targetCycle - Cpu.Cycles));
         }
 
         [HotPath]
-        private void AdvanceSidOnly(long cycleCount)
+        private void AdvanceIdleCycles(long cycleCount)
         {
             if (cycleCount <= 0)
             {
@@ -582,7 +585,7 @@ namespace CopperMod.Sid
             var target = Cpu.Cycles + cycleCount;
             Sid.AdvanceTo(target);
             Cpu.AdvanceCycles(cycleCount);
-            _hardwareCycle = target;
+            AdvanceHardwareTo(target);
         }
 
         [HotPath]
@@ -1715,11 +1718,6 @@ namespace CopperMod.Sid
                 return;
             }
 
-            if (_digimax.TryWrite(address, value, writeCycle))
-            {
-                return;
-            }
-
             if (address >= 0xD000 && address <= 0xD3FF)
             {
                 var register = (byte)address;
@@ -1729,7 +1727,8 @@ namespace CopperMod.Sid
                 return;
             }
 
-            if (Sid.TryWrite(address, value, writeCycle))
+            // A declared SID at $DF00 owns all 32 registers, including the DigiMAX range.
+            if (Sid.TryWrite(address, value, writeCycle) || _digimax.TryWrite(address, value, writeCycle))
             {
                 return;
             }
@@ -1770,17 +1769,6 @@ namespace CopperMod.Sid
         private long GetDefaultPsidCiaTimerAIntervalCycles()
         {
             return Math.Max(1, SidIntegerMath.DivRoundNearest(_clock.CpuCyclesPerSecond, SidConstants.CiaTimerRefreshHz));
-        }
-
-        private bool UsesPsidCiaTiming(int subSongIndex)
-        {
-            if (_module.Kind != SidFileKind.Psid)
-            {
-                return false;
-            }
-
-            var bitIndex = Math.Min(Math.Max(subSongIndex, 0), 31);
-            return ((_module.Speed >> bitIndex) & 1U) != 0;
         }
 
         internal void ScheduleAutostartKey(string key, TimeSpan delay, TimeSpan hold)

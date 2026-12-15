@@ -4,6 +4,22 @@ using CopperMod.Sid;
 
 public sealed class HardwareDigitalEvidenceTests
 {
+    [Theory]
+    [InlineData("mos6581", false)]
+    [InlineData("mos8580", true)]
+    public void EvidenceUsesTheRecordedChipModel(string name, bool newer)
+    {
+        Assert.Equal(newer ? SidChipModel.Mos8580 : SidChipModel.Mos6581, ResolveModel(name));
+        Assert.Throws<InvalidDataException>(() => ResolveModel("unknown"));
+    }
+
+    private static SidChipModel ResolveModel(string name) => name switch
+    {
+        "mos6581" => SidChipModel.Mos6581,
+        "mos8580" => SidChipModel.Mos8580,
+        _ => throw new InvalidDataException($"Unsupported hardware evidence model '{name}'.")
+    };
+
     [HardwareEvidenceFact]
     public void CapturedReadsMatchAtTheirRecordedCycles()
     {
@@ -25,7 +41,9 @@ public sealed class HardwareDigitalEvidenceTests
         Assert.False(string.IsNullOrWhiteSpace(manifest.BoardCoupling));
         Assert.False(string.IsNullOrWhiteSpace(manifest.CaptureMethod));
         Assert.InRange(manifest.ClockHz, 900000, 1100000);
-        Assert.InRange(manifest.SupplyVolts, 10, 14);
+        var model = ResolveModel(manifest.ChipModel);
+        if (model == SidChipModel.Mos8580) Assert.InRange(manifest.SupplyVolts, 8, 10);
+        else Assert.InRange(manifest.SupplyVolts, 10, 14);
         Assert.InRange(manifest.TemperatureC, -20, 100);
         Assert.InRange(manifest.FilterCapacitancePf, 1, 10000);
         Assert.True(manifest.OutputLoadOhms > 0);
@@ -47,7 +65,7 @@ public sealed class HardwareDigitalEvidenceTests
             foreach (var profile in new[] { SidEmulationProfile.Balanced, SidEmulationProfile.ReferenceMeasured })
             foreach (var traced in new[] { false, true })
             {
-                var sid = new SidSystem([new SidChipPlacement(0, 0xd400)], SidChipModel.Mos6581,
+                var sid = new SidSystem([new SidChipPlacement(0, 0xd400)], model,
                     cpuCyclesPerSecond: manifest.ClockHz, sidEmulationProfile: profile);
                 sid.Reset();
                 if (traced) sid.Trace = new SidCycleTrace();
@@ -64,6 +82,15 @@ public sealed class HardwareDigitalEvidenceTests
                     {
                         Assert.Equal("read", busEvent.Operation);
                         sid.TryRead(address, busEvent.Cycle, out var actual);
+                        if (traced)
+                        {
+                            // CPU read-ahead no longer clocks the renderer. Exercise
+                            // the traced audio path explicitly at each observation.
+                            sid.AdvanceTo(busEvent.Cycle);
+                            if (busEvent.Register is 0x1b or 0x1c)
+                                Assert.Equal(actual, sid.Chips[0].Read((byte)busEvent.Register, busEvent.Cycle));
+                            sid.Trace!.Clear();
+                        }
                         Assert.True(actual == busEvent.Value,
                             $"{fixture.File}, {profile}, trace={traced}, cycle={busEvent.Cycle}, register=${busEvent.Register:X2}: expected ${busEvent.Value:X2}, actual ${actual:X2}. " +
                             JsonSerializer.Serialize(sid.GetRegisterChipDebugState(0), options));
@@ -76,7 +103,7 @@ public sealed class HardwareDigitalEvidenceTests
     public sealed record EvidenceManifest(int Schema, string Authority, string PhaseConvention,
         string Specimen, string Revision, string BoardCoupling, string CaptureMethod,
         int ClockHz, double SupplyVolts, double TemperatureC, double FilterCapacitancePf,
-        double OutputLoadOhms, EvidenceCase[] Cases);
+        double OutputLoadOhms, EvidenceCase[] Cases, string ChipModel = "mos6581");
     public sealed record EvidenceCase(string File, string Sha256, string Coverage);
     public sealed record BusEvent(long Cycle, string Operation, int Register, int Value);
 }

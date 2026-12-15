@@ -23,6 +23,8 @@ namespace CopperMod.Sid
         private static readonly int[] NoiseDacWaveformBits = { 11, 10, 9, 8, 7, 6, 5, 4 };
         private const uint NoiseDacWaveformMask = 0x0FF0;
         private uint _phase;
+        private bool _ringSourceMsb;
+        private int _noiseLatchWaveform;
         private uint _noise = NoiseResetValue;
         private uint _noiseShiftLatch = NoiseResetValue;
         private uint _floatingWaveformDac;
@@ -91,6 +93,8 @@ namespace CopperMod.Sid
         public void Reset()
         {
             _phase = PhaseResetValue;
+            _ringSourceMsb = false;
+            _noiseLatchWaveform = 0;
             _noise = NoiseResetValue;
             _noiseShiftLatch = NoiseResetValue;
             _floatingWaveformDac = 0;
@@ -121,6 +125,8 @@ namespace CopperMod.Sid
         {
             ArgumentNullException.ThrowIfNull(source);
             _phase = source._phase;
+            _ringSourceMsb = source._ringSourceMsb;
+            _noiseLatchWaveform = source._noiseLatchWaveform;
             _noise = source._noise;
             _noiseShiftLatch = source._noiseShiftLatch;
             _floatingWaveformDac = source._floatingWaveformDac;
@@ -199,10 +205,15 @@ namespace CopperMod.Sid
             if (TestEnabled)
             {
                 ResetForTestBit();
-                return;
+            }
+            else
+            {
+                _phase = (_phase + Frequency) & PhaseMask;
             }
 
-            _phase = (_phase + Frequency) & PhaseMask;
+            // All three oscillators advance before any waveform can pull down
+            // an accumulator MSB. RING samples that common pre-pulldown phase.
+            _ringSourceMsb = PhaseMsbSet;
         }
 
         public void ResetOscillator()
@@ -237,16 +248,15 @@ namespace CopperMod.Sid
             if (_noiseShiftNextPhase == 1)
             {
                 _noiseShiftActivePhase = 1;
-                var feedback = ((_noise >> 22) ^ (_noise >> 17)) & 1;
-                _noiseShiftLatch = ((_noise << 1) | feedback) & NoiseRegisterMask;
+                _noiseShiftLatch = _noise;
+                _noiseLatchWaveform = _control & 0xf0;
                 _noiseShiftNextPhase = 2;
             }
             else if (_noiseShiftNextPhase == 2)
             {
                 _noiseShiftActivePhase = 2;
-                _noise = _noiseShiftLatch & NoiseRegisterMask;
+                CompleteNoiseShift(testRelease: false);
                 _noiseShiftNextPhase = 0;
-                _cycleEvents |= SidCycleTraceEvents.NoiseShift;
             }
 
             if (oscillatorBit19Rising && _noiseShiftNextPhase == 0)
@@ -330,6 +340,7 @@ namespace CopperMod.Sid
         private void WriteControl(byte value)
         {
             var wasTestEnabled = TestEnabled;
+            var previousWaveform = _control & 0xf0;
             var gate = (value & 0x01) != 0;
             if (gate != _previousGate)
             {
@@ -348,6 +359,7 @@ namespace CopperMod.Sid
             }
             else if (!testEnabled && wasTestEnabled)
             {
+                _noiseLatchWaveform = previousWaveform;
                 ReleaseNoiseReset();
             }
         }
@@ -420,23 +432,9 @@ namespace CopperMod.Sid
             }
 
             var noiseSelected = (waveformMask & 0x80) != 0;
-            var noiseDac = 0u;
-            if (noiseSelected)
-            {
-                if (_noise == 0)
-                {
-                    return CompleteWaveformSelection(
-                        0,
-                        0.0,
-                        pulseHigh,
-                        syncSourceMsb,
-                        ringModInverted,
-                        triangleInverted,
-                        noiseUsesPostShiftRegister: false);
-                }
-
-                noiseDac = GetNoiseDac();
-            }
+            // Locked noise still drives the shared waveform bus and floating DAC.
+            var noiseLocked = noiseSelected && _noise == 0;
+            var noiseDac = noiseSelected ? GetNoiseDac() : 0u;
 
             var selectorDac = SidAnalog.MapCombinedWaveformDac12(
                 triangleDac,
@@ -476,10 +474,13 @@ namespace CopperMod.Sid
                 ? SidAnalog.ConvertCombinedWaveformDac12(selectorDac, waveformMask, model, _sidEmulationProfile)
                 : SidAnalog.ConvertWaveformDac12(selectorDac, model, _sidEmulationProfile) *
                     SidAnalog.CombinedWaveformScale(outputs, model, _sidEmulationProfile);
+            // The locked generator is silent while selected. Its zero code
+            // still charges the DAC to the model's zero-code voltage, which
+            // becomes audible when the selector subsequently floats.
             LatchFloatingWaveform(selectorDac, output, model);
             return CompleteWaveformSelection(
                 selectorDac,
-                output,
+                noiseLocked ? 0.0 : output,
                 pulseHigh,
                 syncSourceMsb,
                 ringModInverted,
@@ -686,11 +687,39 @@ namespace CopperMod.Sid
                 return;
             }
 
-            // TEST forces the bit-22 input of the feedback XOR high on release.
-            _noise = ((_noiseShiftLatch << 1) | ((~_noiseShiftLatch >> 17) & 1)) & NoiseRegisterMask;
+            CompleteNoiseShift(testRelease: true);
+            _noiseResetReleasePending = false;
+        }
+
+        private void CompleteNoiseShift(bool testRelease)
+        {
+            // During phase one (also held by TEST), the combined DAC drives
+            // the exposed taps. Sample it before shifting, then let the new
+            // waveform pull down the shifted register during normal selection.
+            var input = _noiseShiftLatch;
+            if (DrivesNoiseLatch(_noiseLatchWaveform, _control & 0xf0))
+            {
+                input = ClearNoiseDacBitsFromWaveform(input, ~_floatingWaveformDac & NoiseDacWaveformMask);
+                if (input != _noiseShiftLatch) _cycleEvents |= SidCycleTraceEvents.NoiseWriteback;
+            }
+
+            var bit22 = testRelease ? 1u : input >> 22;
+            var feedback = (bit22 ^ (input >> 17)) & 1;
+            _noise = ((input << 1) | feedback) & NoiseRegisterMask;
             _noiseShiftLatch = _noise;
             _cycleEvents |= SidCycleTraceEvents.NoiseShift;
-            _noiseResetReleasePending = false;
+        }
+
+        private bool DrivesNoiseLatch(int previous, int current)
+        {
+            // Selector exceptions follow the pinned reSIDfp writeback vectors.
+            if (!NoiseCombinedWithOtherWaveforms(previous) || (current & 0x80) == 0 ||
+                previous == 0xc0 || current == 0xc0) return false;
+            if (current == 0x80) return previous == 0xf0;
+
+            var switchesTriangleAndSaw = (previous & 0x30, current & 0x30) is
+                (0x10, 0x20) or (0x20, 0x10);
+            return _model != SidChipModel.Mos6581 || !switchesTriangleAndSaw;
         }
 
         private void ApplyNoiseCombinedWriteback(
@@ -758,7 +787,7 @@ namespace CopperMod.Sid
             out bool ringModInverted,
             out bool triangleInverted)
         {
-            syncSourceMsb = syncSource != null && (syncSource._phase & PhaseMsb) != 0;
+            syncSourceMsb = syncSource != null && syncSource._ringSourceMsb;
             var ringModEnabled = (_control & 0x24) == 0x04;
             var accumulatorMsb = (_phase & PhaseMsb) != 0;
             var invert = accumulatorMsb ^ (ringModEnabled && !syncSourceMsb);

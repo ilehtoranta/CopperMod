@@ -225,7 +225,10 @@ internal static partial class SidConformance
 				continue;
 			}
 
-			ratios[fields[idIndex]] = ratio;
+			if (!ratios.TryAdd(fields[idIndex], ratio))
+			{
+				errors.Add(fields[idIndex] + " is duplicated in the conformance comparison report.");
+			}
 		}
 
 		foreach (var fixture in suite.Fixtures)
@@ -249,7 +252,7 @@ internal static partial class SidConformance
 				continue;
 			}
 
-			if (ratio < accuracy.MinimumAcRatio || ratio > accuracy.MaximumAcRatio)
+			if (!double.IsFinite(ratio) || ratio < accuracy.MinimumAcRatio || ratio > accuracy.MaximumAcRatio)
 			{
 				errors.Add(
 					$"{fixture.Id} AC ratio {ratio:0.000000} is outside " +
@@ -271,13 +274,10 @@ internal static partial class SidConformance
 		List<string> errors)
 	{
 		var measuredFixtures = suite.Fixtures
-			.Where(fixture => fixture.Manifest.Accuracy is
-				{
-					MaximumSegmentRmsErrorDb: > 0.0
-				} || fixture.Manifest.Accuracy is
-				{
-					MaximumCutoffLocationErrorFraction: > 0.0
-				})
+			.Where(fixture => fixture.Manifest.Accuracy is { } accuracy &&
+				((suite.Manifest.Evidence?.Metrics.Contains("segmentMetrics") == true && fixture.Spec.Segments.Count > 0) ||
+				 accuracy.MaximumSegmentRmsErrorDb > 0 || accuracy.MaximumCutoffLocationErrorFraction > 0 ||
+				 accuracy.MaximumSegmentErrorDb.Count > 0))
 			.ToDictionary(fixture => fixture.Id, StringComparer.Ordinal);
 		if (measuredFixtures.Count == 0)
 		{
@@ -338,10 +338,50 @@ internal static partial class SidConformance
 			}
 
 			var accuracy = fixture.Manifest.Accuracy!;
+			var expected = fixture.Spec.Segments.Select(segment => segment.Name).ToHashSet(StringComparer.Ordinal);
+			foreach (var row in rows)
+			{
+				if (!expected.Remove(row.Name))
+				{
+					errors.Add($"{fixtureId} has a duplicate or unexpected segment {row.Name}.");
+				}
+
+				if (!double.IsFinite(row.ReferenceAc) || !double.IsFinite(row.CandidateAc) ||
+					row.ReferenceAc < 0 || row.CandidateAc < 0)
+				{
+					errors.Add($"{fixtureId} {row.Name} has invalid AC measurements.");
+				}
+				else if (row.ReferenceAc > 0 && row.ReferenceAc >= accuracy.MinimumSegmentReferenceAc && row.CandidateAc == 0)
+				{
+					errors.Add($"{fixtureId} {row.Name} is silent above the reference AC evidence floor.");
+				}
+			}
+
+			foreach (var missing in expected)
+			{
+				errors.Add($"{fixtureId} is missing segment {missing}.");
+			}
+
+			foreach (var (name, limit) in accuracy.MaximumSegmentErrorDb)
+			{
+				var row = rows.FirstOrDefault(row => row.Name == name);
+				if (row.ReferenceAc <= 0 || row.ReferenceAc < accuracy.MinimumSegmentReferenceAc)
+				{
+					errors.Add($"{fixtureId} {name} has insufficient reference AC for its level check.");
+					continue;
+				}
+
+				var errorDb = Math.Abs(20 * Math.Log10(row.CandidateAc / row.ReferenceAc));
+				if (errorDb > limit)
+				{
+					errors.Add($"{fixtureId} {name} level error {errorDb:0.000000} dB exceeds {limit} dB.");
+				}
+			}
+
 			if (accuracy.MaximumSegmentRmsErrorDb > 0.0)
 			{
 				var squaredErrors = rows
-					.Where(row => row.ReferenceAc >= accuracy.MinimumSegmentReferenceAc && row.CandidateAc > 0.0)
+					.Where(row => row.ReferenceAc > 0 && row.ReferenceAc >= accuracy.MinimumSegmentReferenceAc)
 					.Select(row => Math.Pow(20.0 * Math.Log10(row.CandidateAc / row.ReferenceAc), 2.0))
 					.ToArray();
 				if (squaredErrors.Length == 0)
@@ -1624,6 +1664,8 @@ internal sealed class SidConformanceAccuracyThreshold
 	public double MaximumAcRatio { get; set; }
 
 	public double MinimumSegmentReferenceAc { get; set; }
+
+	public Dictionary<string, double> MaximumSegmentErrorDb { get; set; } = new(StringComparer.Ordinal);
 
 	public double MaximumSegmentRmsErrorDb { get; set; }
 

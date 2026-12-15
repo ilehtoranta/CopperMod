@@ -5,7 +5,9 @@ namespace CopperMod.Sid
 {
     internal sealed class SidChip
     {
-        internal const long OpenBusDecayCycles = 0x2000;
+        // Provisional warm-chip defaults from the pinned reSIDfp source.
+        // Physical retention varies with temperature and specimen.
+        internal long OpenBusDecayCycles => Model == SidChipModel.Mos8580 ? 0xa2000 : 0x1d00;
 
         private readonly SidVoice[] _voices = { new SidVoice(), new SidVoice(), new SidVoice() };
         private readonly byte[] _registers = new byte[32];
@@ -252,6 +254,15 @@ namespace CopperMod.Sid
             // Floating reads consume charge; they never recharge the data bus.
             else _busDecayCycle = cycle + Math.Max(0, _busDecayCycle - cycle) / 2;
             return value;
+        }
+
+        internal void RebaseClock(long origin, SidChip bus)
+        {
+            _cycle = 0;
+            _busValue = bus._busValue;
+            _busLastDrivenCycle = bus._busLastDrivenCycle - origin;
+            _busDecayCycle = bus._busDecayCycle - origin;
+            ApplyOpenBusDecay(0);
         }
 
         private void DriveOpenBus(byte value, long cycle)

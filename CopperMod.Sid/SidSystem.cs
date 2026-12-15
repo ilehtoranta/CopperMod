@@ -144,19 +144,30 @@ namespace CopperMod.Sid
 
         public void ResetClock()
         {
-            _lastCycle = 0;
-            _registerLastCycle = 0;
-            _registerBusLastCycle = 0;
-            _registerPendingWriteIndex = _pendingWriteIndex;
-            _registerBusPendingWriteIndex = _pendingWriteIndex;
+            // INIT may finish without another CPU read. Consume outstanding bus
+            // writes, retaining charge from any intervening POT/OSC/ENV reads.
+            AdvanceRegisterBusWritesTo(_lastCycle);
             for (var i = 0; i < Chips.Length; i++)
             {
+                Chips[i].RebaseClock(_lastCycle, _registerChips[i]);
                 _registerChips[i].CopyStateFrom(Chips[i]);
             }
 
+            // Only unplayed writes survive the change of time origin.
+            _pendingWrites.RemoveRange(0, _pendingWriteIndex);
+            for (var i = 0; i < _pendingWrites.Count; i++)
+            {
+                var write = _pendingWrites[i];
+                _pendingWrites[i] = new PendingSidWrite(write.Cycle - _lastCycle, write.ChipIndex, write.Register, write.Value);
+            }
+            _lastCycle = 0;
+            _registerLastCycle = 0;
+            _registerBusLastCycle = 0;
+            _pendingWriteIndex = 0;
+            _registerPendingWriteIndex = 0;
+            _registerBusPendingWriteIndex = 0;
             DiscardAccumulatedOutput();
             _resampler.Reset();
-            CompactPendingWrites();
         }
 
         public void DiscardAccumulatedOutput()
@@ -186,6 +197,9 @@ namespace CopperMod.Sid
             CaptureWrite(new SidRegisterWrite(cycle, chipIndex, register, value));
             if (cycle <= _lastCycle)
             {
+                // The CPU-visible chip may still be replaying earlier clocks.
+                // Finish those clocks before staging this write for cycle + 1.
+                AdvanceRegisterObservableTo(cycle, SidRegisterReadAdvanceKind.Digital);
                 Chips[chipIndex].Write(register, value, cycle);
                 _registerChips[chipIndex].Write(register, value, cycle);
             }
@@ -213,8 +227,8 @@ namespace CopperMod.Sid
                 return false;
             }
 
-            if (Trace != null && cycle > _lastCycle) AdvanceTo(cycle);
-
+            // Trace frames are emitted by audio as it catches up. A CPU read
+            // can be several clocks ahead of the next resampler target.
             AdvanceRegisterObservableTo(cycle, GetRegisterReadAdvanceKind(register));
             value = _registerChips[chipIndex].Read(register, cycle);
             return true;
@@ -348,10 +362,6 @@ namespace CopperMod.Sid
             if (kind == SidRegisterReadAdvanceKind.Digital)
             {
                 AdvanceRegisterDigitalTo(targetCycle);
-            }
-            else
-            {
-                AdvanceRegisterBusWritesTo(targetCycle);
             }
 
             CompactPendingWrites();

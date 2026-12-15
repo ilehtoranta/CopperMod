@@ -651,7 +651,7 @@ public sealed class SidChipTests
 	}
 
 	[Fact]
-	public void Mos6581NoiseSawSkipsFirstShiftPhaseAndWritesBackOnPhaseTwo()
+	public void Mos6581NoiseSawDrivesLatchBeforeShiftAndRegisterAfterShift()
 	{
 		var chip = CreateTracedNoisePhaseChip(out var trace);
 
@@ -661,8 +661,8 @@ public sealed class SidChipTests
 
 		var phase2 = Frame(trace, cycle: 18, voice: 0);
 		var phase1 = Frame(trace, cycle: 17, voice: 0);
-		var pulledLowBits = PulledLowNoiseBits(phase2.WaveformDac);
-		var expected = ClearNoiseDacBitsFromPulledLow(NextNoise(0x7FFFFE), pulledLowBits);
+		var latch = ClearNoiseDacBitsFromPulledLow(0x7FFFFE, PulledLowNoiseBits(phase1.WaveformDac));
+		var expected = ClearNoiseDacBitsFromPulledLow(NextNoise(latch), PulledLowNoiseBits(phase2.WaveformDac));
 
 		Assert.False(phase1.Events.HasFlag(SidCycleTraceEvents.NoiseWriteback));
 		Assert.True(phase2.Events.HasFlag(SidCycleTraceEvents.NoiseShift));
@@ -700,9 +700,10 @@ public sealed class SidChipTests
 		chip.Write(0x04, 0xB0);
 		chip.Render(1);
 
+		var phase1 = Frame(trace, cycle: 17, voice: 0);
 		var phase2 = Frame(trace, cycle: 18, voice: 0);
-		var pulledLowBits = PulledLowNoiseBits(phase2.WaveformDac);
-		var expected = ClearNoiseDacBitsFromPulledLow(NextNoise(0x7FFFFE), pulledLowBits);
+		var latch = ClearNoiseDacBitsFromPulledLow(0x7FFFFE, PulledLowNoiseBits(phase1.WaveformDac));
+		var expected = ClearNoiseDacBitsFromPulledLow(NextNoise(latch), PulledLowNoiseBits(phase2.WaveformDac));
 
 		Assert.True(phase2.Events.HasFlag(SidCycleTraceEvents.NoiseWriteback));
 		Assert.Equal(expected, chip.DebugState.Voices[0].NoiseShiftRegister);

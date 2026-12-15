@@ -40,9 +40,9 @@ namespace CopperMod.Sid
                 throw new UnsupportedModuleFormatException($"Unsupported SID header version {version}.");
             }
 
-            if (kind == SidFileKind.Rsid && (version < 2 || version > 3))
+            if (kind == SidFileKind.Rsid && version < 2)
             {
-                throw new UnsupportedModuleFormatException("RSID version must be 2 or 3.");
+                throw new UnsupportedModuleFormatException("RSID version must be 2, 3 or 4.");
             }
 
             var dataOffset = BigEndian.ReadUInt16(data, 6, "dataOffset");
@@ -118,9 +118,10 @@ namespace CopperMod.Sid
 
             var payload = data.Slice(payloadOffset).ToArray();
             ValidateLoadRange(effectiveLoadAddress, payload.Length);
+            var isBasicRsid = kind == SidFileKind.Rsid && IsRsidBasicFlagSet(flags);
+            if (!isBasicRsid && initAddress == 0) initAddress = effectiveLoadAddress;
             ValidateRsidRules(kind, version, loadAddress, effectiveLoadAddress, initAddress, playAddress, speed, flags);
             ValidateRelocation(kind, relocationStartPage, relocationPageLength, effectiveLoadAddress, payload.Length, diagnostics);
-            var isBasicRsid = kind == SidFileKind.Rsid && IsRsidBasicFlagSet(flags);
             if (isBasicRsid)
             {
                 diagnostics.Add(new ModuleDiagnostic(
@@ -157,7 +158,7 @@ namespace CopperMod.Sid
                 dataOffset,
                 loadAddress,
                 effectiveLoadAddress,
-                isBasicRsid ? initAddress : initAddress == 0 ? effectiveLoadAddress : initAddress,
+                initAddress,
                 playAddress,
                 songs,
                 defaultIndex,

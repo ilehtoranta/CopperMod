@@ -135,9 +135,7 @@ public sealed class SidPlayFpWaveformOracleTests
 			Assert.True(candidateRaw.Length >= SecondsToSamples(RenderSeconds) - SampleRate / 20);
 			Assert.True(candidatePlayer.Length >= SecondsToSamples(RenderSeconds) - SampleRate / 20);
 
-			var levelNormalization = model == SidChipModel.Mos8580
-				? MeasurePureWaveformLevelNormalization(reference.Samples, candidateRaw, candidatePlayer)
-				: 1.0;
+			var levelNormalization = MeasurePureWaveformLevelNormalization(reference.Samples, candidateRaw, candidatePlayer);
 			WriteOptionalReport(model, reference.Samples, candidateRaw, candidatePlayer, levelNormalization);
 			// Exercise every segment even if an earlier waveform differs from the oracle.
 			Assert.All(Enumerable.Range(0, Segments.Length), i =>
@@ -1958,13 +1956,14 @@ public sealed class SidPlayFpWaveformOracleTests
 				break;
 		}
 
-		if (model == SidChipModel.Mos8580)
+		if (model == SidChipModel.Mos8580 || segment.Name is "triangle-saw" or "triangle-pulse" or "ring-triangle-pulse")
 		{
-			AssertMos8580SegmentLevel(segment.Name, reference, candidate, start, start + offset, length, levelNormalization);
+			AssertNormalizedSegmentLevel(model, segment.Name, reference, candidate, start, start + offset, length, levelNormalization);
 		}
 	}
 
-	private static void AssertMos8580SegmentLevel(
+	private static void AssertNormalizedSegmentLevel(
+		SidChipModel model,
 		string segmentName,
 		float[] reference,
 		float[] candidate,
@@ -1989,7 +1988,7 @@ public sealed class SidPlayFpWaveformOracleTests
 		var maximum = combined || nearNull ? 1.50 : 1.25;
 		Assert.True(
 			ratio >= minimum && ratio <= maximum,
-			$"{segmentName} MOS8580 normalized AC ratio {ratio:0.0000} was outside {minimum:0.00}..{maximum:0.00}: raw ratio {rawRatio:0.0000}, pure-wave normalization {levelNormalization:0.0000}, reference {referenceAc:0.0000}, candidate {candidateAc:0.0000}.");
+			$"{segmentName} {model} normalized AC ratio {ratio:0.0000} was outside {minimum:0.00}..{maximum:0.00}: raw ratio {rawRatio:0.0000}, pure-wave normalization {levelNormalization:0.0000}, reference {referenceAc:0.0000}, candidate {candidateAc:0.0000}.");
 	}
 
 	private static void AssertWeakSpotSegmentMatches(
@@ -2936,7 +2935,7 @@ public sealed class SidPlayFpWaveformOracleTests
 		if (model == SidChipModel.Mos8580)
 		{
 			// The common MOS8580 level normalization is enforced by
-			// AssertMos8580SegmentLevel after this shape-specific check.
+			// AssertNormalizedSegmentLevel after this shape-specific check.
 			return;
 		}
 
