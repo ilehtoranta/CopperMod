@@ -13,7 +13,9 @@ New-Item -Path $out -ItemType Directory -Force | Out-Null
 $project = Join-Path $repoRoot 'CopperMod\CopperMod.csproj'
 
 function Copy-DependencyNotices([string]$Destination) {
-    $assets = Get-Content -LiteralPath (Join-Path $repoRoot 'CopperMod\obj\project.assets.json') -Raw | ConvertFrom-Json -AsHashtable
+    $assetsPath = if ($env:ArtifactsPath) { Join-Path $env:ArtifactsPath 'obj\CopperMod\project.assets.json' }
+                  else { Join-Path $repoRoot 'CopperMod\obj\project.assets.json' }
+    $assets = Get-Content -LiteralPath $assetsPath -Raw | ConvertFrom-Json -AsHashtable
     $cache = @($assets.packageFolders.Keys)[0]
     $noticeRoot = Join-Path $Destination 'licenses'
     New-Item -ItemType Directory -Force -Path $noticeRoot | Out-Null
@@ -33,9 +35,12 @@ function Copy-DependencyNotices([string]$Destination) {
         }
     }
     $index | Set-Content -LiteralPath (Join-Path $Destination 'DEPENDENCIES.txt')
-    $runtimeRoot = Join-Path $cache 'microsoft.netcore.app.runtime.win-x64\10.0.13'
-    if (Test-Path -LiteralPath $runtimeRoot) {
-        $notice = Join-Path $noticeRoot 'dotnet-runtime-10.0.13'
+    if ($flavor -eq 'win-x64-self-contained') {
+        $runtime = $assets.project.frameworks.Values.downloadDependencies | Where-Object name -eq 'Microsoft.NETCore.App.Runtime.win-x64'
+        if (!$runtime) { throw 'Missing win-x64 runtime pack in restore data.' }
+        $runtimeVersion = $runtime.version.TrimStart('[').Split(',')[0]
+        $runtimeRoot = Join-Path $cache "microsoft.netcore.app.runtime.win-x64\$runtimeVersion"
+        $notice = Join-Path $noticeRoot "dotnet-runtime-$runtimeVersion"
         New-Item -ItemType Directory -Force -Path $notice | Out-Null
         Copy-Item -LiteralPath (Join-Path $runtimeRoot 'LICENSE.TXT'), (Join-Path $runtimeRoot 'THIRD-PARTY-NOTICES.TXT') -Destination $notice
     }
@@ -48,7 +53,7 @@ foreach ($flavor in 'win-x64-self-contained', 'dotnet') {
         '-p:PublishTrimmed=false', '-o', $destination)
     if ($flavor -eq 'win-x64-self-contained') {
         $arguments += @('-r', 'win-x64', '--self-contained', 'true',
-            '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:RuntimeFrameworkVersion=10.0.13')
+            '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true')
     }
     else {
         $arguments += @('--self-contained', 'false', '-p:PublishSingleFile=false', '-p:UseAppHost=false')

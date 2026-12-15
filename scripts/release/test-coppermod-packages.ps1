@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $root = Join-Path $repo "artifacts\release\CopperMod\$Version"
 $fixture = (Resolve-Path -LiteralPath $InputPath).Path
-$smoke = Join-Path $root ('smoke-' + [Guid]::NewGuid().ToString('N'))
+$smoke = Join-Path ([IO.Path]::GetTempPath()) ('CopperMod-smoke-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $smoke | Out-Null
 $oldCache = $env:COPPERMOD_REPLAYER_CACHE
 $env:COPPERMOD_REPLAYER_CACHE = Join-Path $smoke 'replayer-cache'
@@ -105,6 +105,6 @@ try {
     if ($results[0].waveSha256 -ne $results[1].waveSha256) { throw 'The release flavors rendered different audio.' }
     $results | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $smoke 'results.json')
     $results | Format-Table
-    Write-Host "Package checks passed. Cold-cache acquisition and both renders are recorded in $smoke"
+    Write-Host "Package checks passed. Render results are recorded in $smoke"
 }
 finally { $env:COPPERMOD_REPLAYER_CACHE = $oldCache }
