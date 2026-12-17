@@ -233,6 +233,47 @@ public sealed class UtilityLibraryServicesTests
         Assert.Equal(hook, call.A[0]); Assert.Equal(message, call.A[1]); Assert.Equal(target, call.A[2]);
     }
 
+    [Theory]
+    [InlineData(150u, 0x81C1, 0xFFFF_FFF6u, 0xFFFF_FFFDu, 0xFFFF_FFFFu)]
+    [InlineData(156u, 0x80C1, 10u, 3u, 1u)]
+    public void DivisionUsesBothResultRegistersAndEntersTheGuestExceptionOnZero(
+        uint offset, ushort divide, uint dividend, uint quotient, uint remainder)
+    {
+        var machine = new Machine(MachineOptions.ForProfile(MachineProfile.A500Pal512KBoot).WithLiveAgnusDma(false));
+        var bus = machine.Bus;
+        var allocator = new TestAllocator(bus, 0x6000);
+        using var service = new UtilityLibraryServices(new CopperStartUtilityContext(
+            bus, new HostGuestMemory(bus), allocator.Allocate, allocator.Free));
+        InitializeUtilityLibrary(bus);
+        const uint entry = 0x5000, handler = 0x5100;
+        var vector = Library - offset;
+        bus.WriteWord(vector, 0x4EF9); bus.WriteLong(vector + 2, entry);
+        bus.WriteWord(entry, divide); // DIVS.W or DIVU.W D1,D0
+        bus.WriteLong(5 * 4, handler);
+        Assert.True(service.TryInstall(ExecBase));
+
+        var cpu = machine.Cpu;
+        cpu.Reset(vector, 0x7800);
+        var state = cpu.State;
+        state.A[6] = 0xABCDEF; // V40 math functions do not require UtilityBase.
+        state.D[0] = dividend; state.D[1] = 3;
+        bus.WriteLong(state.A[7], 0x5200);
+        cpu.ExecuteInstruction();
+        Assert.Equal(0x5200u, state.ProgramCounter);
+        Assert.Equal(quotient, state.D[0]);
+        Assert.Equal(remainder, state.D[1]);
+
+        cpu.Reset(vector, 0x7800);
+        state.D[0] = dividend; state.D[1] = 0;
+        cpu.ExecuteInstruction();
+        Assert.Equal(entry, state.ProgramCounter);
+        Assert.Equal(0x7800u, state.A[7]);
+        Assert.Equal(dividend, state.D[0]);
+        cpu.ExecuteInstruction();
+        Assert.Equal(handler, state.ProgramCounter);
+        Assert.Equal(entry + 2, bus.ReadLong(state.A[7] + 2));
+    }
+
     private static void InitializeUtilityLibrary(AmigaBus bus)
     {
         const uint list = ExecBase + 0x17A;
