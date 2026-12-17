@@ -109,16 +109,20 @@ public sealed class UtilityLibraryServicesTests
         bus.WriteLong(data + 4, 0x1122_3344);
         bus.WriteByte(data + 8, 0x08, 0);
         bus.WriteByte(data + 12, 0x7F, 0);
-        for (var index = 0; index < 5; index++) bus.WriteLong(tags + (uint)(index * 8 + 4), 0);
+        const uint results = 0x4800;
+        for (uint index = 0; index < 5; index++)
+            bus.WriteLong(tags + index * 8 + 4, results + index * 4);
 
         var unpack = new M68kCpuState(); unpack.A[0] = data; unpack.A[1] = table; unpack.A[2] = tags;
         Assert.True(Invoke(bus, Library - 216, unpack));
         Assert.Equal(5u, unpack.D[0]);
-        Assert.Equal(0xFFFF_FFFFu, bus.ReadLong(tags + 4));
-        Assert.Equal(0xFFFF_FF80u, bus.ReadLong(tags + 12));
-        Assert.Equal(0x1122_3344u, bus.ReadLong(tags + 20));
-        Assert.Equal(1u, bus.ReadLong(tags + 28));
-        Assert.Equal(0x7Fu, bus.ReadLong(tags + 36));
+        for (uint index = 0; index < 5; index++)
+            Assert.Equal(results + index * 4, bus.ReadLong(tags + index * 8 + 4));
+        Assert.Equal(0xFFFF_FFFFu, bus.ReadLong(results));
+        Assert.Equal(0xFFFF_FF80u, bus.ReadLong(results + 4));
+        Assert.Equal(0x1122_3344u, bus.ReadLong(results + 8));
+        Assert.Equal(0xFFFF_FFFFu, bus.ReadLong(results + 12));
+        Assert.Equal(0x7Fu, bus.ReadLong(results + 16));
     }
 
     [Fact]
@@ -154,7 +158,10 @@ public sealed class UtilityLibraryServicesTests
         Assert.True(Invoke(bus, Library - 126, dateToAmiga)); Assert.Equal(86_400u, dateToAmiga.D[0]);
         var check = new M68kCpuState(); check.A[0] = clock;
         Assert.True(Invoke(bus, Library - 132, check)); Assert.Equal(86_400u, check.D[0]);
+        // Date2Amiga normalizes a day overflow. CheckDate rejects the same input.
         WriteWords(bus, clock, 0, 0, 0, 31, 2, 1978, 0);
+        Assert.True(Invoke(bus, Library - 126, dateToAmiga));
+        Assert.Equal(61u * 86_400u, dateToAmiga.D[0]);
         Assert.True(Invoke(bus, Library - 132, check)); Assert.Equal(0u, check.D[0]);
         var amigaToDate = new M68kCpuState(); amigaToDate.D[0] = 86_400; amigaToDate.A[0] = output;
         Assert.True(Invoke(bus, Library - 120, amigaToDate));
