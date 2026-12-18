@@ -175,10 +175,6 @@ public sealed class UtilityLibraryServicesTests
         Assert.True(Invoke(bus, Library - 150, signedDivision)); Assert.Equal(unchecked((uint)-3), signedDivision.D[0]); Assert.Equal(unchecked((uint)-2), signedDivision.D[1]);
         var unsignedDivision = new M68kCpuState(); unsignedDivision.D[0] = 17; unsignedDivision.D[1] = 5;
         Assert.True(Invoke(bus, Library - 156, unsignedDivision)); Assert.Equal(3u, unsignedDivision.D[0]); Assert.Equal(2u, unsignedDivision.D[1]);
-        var signedWideProduct = new M68kCpuState(); signedWideProduct.D[0] = unchecked((uint)-2); signedWideProduct.D[1] = 3;
-        Assert.True(Invoke(bus, Library - 198, signedWideProduct)); Assert.Equal(0xFFFF_FFFFu, signedWideProduct.D[0]); Assert.Equal(0xFFFF_FFFAu, signedWideProduct.D[1]);
-        var unsignedWideProduct = new M68kCpuState(); unsignedWideProduct.D[0] = 0xFFFF_FFFF; unsignedWideProduct.D[1] = 2;
-        Assert.True(Invoke(bus, Library - 204, unsignedWideProduct)); Assert.Equal(1u, unsignedWideProduct.D[0]); Assert.Equal(0xFFFF_FFFEu, unsignedWideProduct.D[1]);
 
         var firstId = new M68kCpuState(); var secondId = new M68kCpuState();
         Assert.True(Invoke(bus, Library - 270, firstId)); Assert.True(Invoke(bus, Library - 270, secondId));
@@ -231,6 +227,38 @@ public sealed class UtilityLibraryServicesTests
         Assert.True(Invoke(bus, Library - 102, call));
         Assert.Same(call, capturedState); Assert.Equal(entry, capturedEntry); Assert.NotEqual(0u, capturedContinuation);
         Assert.Equal(hook, call.A[0]); Assert.Equal(message, call.A[1]); Assert.Equal(target, call.A[2]);
+    }
+
+    [Theory]
+    [InlineData(198u)] // SMult64
+    [InlineData(204u)] // UMult64
+    public void WideProductsReturnLowBitsInD0AndHighBitsInD1(uint offset)
+    {
+        var bus = new Machine(MachineOptions.ForProfile(MachineProfile.A500Pal512KBoot).WithLiveAgnusDma(false)).Bus;
+        var allocator = new TestAllocator(bus, 0x6000);
+        using var service = new UtilityLibraryServices(new CopperStartUtilityContext(
+            bus, new HostGuestMemory(bus), allocator.Allocate, allocator.Free));
+        InitializeUtilityLibrary(bus);
+        Assert.True(service.TryInstall(ExecBase));
+
+        // Include sign changes, nonzero products with a zero low half, and
+        // the A500 Kickstart negation case (-123456789 * 987654321).
+        uint[] operands = [0, 1, 2, 3, 0x10000, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFE,
+            uint.MaxValue, unchecked((uint)-123456789), 987654321];
+        foreach (var left in operands)
+        foreach (var right in operands)
+        {
+            var state = new M68kCpuState();
+            state.D[0] = left;
+            state.D[1] = right;
+            Assert.True(Invoke(bus, Library - offset, state));
+
+            var product = offset == 198
+                ? unchecked((ulong)((long)(int)left * (int)right))
+                : (ulong)left * right;
+            Assert.Equal(unchecked((uint)product), state.D[0]);
+            Assert.Equal((uint)(product >> 32), state.D[1]);
+        }
     }
 
     [Theory]
