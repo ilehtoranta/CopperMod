@@ -119,7 +119,7 @@ of the terminal application.
 | CopperMod.Ahx | AHX loading and original 68000 replay integration. |
 | [CopperMod.Sid](https://www.nuget.org/packages/CopperMod.Sid) | PSID / RSID parsing and emulation. |
 | [CopperMod.Cust](https://www.nuget.org/packages/CopperMod.Cust) | Amiga custom-player and Paula playback sandbox. |
-| [Copper68k](https://github.com/ilehtoranta/Copper68k) | Standalone Motorola 68000-family CPU emulation; consumers pin NuGet 1.5.34. |
+| [Copper68k](https://github.com/ilehtoranta/Copper68k) | Standalone Motorola 68000-family CPU emulation; consumers pin NuGet 1.5.36. |
 | [CopperFloat](CopperFloat/README.md) | Deterministic, allocation-free extended 80-bit arithmetic. |
 | [Copper6510](Copper6510/README.md) | MOS 6510 CPU emulation. |
 | CopperMod.Amiga | Shared Amiga emulation used by the Cust and AHX backends. |
