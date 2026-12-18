@@ -141,8 +141,10 @@ a backend or shared library, for example:
 ```powershell
 dotnet test CopperMod.Med.Tests/CopperMod.Med.Tests.csproj -c Release
 dotnet test CopperMod.ProTracker.Tests/CopperMod.ProTracker.Tests.csproj -c Release
-dotnet test Copper68k.Tests/Copper68k.Tests.csproj -c Release
+dotnet test CopperMod.Ahx.Tests/CopperMod.Ahx.Tests.csproj -c Release
 ```
+
+For CPU development and tests, see the [Copper68k migration notes](docs/COPPER68K_STANDALONE_MIGRATION.md).
 
 Some integration tests require local reference programs or media. Their absence
 is not evidence that the corresponding emulation behavior has been verified.

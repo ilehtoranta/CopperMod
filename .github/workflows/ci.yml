@@ -65,26 +65,6 @@ jobs:
         with:
           dotnet-version: 11.0.x
 
-      - name: Pack Copper68k NuGet
-        shell: pwsh
-        run: .\scripts\nuget\pack-copper68k.ps1 -SkipTests
-
-      - name: Test Copper68k
-        env:
-          COPPER68K_SYNTHETIC_REPORT_DIR: ${{ github.workspace }}/artifacts/synthetic-suite
-        run: dotnet test Copper68k.Tests\Copper68k.Tests.csproj --configuration Release
-
-      - name: Require accepted synthetic coverage and report deferred qualification
-        shell: pwsh
-        run: ./scripts/test-copper68k-synthetic.ps1 -ValidateReportsOnly -OutputDirectory artifacts/synthetic-suite
-
-      - name: Upload synthetic architectural coverage
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: copper68k-synthetic-coverage
-          path: artifacts/synthetic-suite
-
       - name: Test AHX shared Amiga dependency
         run: dotnet test CopperMod.Ahx.Tests\CopperMod.Ahx.Tests.csproj --configuration Release -p:CopperStartRoot="${{ github.workspace }}/CopperStart"
 

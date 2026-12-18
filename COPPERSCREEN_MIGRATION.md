@@ -59,8 +59,8 @@ No histories were rewritten. No package or binary release was made by this move.
 
 ## What stays
 
-- Copper68k, shared with the player; CopperScreen uses its exact published
-  `1.4.1-boundary.1` package.
+- Copper68k stayed here during the CopperScreen split, when CopperScreen used
+  the exact `1.4.1-boundary.1` package. See the [subsequent Copper68k migration](docs/COPPER68K_STANDALONE_MIGRATION.md).
 - Older `CopperMod.Amiga`, required by Cust/AHX, and the music player/backends.
 - Shared host-load policy/support used by historical Legacy G6/G7 evidence.
   Their results have not been relabeled or invalidated by this ownership change.
