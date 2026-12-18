@@ -48,13 +48,6 @@ foreach ($project in $packageProjects) {
         "/p:PackageVersion=$Version"
 }
 
-& (Join-Path $repoRoot "scripts\nuget\pack-copper68k.ps1") `
-    -Configuration Release `
-    -OutputDirectory $resolvedPackageDir `
-    -Version $Version `
-    -NoRestore `
-    -SkipTests
-
 function Invoke-NuGetPush {
     param(
         [string] $Path,
@@ -105,21 +98,3 @@ foreach ($package in $packages) {
         }
     }
 }
-
-$copper68kPackagePath = Join-Path $resolvedPackageDir "Copper68k.$Version.nupkg"
-if (-not (Test-Path $copper68kPackagePath)) {
-    throw "Package not found: $copper68kPackagePath"
-}
-
-$copper68kPublishArguments = @{
-    PackagePath = $copper68kPackagePath
-    ApiKey = $ApiKey
-    Source = $Source
-    WhatIf = $WhatIfPreference
-}
-
-if ($NoSymbols) {
-    $copper68kPublishArguments.NoSymbols = $true
-}
-
-& (Join-Path $repoRoot "scripts\nuget\publish-copper68k.ps1") @copper68kPublishArguments
