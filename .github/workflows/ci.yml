@@ -99,6 +99,9 @@ jobs:
       - name: Test native RastPort attributes and area drawing
         run: dotnet test CopperMod.Amiga.Tests/CopperMod.Amiga.Tests.csproj --configuration Release --no-build -p:CopperStartRoot="${{ github.workspace }}/CopperStart" --filter "FullyQualifiedName~GraphicsLibraryPortableScaffoldTests.NativeGraphicsRpAttrs|FullyQualifiedName~GraphicsLibraryPortableScaffoldTests.NativeGraphicsArea"
 
+      - name: Test graphics palette, pixel transfers and BltPattern
+        run: dotnet test CopperMod.Amiga.Tests/CopperMod.Amiga.Tests.csproj --configuration Release --no-build -p:CopperStartRoot="${{ github.workspace }}/CopperStart" --filter "FullyQualifiedName~GraphicsLibraryPortableScaffoldTests.ColorMapStores|FullyQualifiedName~GraphicsLibraryPortableScaffoldTests.DirectGraphicsServicesColorMap|FullyQualifiedName~GraphicsLibraryPortableScaffoldTests.LegacyV12Rgb|FullyQualifiedName~GraphicsLibraryPortableScaffoldTests.NativeOverlayRoutesOwnedPerPen|FullyQualifiedName~GraphicsLibraryPortableScaffoldTests.SetRgb32CmRestores|FullyQualifiedName~GraphicsLibraryPortableScaffoldTests.NativeGraphicsPixelTransfer|FullyQualifiedName~GraphicsLibraryPortableScaffoldTests.NativeGraphicsBltPatternUses"
+
       - name: Test native graphics CloseFont admission
         run: dotnet test CopperMod.Amiga.Graphics.Tests\CopperMod.Amiga.Graphics.Tests.csproj --configuration Release -p:CopperStartRoot="${{ github.workspace }}/CopperStart"
 

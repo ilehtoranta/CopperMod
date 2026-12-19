@@ -71,6 +71,15 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         internal readonly uint Graphics;
         internal readonly List<int> Calls = new();
         private readonly IM68kCore cpu;
+        private GraphicsServices? clipProvider;
+
+        internal void UsePortableClipBlit()
+        {
+            // The extended native copy bridge only handles aligned origin rows.
+            // Route the nested ClipBlit vector through CopperMod's graphics service.
+            clipProvider = CreateHostGraphicsServices(new HostGuestMemory(Bus));
+            Bus.WriteWord(Graphics - 552, 0x4E75);
+        }
 
         internal RasterGuest()
         {
@@ -97,15 +106,18 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             cpu = AmigaM68kCoreFactory.Default.Create(M68kBackendKind.AccurateM68000, Bus);
         }
 
-        internal uint Call(GraphicsLvo vector, uint tags = 0, int x = 0, int y = 0, int rx = 0, int ry = 0)
+        internal uint Call(GraphicsLvo vector, uint tags = 0, int x = 0, int y = 0, int rx = 0, int ry = 0,
+            uint? a0 = null, uint? a1 = null, uint a2 = 0, uint d4 = 0)
         {
             Calls.Clear();
             Bus.WriteLong(Stack, Return);
             cpu.Reset((uint)(Graphics + (int)vector), Stack);
             var state = cpu.State;
             bool attributes = vector is GraphicsLvo.GetRPAttrsA or GraphicsLvo.SetRPAttrsA;
-            state.A[0] = attributes ? Port : 0;
-            state.A[1] = attributes ? tags : Port;
+            state.A[0] = a0 ?? (attributes ? Port : 0);
+            state.A[1] = a1 ?? (attributes ? tags : Port);
+            state.A[2] = a2;
+            state.D[4] = d4;
             state.A[6] = Graphics;
             state.D[0] = unchecked((uint)x);
             state.D[1] = unchecked((uint)y);
@@ -114,9 +126,21 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             var saved = state.D.Skip(2).ToArray();
             var addresses = state.A.Skip(2).ToArray();
             int opens = 0;
-            for (int i = 0; i < 100_000 && state.ProgramCounter != Return; i++)
+            for (int i = 0; i < 500_000 && state.ProgramCounter != Return; i++)
             {
                 uint pc = state.ProgramCounter;
+                if (pc == Graphics - 552 && clipProvider != null)
+                {
+                    Assert.Equal(Graphics, state.A[6]);
+                    Assert.Equal(0xC0, (byte)state.D[6]);
+                    clipProvider.Invoke(state, (int)GraphicsLvo.ClipBlit);
+                }
+                if (pc == Exec - 684 || pc == Exec - 690 || pc == Exec - 624)
+                {
+                    Assert.Equal(Exec, state.A[6]);
+                    Calls.Add((int)pc - (int)Exec);
+                    if (pc == Exec - 624) Assert.Equal(16u, state.D[0]);
+                }
                 if (pc == Exec - 552)
                 {
                     Assert.Equal(Exec, state.A[6]);
@@ -137,7 +161,11 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             return state.D[0];
         }
 
-        public void Dispose() => cpu.Dispose();
+        public void Dispose()
+        {
+            clipProvider?.Dispose();
+            cpu.Dispose();
+        }
     }
 
     [Theory]
@@ -353,5 +381,216 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         Assert.Equal((ushort)capacity, bus.ReadWord(area + 18));
         Assert.Equal(0u, guest.Call(GraphicsLvo.AreaEnd));
         Assert.Single(guest.Calls);
+    }
+
+    private const uint Screen = RasterGuest.Port + 0x100, Temporary = Screen + 0x100;
+    private const uint Scratch = Temporary + 0x100, Pens = Scratch + 0x100;
+    private const uint DisplayPlanes = Pens + 0x200, ScratchPlanes = DisplayPlanes + 0x800;
+
+    private static void MapPlanar(RasterGuest guest, uint port, uint bitmap, uint planes,
+        ushort stride, ushort rows, byte depth)
+    {
+        var bus = guest.Bus;
+        bus.WriteLong(port + 4, bitmap);
+        bus.WriteByte(port + 24, 0xFF, 0);
+        bus.WriteWord(bitmap, stride);
+        bus.WriteWord(bitmap + 2, rows);
+        bus.WriteByte(bitmap + 5, depth, 0);
+        for (uint plane = 0; plane < depth; plane++)
+            bus.WriteLong(bitmap + 8 + plane * 4, planes + plane * 256);
+        // No asynchronous blitter in this fixture. Keep all pixel operations live.
+        foreach (uint offset in new uint[] { 456, 228, 462 })
+            bus.WriteWord(guest.Graphics - offset, 0x4E75);
+    }
+
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(8, 1)]
+    [InlineData(16, 1)]
+    [InlineData(17, 1)]
+    [InlineData(1, 2)]
+    [InlineData(16, 2)]
+    [InlineData(17, 2)]
+    [InlineData(32, 2)]
+    [InlineData(64, 1)]
+    [InlineData(64, 2)]
+    [InlineData(128, 1)]
+    [InlineData(128, 2)]
+    public void NativeGraphicsPixelTransferPreservesPaddingAndAdjacentRows(int width, int height)
+    {
+        using var guest = new RasterGuest();
+        var bus = guest.Bus;
+        ushort rowBytes = (ushort)Math.Max(4, ((width + 15) / 16) * 2);
+        MapPlanar(guest, RasterGuest.Port, Screen, DisplayPlanes, rowBytes, 4, 2);
+        guest.UsePortableClipBlit();
+        MapPlanar(guest, Temporary, Scratch, ScratchPlanes, rowBytes, 1, 2);
+        int stride = (width + 15) & ~15;
+        int length = stride * height;
+        var source = Enumerable.Range(0, length).Select(i => (byte)(0xA0 | ((i + i / stride + 1) & 3))).ToArray();
+        for (int i = 0; i < length; i++) bus.WriteByte(Pens + (uint)i, source[i], 0);
+        bus.WriteByte(Pens - 1, 0x5A, 0);
+        bus.WriteByte(Pens + (uint)length, 0xA5, 0);
+
+        uint Transfer(bool write)
+        {
+            var vector = height == 1
+                ? (write ? GraphicsLvo.WritePixelLine8 : GraphicsLvo.ReadPixelLine8)
+                : (write ? GraphicsLvo.WritePixelArray8 : GraphicsLvo.ReadPixelArray8);
+            return guest.Call(vector, y: 1, rx: height == 1 ? width : width - 1, ry: height,
+                a0: RasterGuest.Port, a1: Temporary, a2: Pens);
+        }
+
+        Assert.Equal((uint)(width * height), Transfer(true));
+        Assert.Equal(height, guest.Calls.Count(v => v == -552));
+        for (int i = 0; i < length; i++)
+            Assert.Equal((byte)(source[i] >> 2), bus.ReadByte(Pens + (uint)i));
+        for (uint plane = 0; plane < 2; plane++)
+        {
+            var expected = new byte[rowBytes * 4];
+            for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+                if ((source[y * stride + x] & (1 << (int)plane)) != 0)
+                    expected[(y + 1) * rowBytes + x / 8] |= (byte)(0x80 >> (x & 7));
+            uint start = DisplayPlanes + plane * 256;
+            Assert.Equal(expected, Enumerable.Range(0, expected.Length).Select(i => bus.ReadByte(start + (uint)i)));
+            for (uint i = 0; i < rowBytes; i++) bus.WriteByte(ScratchPlanes + plane * 256 + i, 0, 0);
+        }
+        Assert.Equal((uint)(width * height), Transfer(false));
+        Assert.Equal(height, guest.Calls.Count(v => v == -552));
+        for (int i = 0; i < length; i++)
+            Assert.Equal((byte)(i % stride < width ? source[i] & 3 : 0), bus.ReadByte(Pens + (uint)i));
+        Assert.Equal((byte)0x5A, bus.ReadByte(Pens - 1));
+        Assert.Equal((byte)0xA5, bus.ReadByte(Pens + (uint)length));
+    }
+
+    [Theory]
+    [InlineData(0, 1, false)]
+    [InlineData(0, 16, false)]
+    [InlineData(0, 32, false)]
+    [InlineData(0, 64, false)]
+    [InlineData(0, 128, false)]
+    [InlineData(0, 128, true)]
+    [InlineData(3, 17, false)]
+    [InlineData(3, 17, true)]
+    [InlineData(7, 115, true)]
+    public void NativeGraphicsBltPatternUsesStencilAndPerPlaneMinterms(int left, int width, bool patterned)
+    {
+        using var guest = new RasterGuest();
+        var bus = guest.Bus;
+        const uint port = RasterGuest.Port;
+        MapPlanar(guest, port, Screen, DisplayPlanes, 16, 4, 3);
+        bus.WriteByte(port + 24, 3, 0);
+        bus.WriteByte(port + 40, 0xEA, 0); // JAM1 set
+        bus.WriteByte(port + 41, 0xBA, 0); // Inverse JAM1 set
+        bus.WriteByte(port + 42, 0xFA, 0); // Masked plane
+        if (patterned)
+        {
+            bus.WriteLong(port + 8, Scratch);
+            bus.WriteByte(port + 29, 1, 0);
+            bus.WriteWord(Scratch, 0xAAAA);
+            bus.WriteWord(Scratch + 2, 0x5555);
+        }
+        for (uint i = 0; i < 16; i++)
+        {
+            bus.WriteByte(Pens + i, 0xF0, 0);
+            bus.WriteByte(Pens + 20 + i, 0x0F, 0);
+        }
+        guest.Call(GraphicsLvo.BltPattern, x: left, y: 1, rx: left + width - 1, ry: 2,
+            a0: patterned ? Pens : 0, d4: 20);
+        Assert.Equal(new[] { -312, -456, -228, -462 }, guest.Calls);
+        for (uint plane = 0; plane < 3; plane++)
+        {
+            var expected = new byte[64];
+            for (int y = 1; y <= 2; y++)
+            for (int x = left; x < left + width; x++)
+            {
+                bool stencil = !patterned || ((x - left) % 8 < 4) == (y == 1);
+                bool foreground = !patterned || (x + y) % 2 == 0;
+                if (stencil && plane == (foreground ? 0 : 1))
+                    expected[y * 16 + x / 8] |= (byte)(0x80 >> (x & 7));
+            }
+            uint start = DisplayPlanes + plane * 256;
+            Assert.Equal(expected, Enumerable.Range(0, 64).Select(i => bus.ReadByte(start + (uint)i)));
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void NativeGraphicsPixelTransferChunkyUsesStrideAndReleasesBuffers(bool rowAllocated, bool bitmapAllocated)
+    {
+        using var guest = new RasterGuest();
+        var bus = guest.Bus;
+        const uint row = Pens + 0x80, exec = RasterGuest.Exec;
+        MapPlanar(guest, RasterGuest.Port, Screen, DisplayPlanes, 2, 4, 8);
+        guest.UsePortableClipBlit();
+        MapPlanar(guest, Temporary, Scratch, ScratchPlanes, 2, 1, 8);
+        // Return known guest allocations. The caller must release only successful allocations.
+        void ReturnPointer(uint slot, uint pointer)
+        {
+            bus.WriteWord(slot, 0x203C); // move.l #pointer,d0
+            bus.WriteLong(slot + 2, pointer);
+            bus.WriteWord(slot + 6, 0x4E75);
+        }
+        bus.MapWritableMemory(exec - 690, new byte[80]);
+        ReturnPointer(exec - 684, rowAllocated ? row : 0);
+        // Use the six-byte AllocBitMap slot as a JMP to the fixture allocator.
+        bus.WriteWord(guest.Graphics - 918, 0x4EF9);
+        bus.WriteLong(guest.Graphics - 916, row + 32);
+        ReturnPointer(row + 32, bitmapAllocated ? Scratch : 0);
+        bus.WriteWord(guest.Graphics - 924, 0x4E75);
+        bus.WriteWord(exec - 690, 0x4E75);
+        for (uint i = 0; i < 8; i += 2)
+            bus.WriteWord(exec - 624 + i, 0x22D8); // move.l (a0)+,(a1)+
+        bus.WriteWord(exec - 616, 0x4E75);
+        var source = Enumerable.Range(0, 40).Select(i => (byte)(i * 13 + 3)).ToArray();
+        for (int i = 0; i < source.Length; i++) bus.WriteByte(Pens + (uint)i, source[i], 0);
+        guest.Call(GraphicsLvo.WriteChunkyPixels, y: 1, rx: 15, ry: 2,
+            a0: RasterGuest.Port, a1: 0, a2: Pens, d4: 20);
+        Assert.Equal(rowAllocated, guest.Calls.Contains(-918));
+        Assert.Equal(bitmapAllocated, guest.Calls.Contains(-924));
+        Assert.Equal(rowAllocated, guest.Calls.Contains(-690));
+        Assert.Equal(bitmapAllocated ? 2 : 0, guest.Calls.Count(v => v == -624));
+        Assert.Equal(bitmapAllocated ? 2 : 0, guest.Calls.Count(v => v == -774));
+        Assert.Equal(source, Enumerable.Range(0, source.Length).Select(i => bus.ReadByte(Pens + (uint)i)));
+        for (int plane = 0; plane < 8; plane++)
+        {
+            var expected = new byte[8];
+            if (bitmapAllocated)
+                for (int y = 0; y < 2; y++)
+                for (int x = 0; x < 16; x++)
+                    if ((source[y * 20 + x] & (1 << plane)) != 0)
+                        expected[2 * (y + 1) + x / 8] |= (byte)(0x80 >> (x & 7));
+            uint start = DisplayPlanes + (uint)plane * 256;
+            Assert.Equal(expected, Enumerable.Range(0, 8).Select(i => bus.ReadByte(start + (uint)i)));
+        }
+    }
+
+    [Fact]
+    public void NativeGraphicsPixelTransferNativeWriteAndHostedReadAtOrigin()
+    {
+        using var guest = new RasterGuest();
+        var bus = guest.Bus;
+        MapPlanar(guest, RasterGuest.Port, Screen, DisplayPlanes, 2, 1, 1);
+        MapPlanar(guest, Temporary, Scratch, ScratchPlanes, 2, 1, 1);
+        bus.WriteByte(RasterGuest.Port + 24, 1, 0);
+        bus.WriteByte(Temporary + 24, 1, 0);
+        bus.WriteWord(DisplayPlanes, 0x005A);
+        for (uint i = 0; i < 16; i++) bus.WriteByte(Pens + i, (byte)(i % 2), 0);
+        Assert.Equal(8u, guest.Call(GraphicsLvo.WritePixelLine8, rx: 8,
+            a0: RasterGuest.Port, a1: Temporary, a2: Pens));
+        Assert.Contains(-552, guest.Calls);
+        Assert.Equal((ushort)0x555A, bus.ReadWord(DisplayPlanes));
+        // With the extended native ClipBlit bridge the read did not return.
+        // Use CopperMod's hosted ClipBlit for readback, retaining a direct
+        // native write and the independent plane assertion above.
+        guest.UsePortableClipBlit();
+        bus.WriteWord(ScratchPlanes, 0);
+        Assert.Equal(8u, guest.Call(GraphicsLvo.ReadPixelLine8, rx: 8,
+            a0: RasterGuest.Port, a1: Temporary, a2: Pens));
+        Assert.Contains(-552, guest.Calls);
+        for (uint i = 0; i < 16; i++)
+            Assert.Equal((byte)(i < 8 ? i % 2 : 0), bus.ReadByte(Pens + i));
     }
 }
