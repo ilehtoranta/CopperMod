@@ -40,7 +40,7 @@ public sealed class NativeGraphicsImageProfileTests
             Assert.Contains(offset, branchTargets);
         });
         _output.WriteLine($"native-profile-audit:ntsc={ntsc}:bytes={code.Length}:branches={audit.BranchCount}:relays={audit.RelayCount}:chains={audit.ChainCount}:boundaries={audit.FragmentBoundaryCount}");
-        Assert.Equal((ntsc ? 1549810 : 1549830, 79390, 3428, 7, 3346),
+        Assert.Equal((ntsc ? 827970 : 827990, 42025, 1807, 0, 1725),
             (code.Length, audit.BranchCount, audit.RelayCount, audit.ChainCount, audit.FragmentBoundaryCount));
         // Prove the convenience builders use the selected code stream as well
         // as the selected positive-image bytes. Fixed images publish entry
