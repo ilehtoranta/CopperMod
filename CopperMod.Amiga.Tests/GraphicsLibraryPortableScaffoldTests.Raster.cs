@@ -73,6 +73,24 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         private readonly IM68kCore cpu;
         private GraphicsServices? clipProvider;
 
+        internal void PreserveClipBlitRegisters()
+        {
+            // The extended aligned-copy body borrows nonvolatile registers. ReadPixelLine8
+            // keeps GfxBase live across ClipBlit for its subsequent WaitBlit call.
+            uint slot = Graphics - 552;
+            const uint wrapper = 0x720000;
+            Assert.Equal((ushort)0x4EF9, Bus.ReadWord(slot));
+            Bus.MapWritableMemory(wrapper, new byte[]
+            {
+                0x48, 0xE7, 0x3F, 0x3E, // movem.l d2-d7/a2-a6,-(sp)
+                0x4E, 0xB9, 0, 0, 0, 0, // jsr original ClipBlit
+                0x4C, 0xDF, 0x7C, 0xFC, // movem.l (sp)+,d2-d7/a2-a6
+                0x4E, 0x75
+            });
+            Bus.WriteLong(wrapper + 6, Bus.ReadLong(slot + 2));
+            Bus.WriteLong(slot + 2, wrapper);
+        }
+
         internal void UsePortableClipBlit()
         {
             // The extended native copy bridge only handles aligned origin rows.
@@ -81,9 +99,11 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             Bus.WriteWord(Graphics - 552, 0x4E75);
         }
 
-        internal RasterGuest()
+        internal RasterGuest(bool standalone = false)
         {
-            var code = NativeGraphicsRasterBodies.BuildCode(out var entries, out var fallback);
+            var code = standalone
+                ? NativeGraphicsRasterBodies.BuildStandaloneCode(out var entries, out var fallback, out _)
+                : NativeGraphicsRasterBodies.BuildCode(out entries, out fallback);
             var hunk = NativeGraphicsLibraryHunkBuilder.Build(code, entries, fallback);
             uint next = 0x800000;
             var loader = new AmigaHunkProgramLoader(Bus, size =>
@@ -403,26 +423,22 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             bus.WriteWord(guest.Graphics - offset, 0x4E75);
     }
 
-    [Theory]
-    [InlineData(1, 1)]
-    [InlineData(8, 1)]
-    [InlineData(16, 1)]
-    [InlineData(17, 1)]
-    [InlineData(1, 2)]
-    [InlineData(16, 2)]
-    [InlineData(17, 2)]
-    [InlineData(32, 2)]
-    [InlineData(64, 1)]
-    [InlineData(64, 2)]
-    [InlineData(128, 1)]
-    [InlineData(128, 2)]
-    public void NativeGraphicsPixelTransferPreservesPaddingAndAdjacentRows(int width, int height)
+    public static IEnumerable<object[]> PixelTransferCases()
     {
-        using var guest = new RasterGuest();
+        foreach (bool standalone in new[] { false, true })
+        foreach (int height in new[] { 1, 2 })
+        foreach (int width in new[] { 1, 8, 16, 17, 32, 64, 128 })
+            yield return new object[] { width, height, standalone };
+    }
+
+    [Theory, MemberData(nameof(PixelTransferCases))]
+    public void NativeGraphicsPixelTransferPreservesPaddingAndAdjacentRows(int width, int height, bool standalone)
+    {
+        using var guest = new RasterGuest(standalone);
         var bus = guest.Bus;
         ushort rowBytes = (ushort)Math.Max(4, ((width + 15) / 16) * 2);
         MapPlanar(guest, RasterGuest.Port, Screen, DisplayPlanes, rowBytes, 4, 2);
-        guest.UsePortableClipBlit();
+        if (!standalone) guest.UsePortableClipBlit();
         MapPlanar(guest, Temporary, Scratch, ScratchPlanes, rowBytes, 1, 2);
         int stride = (width + 15) & ~15;
         int length = stride * height;
@@ -567,10 +583,12 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         }
     }
 
-    [Fact]
-    public void NativeGraphicsPixelTransferNativeWriteAndHostedReadAtOrigin()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeGraphicsPixelTransferNativeRoundTripAtOrigin(bool standalone)
     {
-        using var guest = new RasterGuest();
+        using var guest = new RasterGuest(standalone);
         var bus = guest.Bus;
         MapPlanar(guest, RasterGuest.Port, Screen, DisplayPlanes, 2, 1, 1);
         MapPlanar(guest, Temporary, Scratch, ScratchPlanes, 2, 1, 1);
@@ -582,14 +600,13 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             a0: RasterGuest.Port, a1: Temporary, a2: Pens));
         Assert.Contains(-552, guest.Calls);
         Assert.Equal((ushort)0x555A, bus.ReadWord(DisplayPlanes));
-        // With the extended native ClipBlit bridge the read did not return.
-        // Use CopperMod's hosted ClipBlit for readback, retaining a direct
-        // native write and the independent plane assertion above.
-        guest.UsePortableClipBlit();
+        if (!standalone) guest.PreserveClipBlitRegisters();
         bus.WriteWord(ScratchPlanes, 0);
         Assert.Equal(8u, guest.Call(GraphicsLvo.ReadPixelLine8, rx: 8,
             a0: RasterGuest.Port, a1: Temporary, a2: Pens));
         Assert.Contains(-552, guest.Calls);
+        Assert.Contains(-228, guest.Calls);
+        if (standalone) Assert.Contains(-30, guest.Calls);
         for (uint i = 0; i < 16; i++)
             Assert.Equal((byte)(i < 8 ? i % 2 : 0), bus.ReadByte(Pens + i));
     }
