@@ -51,13 +51,35 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Check out CopperStart-owned firmware layouts
+      - name: Check out CopperStart firmware and emulator host
         uses: actions/checkout@v4
         with:
           repository: ilehtoranta/CopperStart
-          ref: 65a37e1837d728484df39ace69c743294b03530c
+          ref: 041d0506b2d1608c06c5fdd04f23498461485397
           path: CopperStart
           token: ${{ secrets.COPPERSTART_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Read CopperStart dependency revisions
+        id: dependencies
+        shell: pwsh
+        run: |
+          $pins = Get-Content CopperStart/build/dependencies.json -Raw | ConvertFrom-Json
+          "fs=$($pins.CopperFS)" >> $env:GITHUB_OUTPUT
+          "sharp=$($pins.CopperSharp68k)" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ilehtoranta/CopperFS
+          ref: ${{ steps.dependencies.outputs.fs }}
+          path: CopperFS
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ilehtoranta/CopperSharp68k
+          ref: ${{ steps.dependencies.outputs.sharp }}
+          path: CopperSharp68k
           persist-credentials: false
 
       - name: Set up .NET
@@ -67,6 +89,9 @@ jobs:
 
       - name: Test AHX shared Amiga dependency
         run: dotnet test CopperMod.Ahx.Tests\CopperMod.Ahx.Tests.csproj --configuration Release -p:CopperStartRoot="${{ github.workspace }}/CopperStart"
+
+      - name: Build full Amiga integration suite
+        run: dotnet build CopperMod.Amiga.Tests/CopperMod.Amiga.Tests.csproj --configuration Release -p:CopperStartRoot="${{ github.workspace }}/CopperStart"
 
       - name: Test native graphics CloseFont admission
         run: dotnet test CopperMod.Amiga.Graphics.Tests\CopperMod.Amiga.Graphics.Tests.csproj --configuration Release -p:CopperStartRoot="${{ github.workspace }}/CopperStart"
