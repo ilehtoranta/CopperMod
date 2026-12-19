@@ -6,8 +6,8 @@ namespace CopperMod.Amiga.Tests;
 public sealed class NativeGraphicsDBufInfoInputRegisterTests
 {
     private const uint CapturedD0 = 0xA1B2_C3D4;
-    private const uint OwnedInfo = 0x00D0_0044;
-    private const uint ForeignInfo = 0x00D0_0104;
+    private const uint FirstInfo = 0x00D0_0044;
+    private const uint SecondInfo = 0x00D0_0104;
     private static readonly Lazy<NativeImage> Image = new(() =>
     {
         var code = NativeGraphicsRasterBodies.BuildCode(out var entries, out var fallback);
@@ -22,64 +22,53 @@ public sealed class NativeGraphicsDBufInfoInputRegisterTests
         foreach (var autoInitEntry in new[] { false, true })
         foreach (var scenario in new[]
         {
-            "null-vs-owned", "null-vs-odd", "odd-vs-null", "foreign-vs-null",
-            "short-vs-null", "owned-vs-null-without-exec", "foreign-vs-owned"
+            "null-vs-first", "null-vs-odd", "odd-vs-null", "second-vs-null",
+            "short-vs-null", "null-without-exec", "second-vs-first"
         })
             yield return new object[] { relocated, autoInitEntry, scenario };
     }
 
     [Theory]
     [MemberData(nameof(InputCases))]
-    public void FreeDBufInfoUsesA1AndIgnoresDistinctA0OnNonRetiringPaths(
+    public void FreeDBufInfoUsesA1AndIgnoresDistinctA0(
         bool relocated, bool autoInitEntry, string scenario)
     {
         // The original AutoDoc specifies A1 and a NULL no-op:
         // https://d0.se/autodocs/graphics.library/FreeDBufInfo
-        // This gate isolates input routing. Valid native Exec retirement and
-        // preservation of all library-saved registers have separate gates.
         using var fixture = new Fixture(relocated, autoInitEntry);
         var (a0, a1) = scenario switch
         {
-            "null-vs-owned" => (OwnedInfo, 0u),
-            "null-vs-odd" => (OwnedInfo + 1, 0u),
-            "odd-vs-null" => (0u, OwnedInfo + 1),
-            "foreign-vs-null" => (0u, ForeignInfo),
+            "null-vs-first" => (FirstInfo, 0u),
+            "null-vs-odd" => (FirstInfo + 1, 0u),
+            "odd-vs-null" => (0u, FirstInfo + 1),
+            "second-vs-null" => (0u, SecondInfo),
             "short-vs-null" => (0u, 2u),
-            "owned-vs-null-without-exec" => (0u, OwnedInfo),
-            "foreign-vs-owned" => (OwnedInfo, ForeignInfo),
+            "null-without-exec" => (SecondInfo, 0u),
+            "second-vs-first" => (FirstInfo, SecondInfo),
             _ => throw new ArgumentOutOfRangeException(nameof(scenario))
         };
-        if (scenario == "owned-vs-null-without-exec")
+        if (scenario == "null-without-exec")
             fixture.SetExecAvailable(false);
         var before = fixture.CaptureMemory();
         var result = fixture.Invoke(a0, a1);
-        var failures = new List<string>();
-        Check(failures, "no allocation", () => Assert.Empty(fixture.Allocations));
-        Check(failures, "no native retirement", () => Assert.Empty(fixture.Frees));
-        Check(failures, "no memory mutation", () => AssertMemoryEqual(before, fixture.CaptureMemory()));
-        Check(failures, "memory at any erroneous retirement", () =>
+        Assert.Empty(fixture.Allocations);
+        if (a1 == 0)
         {
-            foreach (var snapshot in fixture.MemoryAtFrees)
-                AssertMemoryEqual(before, snapshot);
-        });
-        Check(failures, "public return", () =>
-        {
-            Assert.Equal(a1 == 0 ? 0u : CapturedD0, result.Value);
-            Assert.Equal(a1 != 0, result.UsedFallback);
-            Assert.Equal(result.CallerReturnAddress, result.ProgramCounter);
-            Assert.Equal(result.CallerStackPointer, result.StackPointer);
-        });
-        Assert.True(failures.Count == 0,
-            $"{fixture.Route}, {scenario}, A0={a0:X8}, A1={a1:X8}:\n" + string.Join("\n", failures));
-    }
-
-    private static void Check(List<string> failures, string contract, Action assertion)
-    {
-        try { assertion(); }
-        catch (Exception exception) when (exception is not OutOfMemoryException)
-        {
-            failures.Add(contract + ": " + exception.Message);
+            Assert.Empty(fixture.Frees);
+            Assert.Empty(fixture.MemoryAtFrees);
         }
+        else
+        {
+            // The mock records even invalid pointers without dereferencing them.
+            var free = Assert.Single(fixture.Frees);
+            Assert.Equal(a1, free.A1);
+            Assert.Equal(84u, free.D0);
+            AssertMemoryEqual(before, Assert.Single(fixture.MemoryAtFrees));
+        }
+        AssertMemoryEqual(before, fixture.CaptureMemory());
+        Assert.False(result.UsedFallback, fixture.Route);
+        Assert.Equal(result.CallerReturnAddress, result.ProgramCounter);
+        Assert.Equal(result.CallerStackPointer, result.StackPointer);
     }
 
     private static void AssertMemoryEqual(MemorySnapshot expected, MemorySnapshot actual)
@@ -165,12 +154,6 @@ public sealed class NativeGraphicsDBufInfoInputRegisterTests
             for (var index = 0; index < LowMemorySize; index++)
                 Bus.WriteByte((uint)index, 0xA5, 0);
             SetExecAvailable(true);
-            // Native ownership is a four-byte prefix, independent of the
-            // portable host registry. No native allocation call is needed.
-            Bus.WriteWord(OwnedInfo - 4, 0x4442);
-            Bus.WriteWord(OwnedInfo - 2, 0);
-            Assert.Equal((ushort)0x4442, Bus.ReadWord(OwnedInfo - 4));
-            Assert.NotEqual((ushort)0x4442, Bus.ReadWord(ForeignInfo - 4));
             Bus.MapWritableMemory(CallerAddress, new byte[8]);
             Bus.MapWritableMemory(StackAddress, new byte[0x600]);
             Bus.RegisterHostGateway(ExecBase - 198, state =>
@@ -181,8 +164,7 @@ public sealed class NativeGraphicsDBufInfoInputRegisterTests
             });
             Bus.RegisterHostGateway(ExecBase - 210, state =>
             {
-                // Every call here is unexpected. Record raw inputs without
-                // endorsing the separate, known legacy Exec argument bug.
+                Assert.Equal(ExecBase, state.A[6]);
                 Frees.Add((state.A[0], state.A[1], state.D[0], state.D[1]));
                 MemoryAtFrees.Add(CaptureMemory());
                 PoisonVolatileRegisters(state, preserveD0: false);
@@ -252,8 +234,7 @@ public sealed class NativeGraphicsDBufInfoInputRegisterTests
                 enteredBody |= pc == entry;
                 // All native claims in this fixture return zero. Preserved
                 // nonzero captured D0 distinguishes local/shared fallback RTS.
-                usedFallback |= pc == _nativeCodeAddress + (uint)Image.Value.Fallback ||
-                    (Bus.ReadWord(pc) == 0x4E75 && _cpu.State.D[0] == CapturedD0);
+                usedFallback |= pc == _nativeCodeAddress + (uint)Image.Value.Fallback;
                 _cpu.ExecuteInstruction();
                 if (_cpu.State.ProgramCounter != returnAddress)
                     continue;

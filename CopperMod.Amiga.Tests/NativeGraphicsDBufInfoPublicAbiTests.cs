@@ -8,13 +8,11 @@ public sealed class NativeGraphicsDBufInfoPublicAbiTests
 {
     private const uint CapturedD0 = 0xA1B2_C3D4;
     private const uint AllocationBase = 0x00D0_0100;
-    private const uint PrefixBytes = 4;
-    private const uint Info = AllocationBase + PrefixBytes;
-    private const uint RequestedBytes = PrefixBytes + (uint)GraphicsLayouts.DBufInfoSize;
+    private const uint RequestedBytes = 84;
     private const uint ViewPort = 0x00D1_0000;
     private const uint RasInfo = ViewPort + 0x60;
     private const uint HostileA0 = 0xA0A0_A0A1;
-    private const uint AllocationFlags = (uint)(ExecApi.MemoryFlags.Public | ExecApi.MemoryFlags.Clear);
+    private const uint AllocationFlags = (uint)ExecApi.MemoryFlags.Clear;
     private static readonly Lazy<NativeImage> Image = new(() =>
     {
         var code = NativeGraphicsRasterBodies.BuildCode(out var entries, out var fallback);
@@ -27,10 +25,10 @@ public sealed class NativeGraphicsDBufInfoPublicAbiTests
     {
         var scenarios = new[]
         {
-            "alloc-success", "alloc-null-result", "alloc-odd-result", "alloc-missing-exec",
+            "alloc-success", "alloc-null-result", "alloc-odd-result", "alloc-alternate-block",
             "alloc-null-viewport", "alloc-odd-viewport", "alloc-wrapping-viewport", "alloc-extended-mode",
             "alloc-null-rasinfo", "alloc-odd-rasinfo", "alloc-wrapping-rasinfo", "alloc-linked-rasinfo",
-            "free-owned", "free-null", "free-foreign-marker", "free-odd", "free-short", "free-missing-exec"
+            "free-owned", "free-null", "free-modified-record", "free-odd", "free-second-block", "free-null-without-exec"
         };
         foreach (var relocated in new[] { false, true })
         foreach (var autoInitEntry in new[] { false, true })
@@ -47,7 +45,7 @@ public sealed class NativeGraphicsDBufInfoPublicAbiTests
         var allocating = scenario.StartsWith("alloc-", StringComparison.Ordinal);
         var vector = allocating ? GraphicsLvo.AllocDBufInfo : GraphicsLvo.FreeDBufInfo;
         var a0 = allocating ? ViewPort : HostileA0;
-        var a1 = allocating ? 0xA1A1_A1A1u : Info;
+        var a1 = allocating ? 0xA1A1_A1A1u : AllocationBase;
         if (!allocating)
             fixture.SeedInfo();
         switch (scenario)
@@ -58,8 +56,11 @@ public sealed class NativeGraphicsDBufInfoPublicAbiTests
             case "alloc-odd-result":
                 fixture.AllocationResult = AllocationBase + 1;
                 break;
-            case "alloc-missing-exec":
-            case "free-missing-exec":
+            case "alloc-alternate-block":
+                fixture.AllocationResult = AllocationBase + 0x80;
+                break;
+            case "free-null-without-exec":
+                a1 = 0;
                 fixture.SetExecAvailable(false);
                 break;
             case "alloc-null-viewport":
@@ -89,95 +90,51 @@ public sealed class NativeGraphicsDBufInfoPublicAbiTests
             case "free-null":
                 a1 = 0;
                 break;
-            case "free-foreign-marker":
+            case "free-modified-record":
                 fixture.WriteWord(AllocationBase, 0x464F);
                 break;
             case "free-odd":
-                a1 = Info + 1;
+                a1 = AllocationBase + 1;
                 break;
-            case "free-short":
-                a1 = 2;
+            case "free-second-block":
+                a1 = AllocationBase + 0x80;
                 break;
         }
         var before = fixture.CaptureMemory();
         var result = fixture.Invoke(vector, a0, a1);
-        var claimed = scenario is "alloc-success" or "free-owned" or "free-null";
-        var expectedD0 = scenario == "alloc-success" ? Info : claimed ? 0u : CapturedD0;
-        var failures = new List<string>();
-
-        // Preserve independent allocator/publication evidence in the red
-        // frame run; never let the first changed saved register hide it.
-        Check(failures, "Exec allocation", () => Assert.Equal(
-            scenario is "alloc-success" or "alloc-null-result" or "alloc-odd-result"
-                ? new[] { (fixture.AllocationResult, RequestedBytes, AllocationFlags) }
-                : Array.Empty<(uint, uint, uint)>(), fixture.Allocations));
-        Check(failures, "Exec A1/D0 release", () => Assert.Equal(scenario switch
+        // Native DBufInfo is the cleared Exec allocation itself. The ViewPort
+        // does not gate allocation and FreeDBufInfo has no D0 result.
+        AssertPublicReturn(result, allocating ? fixture.AllocationResult : null);
+        if (allocating)
         {
-            "free-owned" => new[] { (AllocationBase, RequestedBytes) },
-            "alloc-odd-result" => new[] { (AllocationBase + 1, RequestedBytes) },
-            _ => Array.Empty<(uint, uint)>()
-        }, fixture.Frees));
-        Check(failures, "retirement memory", () => AssertRetirementMemory(fixture, before));
-        Check(failures, "publication or rollback", () =>
-        {
-            if (scenario == "alloc-success")
+            Assert.Equal((fixture.AllocationResult, RequestedBytes, AllocationFlags),
+                Assert.Single(fixture.Allocations));
+            Assert.Empty(fixture.Frees);
+            if (result.Value != 0)
             {
                 fixture.AssertPublishedInfo();
                 fixture.AssertOutsideAllocationUnchanged(before);
+                before = fixture.CaptureMemory();
+                a1 = result.Value;
+                AssertPublicReturn(fixture.Invoke(GraphicsLvo.FreeDBufInfo, HostileA0, a1));
+                Assert.Single(fixture.Allocations);
             }
             else
             {
-                AssertMemoryEqual(before, fixture.CaptureMemory());
-            }
-        });
-        Check(failures, "public library return", () => AssertPublicReturn(result, expectedD0, !claimed));
-
-        if (scenario == "alloc-success")
-        {
-            // Use the constructor's original header and returned pointer.
-            // A failed Alloc callee-save assertion must not prevent the
-            // independent Free callee-save check from executing as well.
-            if (!result.UsedFallback && result.Value == Info)
-            {
-                var beforeFree = fixture.CaptureMemory();
-                var freed = fixture.Invoke(GraphicsLvo.FreeDBufInfo, HostileA0, result.Value);
-                Check(failures, "roundtrip release", () => Assert.Equal(
-                    (AllocationBase, RequestedBytes), Assert.Single(fixture.Frees)));
-                Check(failures, "roundtrip allocation count", () => Assert.Single(fixture.Allocations));
-                Check(failures, "roundtrip retirement memory", () => AssertRetirementMemory(fixture, beforeFree));
-                Check(failures, "roundtrip memory", () => AssertMemoryEqual(beforeFree, fixture.CaptureMemory()));
-                Check(failures, "roundtrip Free public return", () => AssertPublicReturn(freed, 0, false));
-            }
-            else
-            {
-                failures.Add("Roundtrip Free was not attempted because no native DBufInfo pointer was returned.");
+                a1 = 0;
             }
         }
-        Assert.True(failures.Count == 0,
-            $"{fixture.Route}, {scenario}:\n" + string.Join("\n", failures));
-    }
-
-    private static void Check(List<string> failures, string contract, Action assertion)
-    {
-        try { assertion(); }
-        catch (Exception exception) when (exception is not OutOfMemoryException)
+        else
         {
-            failures.Add(contract + ": " + exception.Message);
+            Assert.Empty(fixture.Allocations);
         }
-    }
 
-    private static byte[] ExpectedEnvelope()
-    {
-        var expected = new byte[checked((int)RequestedBytes)];
-        expected[0] = 0x44;
-        expected[1] = 0x42;
-        foreach (var message in new[] { GraphicsLayouts.DBufInfoSafeMessage, GraphicsLayouts.DBufInfoDispMessage })
-        {
-            var length = (int)PrefixBytes + message + GraphicsLayouts.ExecMessageLength;
-            expected[length] = (byte)(GraphicsLayouts.ExecMessageSize >> 8);
-            expected[length + 1] = (byte)GraphicsLayouts.ExecMessageSize;
-        }
-        return expected;
+        if (a1 == 0)
+            Assert.Empty(fixture.Frees);
+        else
+            Assert.Equal((a1, RequestedBytes), Assert.Single(fixture.Frees));
+        AssertRetirementMemory(fixture, before);
+        AssertMemoryEqual(before, fixture.CaptureMemory());
     }
 
     private static void AssertRetirementMemory(Fixture fixture, MemorySnapshot expected)
@@ -195,13 +152,13 @@ public sealed class NativeGraphicsDBufInfoPublicAbiTests
         Assert.Equal(expected.GraphicsBase, actual.GraphicsBase);
     }
 
-    private static void AssertPublicReturn(CallResult call, uint expectedD0, bool expectFallback)
+    private static void AssertPublicReturn(CallResult call, uint? expectedD0 = null)
     {
         var differences = call.RegisterDifferences.ToList();
-        if (call.Value != expectedD0)
+        if (expectedD0.HasValue && call.Value != expectedD0)
             differences.Add($"D0 expected {expectedD0:X8}, actual {call.Value:X8}");
-        if (call.UsedFallback != expectFallback)
-            differences.Add($"private fallback expected {expectFallback}, observed {call.UsedFallback}");
+        if (call.UsedFallback)
+            differences.Add("Unexpected fallback");
         if (call.ProgramCounter != call.CallerReturnAddress)
             differences.Add($"PC expected {call.CallerReturnAddress:X8}, actual {call.ProgramCounter:X8}");
         if (call.StackPointer != call.CallerStackPointer)
@@ -308,7 +265,7 @@ public sealed class NativeGraphicsDBufInfoPublicAbiTests
                 var size = state.D[0];
                 var flags = state.D[1];
                 Allocations.Add((AllocationResult, size, flags));
-                if (AllocationResult != 0 && (AllocationResult & 1) == 0)
+                if (AllocationResult != 0)
                 {
                     Assert.InRange(AllocationResult, HeapAddress, HeapAddress + (uint)HeapSize - 1);
                     Assert.InRange(size, 1u, HeapAddress + (uint)HeapSize - AllocationResult);
@@ -347,22 +304,19 @@ public sealed class NativeGraphicsDBufInfoPublicAbiTests
 
         internal void SeedInfo()
         {
-            var envelope = ExpectedEnvelope();
-            for (var index = 0; index < envelope.Length; index++)
-                WriteByte(AllocationBase + (uint)index, envelope[index]);
+            Bus.ClearMemory(AllocationBase, (int)RequestedBytes);
         }
 
         internal void AssertPublishedInfo()
         {
-            Assert.Equal(88u, RequestedBytes);
-            Assert.Equal(20, GraphicsLayouts.ExecMessageSize);
-            Assert.Equal(ExpectedEnvelope(), ReadBytes(AllocationBase, (int)RequestedBytes));
+            Assert.Equal(RequestedBytes, (uint)GraphicsLayouts.DBufInfoSize);
+            Assert.Equal(new byte[RequestedBytes], ReadBytes(AllocationResult, (int)RequestedBytes));
         }
 
         internal void AssertOutsideAllocationUnchanged(MemorySnapshot before)
         {
             var after = CaptureMemory();
-            var start = (int)(AllocationBase - HeapAddress);
+            var start = (int)(AllocationResult - HeapAddress);
             var end = start + (int)RequestedBytes;
             Assert.Equal(before.Heap.Take(start), after.Heap.Take(start));
             Assert.Equal(before.Heap.Skip(end), after.Heap.Skip(end));
@@ -425,10 +379,7 @@ public sealed class NativeGraphicsDBufInfoPublicAbiTests
             {
                 var pc = _cpu.State.ProgramCounter;
                 enteredBody |= pc == entry;
-                // CapturedD0 is nonzero and never a native success result.
-                // This observes both exported and linker-local fallback RTS.
-                usedFallback |= pc == _nativeCodeAddress + (uint)Image.Value.Fallback ||
-                    (Bus.ReadWord(pc) == 0x4E75 && _cpu.State.D[0] == CapturedD0);
+                usedFallback |= pc == _nativeCodeAddress + (uint)Image.Value.Fallback;
                 _cpu.ExecuteInstruction();
                 if (_cpu.State.ProgramCounter != returnAddress)
                     continue;

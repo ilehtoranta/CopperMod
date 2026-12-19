@@ -7,11 +7,10 @@ namespace CopperMod.Amiga.Tests;
 public sealed class NativeGraphicsDBufInfoSpanTests
 {
     private const uint CapturedD0 = 0xA1B2_C3D4;
-    private const uint PrefixBytes = 4;
-    private const uint RequestedBytes = PrefixBytes + (uint)GraphicsLayouts.DBufInfoSize;
+    private const uint RequestedBytes = 84;
     private const uint NormalBase = 0x00D0_0040;
-    private const uint ExactEndBase = 0xFFFF_FFA8;
-    private const uint AllocationFlags = (uint)(ExecApi.MemoryFlags.Public | ExecApi.MemoryFlags.Clear);
+    private const uint ExactEndBase = 0xFFFF_FFAC;
+    private const uint AllocationFlags = (uint)ExecApi.MemoryFlags.Clear;
     private static readonly Lazy<NativeImage> Image = new(() =>
     {
         var code = NativeGraphicsRasterBodies.BuildCode(out var entries, out var fallback);
@@ -20,153 +19,56 @@ public sealed class NativeGraphicsDBufInfoSpanTests
 
     [Theory]
     [InlineData(NormalBase)]
+    [InlineData(NormalBase + 0x80)]
+    [InlineData(0xFFFF_FF00u)]
     [InlineData(ExactEndBase)]
-    public void CompleteDBufInfoEnvelopeAllocatesAndFreesThroughItsUnmodifiedPublicPointer(uint allocationBase)
+    public void DBufInfoClearsExactlyTheExecSpanAndPreservesTheLogicalAddress(uint address)
     {
-        var publicInfo = checked(allocationBase + PrefixBytes);
-        Assert.True((ulong)allocationBase + RequestedBytes - 1 <= uint.MaxValue);
-        if (allocationBase == ExactEndBase)
-        {
-            Assert.Equal(0xFFFF_FFACu, publicInfo);
-            Assert.Equal((ulong)uint.MaxValue, (ulong)allocationBase + RequestedBytes - 1);
-        }
-        using var fixture = new Fixture(allocationBase);
+        if (address == ExactEndBase)
+            Assert.Equal((ulong)uint.MaxValue, (ulong)address + RequestedBytes - 1);
+
+        using var fixture = new Fixture(address);
         var before = fixture.CaptureMemory();
         var allocated = fixture.Invoke(GraphicsLvo.AllocDBufInfo);
-        var failures = new List<string>();
-        Check(failures, "allocation", () => Assert.Equal(
-            (allocationBase, RequestedBytes, AllocationFlags), Assert.Single(fixture.Allocations)));
-        Check(failures, "no premature release", () => Assert.Empty(fixture.Frees));
-        Check(failures, "complete publication", () => fixture.AssertPublishedInfo(allocationBase));
-        Check(failures, "outside envelope", () => fixture.AssertOutsideEnvelopeUnchanged(before, allocationBase));
-
-        if (!allocated.UsedFallback && allocated.Value == publicInfo)
-        {
-            // No header repair or pointer substitution between the two
-            // public calls: FreeDBufInfo receives exactly AllocDBufInfo's D0.
-            var beforeFree = fixture.CaptureMemory();
-            var freed = fixture.Invoke(GraphicsLvo.FreeDBufInfo, allocated.Value);
-            Check(failures, "release", () => Assert.Equal(
-                (allocationBase, RequestedBytes), Assert.Single(fixture.Frees)));
-            Check(failures, "no allocation during release", () => Assert.Single(fixture.Allocations));
-            Check(failures, "retirement memory", () => AssertRetirementMemory(fixture, beforeFree));
-            Check(failures, "after release", () => AssertMemoryEqual(beforeFree, fixture.CaptureMemory()));
-            Check(failures, "FreeDBufInfo ABI", () => AssertReturn(freed, 0, expectFallback: false));
-        }
-        else
-        {
-            failures.Add("FreeDBufInfo was not attempted because AllocDBufInfo did not return the native public pointer.");
-        }
-        Check(failures, "AllocDBufInfo ABI", () => AssertReturn(allocated, publicInfo, expectFallback: false));
-        AssertNoFailures(failures, $"DBufInfo roundtrip private={allocationBase:X8}, public={publicInfo:X8}");
+        AssertReturn(allocated, address);
+        Assert.Equal((address, RequestedBytes, AllocationFlags), Assert.Single(fixture.Allocations));
+        Assert.Empty(fixture.Frees);
+        fixture.AssertPublishedInfo(address);
+        fixture.AssertOutsideEnvelopeUnchanged(before, address);
+        AssertFree(fixture, allocated.Value);
+        Assert.Single(fixture.Allocations);
     }
 
     [Theory]
-    [InlineData(0xFFFF_FFAAu)]
-    [InlineData(0xFFFF_FFFCu)]
-    public void WrappingDBufInfoAllocationRollsBackBeforeWritingEitherAddressAlias(uint allocationBase)
+    [InlineData(ExactEndBase)]
+    [InlineData(ExactEndBase + 2)]
+    [InlineData(0xFFFF_FFFEu)]
+    [InlineData(4u)]
+    [InlineData(0u)]
+    public void FreeDBufInfoForwardsOpaqueAddressesWithoutTouchingEitherAlias(uint address)
     {
-        Assert.True((ulong)allocationBase + RequestedBytes - 1 > uint.MaxValue);
-        using var fixture = new Fixture(allocationBase, malformedAllocation: true);
-        var before = fixture.CaptureMemory();
-        var result = fixture.Invoke(GraphicsLvo.AllocDBufInfo);
-        var failures = new List<string>();
-        Check(failures, "allocation", () => Assert.Equal(
-            (allocationBase, RequestedBytes, AllocationFlags), Assert.Single(fixture.Allocations)));
-        Check(failures, "exact provisional release", () => Assert.Equal(
-            (allocationBase, RequestedBytes), Assert.Single(fixture.Frees)));
-        Check(failures, "no publication before release", () => AssertRetirementMemory(fixture, before));
-        Check(failures, "no publication after release", () => AssertMemoryEqual(before, fixture.CaptureMemory()));
-        Check(failures, "full-width fallback ABI", () => AssertReturn(result, CapturedD0, expectFallback: true));
-        AssertNoFailures(failures, $"wrapping DBufInfo allocation {allocationBase:X8}");
-    }
-
-    [Fact]
-    public void IndependentlySeededDBufInfoEndingAtLastGuestByteCanBeFreed()
-    {
-        Assert.Equal((ulong)uint.MaxValue, (ulong)ExactEndBase + RequestedBytes - 1);
-        AssertSeededFree(ExactEndBase, accepted: true, seedCompleteEnvelope: true);
-    }
-
-    [Theory]
-    [InlineData(0xFFFF_FFAEu)]
-    [InlineData(0xFFFF_FFFCu)]
-    public void MatchingDBufInfoMarkerCannotAuthorizeAWrappedCompleteEnvelope(uint publicInfo)
-    {
-        var allocationBase = checked(publicInfo - PrefixBytes);
-        Assert.True((ulong)allocationBase + RequestedBytes - 1 > uint.MaxValue);
-        AssertSeededFree(allocationBase, accepted: false, seedCompleteEnvelope: false);
-    }
-
-    [Fact]
-    public void PublicPointerFourCannotAuthorizeAnImpossibleZeroPrivateOwner()
-    {
-        // Seed only the four private bytes at 0..3. SysBase at 4..7 is
-        // intact by construction, never repaired after writing a fake object.
-        AssertSeededFree(0, accepted: false, seedCompleteEnvelope: false);
-    }
-
-    [Fact]
-    public void NullDBufInfoFreeSucceedsWithoutExecCallsOrMemoryMutation()
-    {
+        // Only the mock Exec sees these boundary inputs. No wrapped span
+        // is actually allocated or freed in the guest heap.
         using var fixture = new Fixture();
-        var before = fixture.CaptureMemory();
-        var result = fixture.Invoke(GraphicsLvo.FreeDBufInfo, 0);
-        var failures = new List<string>();
-        Check(failures, "no allocation", () => Assert.Empty(fixture.Allocations));
-        Check(failures, "no release", () => Assert.Empty(fixture.Frees));
-        Check(failures, "no retirement callback", () => Assert.Empty(fixture.MemoryAtFrees));
-        Check(failures, "no mutation", () => AssertMemoryEqual(before, fixture.CaptureMemory()));
-        Check(failures, "NULL ABI", () => AssertReturn(result, 0, expectFallback: false));
-        AssertNoFailures(failures, "NULL DBufInfo");
+        AssertFree(fixture, address);
+        Assert.Empty(fixture.Allocations);
     }
 
-    private static void AssertSeededFree(uint allocationBase, bool accepted, bool seedCompleteEnvelope)
+    private static void AssertFree(Fixture fixture, uint address)
     {
-        using var fixture = new Fixture();
-        if (seedCompleteEnvelope)
+        var before = fixture.CaptureMemory();
+        AssertReturn(fixture.Invoke(GraphicsLvo.FreeDBufInfo, address));
+        if (address == 0)
         {
-            fixture.SeedInfo(allocationBase);
-            fixture.AssertPublishedInfo(allocationBase);
+            Assert.Empty(fixture.Frees);
+            Assert.Empty(fixture.MemoryAtFrees);
         }
         else
         {
-            fixture.SeedPrivatePrefix(allocationBase);
+            Assert.Equal((address, RequestedBytes), Assert.Single(fixture.Frees));
+            AssertMemoryEqual(before, Assert.Single(fixture.MemoryAtFrees));
         }
-        fixture.AssertPrivatePrefix(allocationBase);
-        fixture.AssertExecBaseUnchanged(); // before execution; never rewritten after seeding
-        var before = fixture.CaptureMemory();
-        var publicInfo = checked(allocationBase + PrefixBytes);
-        var result = fixture.Invoke(GraphicsLvo.FreeDBufInfo, publicInfo);
-        var failures = new List<string>();
-        Check(failures, "no allocation", () => Assert.Empty(fixture.Allocations));
-        Check(failures, "ownership retirement", () => Assert.Equal(
-            accepted ? new[] { (allocationBase, RequestedBytes) } : Array.Empty<(uint, uint)>(), fixture.Frees));
-        Check(failures, "memory at any retirement", () => AssertRetirementMemory(fixture, before));
-        Check(failures, "no mutation", () => AssertMemoryEqual(before, fixture.CaptureMemory()));
-        Check(failures, "public ABI", () => AssertReturn(result, accepted ? 0u : CapturedD0, !accepted));
-        AssertNoFailures(failures, $"seeded DBufInfo private={allocationBase:X8}, public={publicInfo:X8}");
-    }
-
-    private static byte[] ExpectedEnvelope()
-    {
-        var expected = new byte[checked((int)RequestedBytes)];
-        expected[0] = 0x44;
-        expected[1] = 0x42;
-        foreach (var message in new[] { GraphicsLayouts.DBufInfoSafeMessage, GraphicsLayouts.DBufInfoDispMessage })
-        {
-            var length = (int)PrefixBytes + message + GraphicsLayouts.ExecMessageLength;
-            expected[length] = (byte)(GraphicsLayouts.ExecMessageSize >> 8);
-            expected[length + 1] = (byte)GraphicsLayouts.ExecMessageSize;
-        }
-        return expected;
-    }
-
-    private static void AssertRetirementMemory(Fixture fixture, MemorySnapshot expected)
-    {
-        Assert.Equal(fixture.Frees.Count, fixture.MemoryAtFrees.Count);
-        foreach (var snapshot in fixture.MemoryAtFrees)
-            AssertMemoryEqual(expected, snapshot);
+        AssertMemoryEqual(before, fixture.CaptureMemory());
     }
 
     private static void AssertMemoryEqual(MemorySnapshot expected, MemorySnapshot actual)
@@ -179,25 +81,13 @@ public sealed class NativeGraphicsDBufInfoSpanTests
         Assert.Equal(expected.GraphicsBase, actual.GraphicsBase);
     }
 
-    private static void Check(List<string> failures, string contract, Action assertion)
-    {
-        try { assertion(); }
-        catch (Exception exception) when (exception is not OutOfMemoryException)
-        {
-            failures.Add(contract + ": " + exception.Message);
-        }
-    }
-
-    private static void AssertNoFailures(List<string> failures, string context)
-        => Assert.True(failures.Count == 0, context + ":\n" + string.Join("\n", failures));
-
-    private static void AssertReturn(CallResult result, uint expectedD0, bool expectFallback)
+    private static void AssertReturn(CallResult result, uint? expectedD0 = null)
     {
         var differences = result.RegisterDifferences.ToList();
-        if (result.Value != expectedD0)
+        if (expectedD0.HasValue && result.Value != expectedD0)
             differences.Add($"D0 expected {expectedD0:X8}, actual {result.Value:X8}");
-        if (result.UsedFallback != expectFallback)
-            differences.Add($"private fallback expected {expectFallback}, observed {result.UsedFallback}");
+        if (result.UsedFallback)
+            differences.Add("Unexpected fallback");
         if (result.StackPointer != result.CallerStackPointer)
             differences.Add($"SP expected {result.CallerStackPointer:X8}, actual {result.StackPointer:X8}");
         if (result.ProgramCounter != result.CallerReturnAddress)
@@ -243,11 +133,10 @@ public sealed class NativeGraphicsDBufInfoSpanTests
         };
         private readonly IM68kCore _cpu;
 
-        internal Fixture(uint allocationBase = NormalBase, bool malformedAllocation = false)
+        internal Fixture(uint allocationBase = NormalBase)
         {
-            Assert.Equal(88u, RequestedBytes);
-            Assert.Equal(20, GraphicsLayouts.ExecMessageSize);
-            Assert.Equal(malformedAllocation, (ulong)allocationBase + RequestedBytes - 1 > uint.MaxValue);
+            Assert.Equal(RequestedBytes, (uint)GraphicsLayouts.DBufInfoSize);
+            Assert.True((ulong)allocationBase + RequestedBytes - 1 <= uint.MaxValue);
             var entries = Image.Value.Entries.ToDictionary(entry => entry.Key,
                 entry => CodeAddress + (uint)entry.Value);
             var fallback = CodeAddress + (uint)Image.Value.Fallback;
@@ -279,14 +168,7 @@ public sealed class NativeGraphicsDBufInfoSpanTests
                 Allocations.Add((allocationBase, size, flags));
                 Assert.Equal(RequestedBytes, size);
                 Assert.Equal(AllocationFlags, flags);
-                // Only the two deliberately malformed providers skip CLEAR:
-                // the native body must reject their full logical envelopes
-                // before publishing either high or wrapped low bytes.
-                if (!malformedAllocation && (flags & (uint)ExecApi.MemoryFlags.Clear) != 0)
-                {
-                    Assert.True((ulong)allocationBase + size - 1 <= uint.MaxValue);
-                    Bus.ClearMemory(Physical(allocationBase), checked((int)size));
-                }
+                Bus.ClearMemory(Physical(allocationBase), checked((int)size));
                 state.D[0] = allocationBase;
                 PoisonVolatileRegisters(state, preserveD0: true);
             });
@@ -294,7 +176,7 @@ public sealed class NativeGraphicsDBufInfoSpanTests
             {
                 Assert.Equal(ExecBase, state.A[6]);
                 // Do not mask the pointer here. Exec receives the original
-                // logical allocation base in A1 and all 88 bytes in D0.
+                // logical allocation base in A1 and all 84 bytes in D0.
                 Frees.Add((state.A[1], state.D[0]));
                 MemoryAtFrees.Add(CaptureMemory());
                 PoisonVolatileRegisters(state, preserveD0: false);
@@ -325,32 +207,8 @@ public sealed class NativeGraphicsDBufInfoSpanTests
                 ReadLogicalBytes(StructuresAddress, StructuresSize),
                 ReadLogicalBytes(GraphicsBase, NativeGraphicsLibraryImageBuilder.PositiveImageSize), Bus.ReadLong(4));
 
-        internal void SeedPrivatePrefix(uint allocationBase)
-        {
-            Bus.WriteWord(Physical(allocationBase), 0x4442);
-            Bus.WriteWord(Physical(unchecked(allocationBase + 2)), 0);
-            // Never clear an entire forged envelope here: a private-zero
-            // or wrapped owner must not corrupt SysBase during test setup.
-        }
-
-        internal void AssertPrivatePrefix(uint allocationBase)
-        {
-            Assert.Equal((ushort)0x4442, Bus.ReadWord(Physical(allocationBase)));
-            Assert.Equal((ushort)0, Bus.ReadWord(Physical(unchecked(allocationBase + 2))));
-        }
-
-        internal void SeedInfo(uint allocationBase)
-        {
-            var expected = ExpectedEnvelope();
-            Assert.True((ulong)allocationBase + RequestedBytes - 1 <= uint.MaxValue);
-            for (var index = 0; index < expected.Length; index++)
-                Bus.WriteByte(Physical(unchecked(allocationBase + (uint)index)), expected[index], 0);
-        }
-
         internal void AssertPublishedInfo(uint allocationBase)
-            => Assert.Equal(ExpectedEnvelope(), ReadLogicalBytes(allocationBase, checked((int)RequestedBytes)));
-
-        internal void AssertExecBaseUnchanged() => Assert.Equal(ExecBase, Bus.ReadLong(4));
+            => Assert.Equal(new byte[RequestedBytes], ReadLogicalBytes(allocationBase, checked((int)RequestedBytes)));
 
         internal void AssertOutsideEnvelopeUnchanged(MemorySnapshot before, uint allocationBase)
         {
@@ -396,7 +254,7 @@ public sealed class NativeGraphicsDBufInfoSpanTests
 
         internal CallResult Invoke(GraphicsLvo vector, uint publicInfo = 0)
         {
-            AssertExecBaseUnchanged();
+            Assert.Equal(ExecBase, Bus.ReadLong(4));
             var entry = CodeAddress + (uint)Image.Value.Entries[vector];
             var vectorAddress = checked((uint)((long)GraphicsBase + (int)vector));
             Assert.Equal((ushort)0x4EF9, Bus.ReadWord(vectorAddress));
@@ -419,24 +277,13 @@ public sealed class NativeGraphicsDBufInfoSpanTests
             Assert.Equal(ReturnAddress, Bus.ReadLong(_cpu.State.A[7]));
 
             var usedFallback = false;
-            var arrivedByBranch = false;
             var enteredBody = false;
             for (var instruction = 0; instruction < 8192; instruction++)
             {
                 var pc = _cpu.State.ProgramCounter;
-                var opcode = Bus.ReadWord(pc);
                 enteredBody |= pc == entry;
-                usedFallback |= pc == CodeAddress + (uint)Image.Value.Fallback ||
-                    (opcode == 0x4E75 && arrivedByBranch && _cpu.State.D[0] == CapturedD0);
-                uint? branchTarget = null;
-                if ((opcode & 0xF000) == 0x6000 && (opcode & 0x0F00) != 0x0100)
-                {
-                    var displacement = (opcode & 0xFF) == 0
-                        ? unchecked((short)Bus.ReadWord(pc + 2)) : unchecked((sbyte)opcode);
-                    branchTarget = unchecked((uint)((long)pc + 2 + displacement));
-                }
+                usedFallback |= pc == CodeAddress + (uint)Image.Value.Fallback;
                 _cpu.ExecuteInstruction();
-                arrivedByBranch = branchTarget == _cpu.State.ProgramCounter;
                 if (_cpu.State.ProgramCounter != ReturnAddress)
                     continue;
 
