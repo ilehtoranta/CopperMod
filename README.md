@@ -53,22 +53,23 @@ unrecognized files, archives without playable members, links and files over
 256 MiB. Use Load to open a file directly. Waveform controls require a
 Sixel-capable terminal on Windows 11 or later.
 
-`CopperMod.Amiga` imports the shared graphics.library image layout from
-`CopperStart/native/CopperStart.Graphics/Firmware`. The separate
-`CopperMod.Amiga.Emulator` integration imports its replacement-OS services and
-boot controller from CopperStart. Check out CopperStart beside CopperMod, or set
-`-p:CopperStartRoot=<absolute checkout path>` when building the Amiga core or its
-consumers (including AHX), the complete solution, or its integration tests. Hardware,
-disk/filesystem adapters and raster providers remain in CopperMod. This shared
-source import preserves the existing assembly and has no duplicate service tree
-here. The ownership move and existing integration build gaps are documented in
-`CopperStart/Docs/CopperModHostSourceMove.md`.
+The Amiga core imports the graphics.library firmware layout from
+[CopperStart at 041d050](https://github.com/ilehtoranta/CopperStart/tree/041d0506b2d1608c06c5fdd04f23498461485397).
+The emulator also compiles CopperStart's boot controller and OS services.
+CopperMod owns the hardware, media adapters and raster providers.
 
-For this development cutover, use CopperStart's `codex/copperstart-native-graphics-20261017` branch
-at [commit 65a37e1](https://github.com/ilehtoranta/CopperStart/commit/65a37e1837d728484df39ace69c743294b03530c),
-or a descendant containing `host/CopperStart.CopperMod` and
-`native/CopperStart.Graphics/Firmware`. CopperStart's default
-`main` branch does not yet contain this shared host integration.
+For the full solution and Amiga integration tests, check out CopperStart,
+CopperFS and CopperSharp68k beside CopperMod. Use the CopperFS and CopperSharp68k
+revisions in [CopperStart's dependency manifest](https://github.com/ilehtoranta/CopperStart/blob/041d0506b2d1608c06c5fdd04f23498461485397/build/dependencies.json).
+CI uses this same set of revisions. For custom locations, pass absolute paths
+with `-p:CopperStartRoot=...`, `-p:CopperFSRoot=...` and `-p:CopperSharp68kRoot=...`.
+The player and AHX projects only need the CopperStart checkout.
+
+```powershell
+dotnet test CopperMod.Amiga.Tests -c Release
+dotnet test CopperMod.Amiga.Graphics.Tests -c Release
+dotnet test CopperMod.Amiga.Bootstrap.Tests -c Release
+```
 
 ## Export audio
 
