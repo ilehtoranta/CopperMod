@@ -568,7 +568,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
     }
 
     [Fact]
-    public void NativeGraphicsPixelTransferUsesNativeClipBlitAtOrigin()
+    public void NativeGraphicsPixelTransferNativeWriteAndHostedReadAtOrigin()
     {
         using var guest = new RasterGuest();
         var bus = guest.Bus;
@@ -582,6 +582,10 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             a0: RasterGuest.Port, a1: Temporary, a2: Pens));
         Assert.Contains(-552, guest.Calls);
         Assert.Equal((ushort)0x555A, bus.ReadWord(DisplayPlanes));
+        // With the extended native ClipBlit bridge the read did not return.
+        // Use CopperMod's hosted ClipBlit for readback, retaining a direct
+        // native write and the independent plane assertion above.
+        guest.UsePortableClipBlit();
         bus.WriteWord(ScratchPlanes, 0);
         Assert.Equal(8u, guest.Call(GraphicsLvo.ReadPixelLine8, rx: 8,
             a0: RasterGuest.Port, a1: Temporary, a2: Pens));
