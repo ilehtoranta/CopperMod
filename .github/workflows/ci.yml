@@ -93,8 +93,8 @@ jobs:
       - name: Build full Amiga integration suite
         run: dotnet build CopperMod.Amiga.Tests/CopperMod.Amiga.Tests.csproj --configuration Release -p:CopperStartRoot="${{ github.workspace }}/CopperStart"
 
-      - name: Test native TextFit, AskFont and FontExtent
-        run: dotnet test CopperMod.Amiga.Tests/CopperMod.Amiga.Tests.csproj --configuration Release --no-build -p:CopperStartRoot="${{ github.workspace }}/CopperStart" --filter "FullyQualifiedName~NativeGraphicsFontTests"
+      - name: Test native fonts, soft styles, ellipse drawing and branch offsets
+        run: dotnet test CopperMod.Amiga.Tests/CopperMod.Amiga.Tests.csproj --configuration Release --no-build -p:CopperStartRoot="${{ github.workspace }}/CopperStart" --filter "FullyQualifiedName~NativeGraphicsFontTests|FullyQualifiedName~GraphicsLibraryPortableScaffoldTests.NativeGraphicsDrawEllipseRadiusOnePlots|FullyQualifiedName~NativeGraphicsCodeBuildAudits|FullyQualifiedName~NativeGraphicsSoftStyleUses|FullyQualifiedName~GraphicsLibraryPortableScaffoldTests.NativeGraphicsDrawEllipsePlotsPlanarRows|FullyQualifiedName~NativeGraphicsImageProfileTests"
 
       - name: Test native graphics CloseFont admission
         run: dotnet test CopperMod.Amiga.Graphics.Tests\CopperMod.Amiga.Graphics.Tests.csproj --configuration Release -p:CopperStartRoot="${{ github.workspace }}/CopperStart"

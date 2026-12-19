@@ -41,7 +41,7 @@ public sealed class NativeGraphicsFontTests
         internal AmigaBus Bus { get; } = new();
         private readonly IM68kCore _cpu;
         private readonly bool _autoInitEntry;
-        private readonly bool _textFit;
+        private readonly GraphicsLvo _vector;
         private readonly uint _nativeCodeAddress;
         private readonly uint _entry;
         private readonly uint _vectorSlot;
@@ -53,7 +53,7 @@ public sealed class NativeGraphicsFontTests
         {
             Assert.Equal(lvo, (int)vector);
             _autoInitEntry = autoInitEntry;
-            _textFit = vector == GraphicsLvo.TextFit;
+            _vector = vector;
             var ordinal = (uint)(-lvo / 6 - 1);
             if (relocated)
             {
@@ -126,9 +126,11 @@ public sealed class NativeGraphicsFontTests
             Enumerable.Range(0, size).Select(i => Bus.ReadByte(address + (uint)i)).ToArray();
 
         internal uint Call(uint a0, uint a1, byte[] output, uint count = 0xCAFE_BABE,
-            int direction = 1, uint width = 64, uint height = Height, uint constraint = 0)
+            int direction = 1, uint width = 64, uint height = Height, uint constraint = 0,
+            uint enable = 0, byte? expectedStyle = null)
         {
             var inputs = Read(Port, 0x700);
+            if (expectedStyle.HasValue) inputs[56] = expectedStyle.Value;
             var expected = Read(Output - 16, 48);
             output.CopyTo(expected, 16);
             var library = GraphicsBase - (uint)NativeGraphicsLibraryImageBuilder.VectorTableSize;
@@ -146,7 +148,8 @@ public sealed class NativeGraphicsFontTests
             state.A[6] = GraphicsBase;
             if (_autoInitEntry) state.A[4] = _functionEntry;
             state.D[0] = count;
-            if (_textFit)
+            state.D[1] = enable;
+            if (_vector == GraphicsLvo.TextFit)
             {
                 state.A[2] = Output;
                 state.A[3] = constraint;
@@ -154,7 +157,7 @@ public sealed class NativeGraphicsFontTests
                 state.D[2] = width;
                 state.D[3] = height;
             }
-            // D0/D1 and A0/A1 are scratch. Only TextFit specifies a D0 result.
+            // D0/D1 and A0/A1 are scratch. AskFont and FontExtent return through memory.
             var data = state.D.Skip(2).ToArray();
             var addresses = state.A.Skip(2).ToArray();
             _cpu.ExecuteInstruction();
@@ -162,14 +165,27 @@ public sealed class NativeGraphicsFontTests
             Assert.Equal(ReturnAddress, Bus.ReadLong(StackPointer - 4));
             if (!_autoInitEntry) _cpu.ExecuteInstruction();
             Assert.Equal(_entry, state.ProgramCounter);
+            var querySlot = checked((uint)((long)GraphicsBase + (int)GraphicsLvo.AskSoftStyle));
+            int queries = 0;
             for (int i = 0; i < 10000 && state.ProgramCounter != ReturnAddress; i++)
             {
+                if (_vector == GraphicsLvo.SetSoftStyle && state.ProgramCounter == querySlot)
+                {
+                    Assert.Equal(a1, state.A[1]);
+                    Assert.Equal(enable, state.D[1]);
+                    _cpu.ExecuteInstruction();
+                    Assert.Equal(_nativeCodeAddress + (uint)Image.Value.Entries[GraphicsLvo.AskSoftStyle],
+                        state.ProgramCounter);
+                    queries++;
+                }
                 Assert.InRange(state.ProgramCounter, _nativeCodeAddress,
                     _nativeCodeAddress + (uint)Image.Value.Code.Length - 1);
                 Assert.NotEqual(_nativeCodeAddress + (uint)Image.Value.Fallback, state.ProgramCounter);
                 _cpu.ExecuteInstruction();
             }
             Assert.Equal(ReturnAddress, state.ProgramCounter);
+            if (_vector == GraphicsLvo.SetSoftStyle)
+                Assert.Equal(Bus.ReadLong((a1 + 52) & 0x00FF_FFFF) == 0 ? 0 : 1, queries);
             Assert.Equal(StackPointer, state.A[7]);
             Assert.Equal(data, state.D.Skip(2));
             Assert.Equal(addresses, state.A.Skip(2));
@@ -345,5 +361,84 @@ public sealed class NativeGraphicsFontTests
         uint result = fixture.Call(mode == 2 ? Text + 2 : Text, Port, expected,
             (uint)count, mode == 2 ? -1 : 1, (uint)width, (uint)height, limit == 0 ? 0 : Constraint);
         Assert.Equal((uint)fits, result);
+    }
+
+    // V40 reference cases from CopperStart NativeTextStyleInstructionTests.
+    // AskSoftStyle uses bits 8..15 of D1 for underline eligibility.
+    [Theory, MemberData(nameof(Routes))]
+    public void SoftStyleAcceptsLastFontAndRastPortSlots(bool relocated, bool autoInit)
+    {
+        const uint physical = 0x00FF_FFC6;
+        foreach (bool lastFont in new[] { false, true })
+        foreach (bool set in new[] { false, true })
+        {
+            using var fixture = new Fixture(relocated, autoInit,
+                set ? GraphicsLvo.SetSoftStyle : GraphicsLvo.AskSoftStyle, set ? -90 : -84);
+            var bus = fixture.Bus;
+            bus.MapWritableMemory(physical, new byte[58]);
+            uint port = lastFont ? Port : physical;
+            uint font = lastFont ? physical + 6 : Font;
+            bus.WriteLong(port + 52, font | 0xFF00_0000);
+            bus.WriteByte(port + 56, 0x22, 0);
+            bus.WriteWord(font + 20, 8);
+            bus.WriteByte(font + 22, 5, 0);
+            bus.WriteWord(font + 26, 6);
+            byte algorithm = set ? (byte)0x2A : (byte)0x22;
+            uint result = fixture.Call(Text, port | 0xFF00_0000, [], 0xCAFE000B,
+                enable: 0xD00D000F, expectedStyle: lastFont ? algorithm : null);
+            Assert.Equal(set ? 0x2Fu : 0xFFFF_FFFAu, result);
+            Assert.Equal(algorithm, bus.ReadByte(port + 56));
+            Assert.Equal((byte)0, bus.ReadByte(port + 57));
+            Assert.Equal(font | 0xFF00_0000, bus.ReadLong(port + 52));
+        }
+    }
+
+    public static IEnumerable<object[]> StyleCases()
+    {
+        (byte Intrinsic, ushort Height, ushort Baseline, byte Old, uint Style, uint Enable,
+            uint Ask, uint Result, byte Algorithm, bool NoFont)[] cases =
+        [
+            (0, 8, 6, 0, 0, 7, 0xFFFFFFFF, 0, 0, false),
+            (0, 8, 6, 0, 7, 7, 0xFFFFFFFF, 7, 7, false),
+            (0, 8, 6, 7, 0, 2, 0xFFFFFFFF, 5, 5, false),
+            (2, 8, 6, 0, 7, 7, 0xFFFFFFFD, 7, 5, false),
+            (1, 8, 6, 0, 7, 7, 0xFFFFFFFE, 7, 6, false),
+            (4, 8, 6, 1, 2, 2, 0xFFFFFFFB, 7, 3, false),
+            (7, 8, 6, 0, 7, 7, 0xFFFFFFF8, 7, 0, false),
+            (0, 1, 0, 0, 7, 7, 0xFFFFFFFE, 6, 6, false),
+            (0, 8, 7, 0, 7, 7, 0xFFFFFFFF, 7, 7, false),
+            (0, 8, 6, 4, 1, 1, 0xFFFFFFFF, 5, 5, false),
+            (0, 8, 6, 7, 0, 0, 0xFFFFFFFF, 7, 7, false),
+            (0, 8, 6, 1, 0, 7, 0xFFFFFFFF, 0, 0, false),
+            (2, 8, 6, 0, 0, 7, 0xFFFFFFFD, 2, 0, false),
+            (3, 8, 6, 4, 7, 7, 0xFFFFFFFC, 7, 4, false),
+            (0, 8, 6, 2, 1, 0xFFFFFFFF, 0xFFFFFFFF, 1, 1, false),
+            (0, 1, 0, 0, 1, 0xFFFFFFFF, 0xFFFFFFFF, 1, 1, false),
+            (0, 8, 6, 7, 0, 7, 0, 0, 7, true),
+            (0, 8, 6, 0, 7, 0x100, 0xFFFFFFFE, 0, 0, false),
+            (0xE7, 8, 6, 0x81, 0xCAFE0018, 0xFFFFFFFF, 0xFFFFFF18, 0xFF, 0x99, false),
+            (2, 8, 6, 0xA5, 0xCAFE0058, 0xD00D003C, 0xFFFFFFFD, 0x9B, 0x99, false),
+        ];
+        foreach (var route in Routes())
+        foreach (var c in cases)
+        foreach (bool set in new[] { false, true })
+            yield return new object[] { route[0], route[1], set, c.Intrinsic, c.Height, c.Baseline,
+                c.Old, c.Style, c.Enable, set ? c.Result : c.Ask, set ? c.Algorithm : c.Old, c.NoFont };
+    }
+
+    [Theory, MemberData(nameof(StyleCases))]
+    public void SoftStyleUsesLiveFontAndEnableMask(bool relocated, bool autoInit, bool set,
+        byte intrinsic, ushort height, ushort baseline, byte old, uint style, uint enable,
+        uint expected, byte algorithm, bool noFont)
+    {
+        using var fixture = new Fixture(relocated, autoInit,
+            set ? GraphicsLvo.SetSoftStyle : GraphicsLvo.AskSoftStyle, set ? -90 : -84);
+        var bus = fixture.Bus;
+        if (!noFont) SeedFont(bus, false, false);
+        bus.WriteWord(Font + 20, height);
+        bus.WriteWord(Font + 26, baseline);
+        bus.WriteByte(Font + 22, intrinsic, 0);
+        bus.WriteByte(Port + 56, old, 0);
+        Assert.Equal(expected, fixture.Call(Text, Port, [], style, enable: enable, expectedStyle: algorithm));
     }
 }
