@@ -10,7 +10,7 @@ namespace CopperMod.Amiga.Tests;
 
 public sealed class NativeGraphicsUCopperListExecAbiTests
 {
-    private const uint CapturedFreeD0 = 0xA1B2_C3D4;
+    private const uint NextBlock = HeapAddress + 0x400, NextStorage = HeapAddress + 0x500;
     private const uint CopListBytes = 54;
     private const uint InstructionBytes = 6;
     private const uint HeapAddress = 0x00D0_0000;
@@ -20,7 +20,7 @@ public sealed class NativeGraphicsUCopperListExecAbiTests
     private const uint OwnerMemoryAddress = 0x00D2_0000;
     private const int OwnerMemorySize = 0x100;
     private const uint UserList = OwnerMemoryAddress + 0x40;
-    private const uint AllocationFlags = (uint)(ExecApi.MemoryFlags.Public | ExecApi.MemoryFlags.Clear);
+    private const uint AllocationFlags = (uint)(ExecApi.MemoryFlags.Clear);
     private static readonly Lazy<NativeImage> Image = new(() =>
     {
         var code = NativeGraphicsRasterBodies.BuildCode(out var entries, out var fallback);
@@ -29,128 +29,146 @@ public sealed class NativeGraphicsUCopperListExecAbiTests
     private static readonly Lazy<NativeGraphicsLibraryHunkImage> Hunk = new(() =>
         NativeGraphicsLibraryHunkBuilder.Build(Image.Value.Code, Image.Value.Entries, Image.Value.Fallback));
 
-    public static IEnumerable<object[]> MockCases()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void LastCompleteAllocationRetainsLogicalPointers(bool relocated, bool lastHeader)
     {
-        foreach (var relocated in new[] { false, true })
-        foreach (var scenario in new[]
+        using var f = new Fixture(relocated);
+        uint header = lastHeader ? 0xFFFF_FFCA : MockCopList;
+        uint instructions = lastHeader ? MockInstructions : 0xFFFF_FFFA;
+        const uint physical = 0x00FF_FFC8;
+        f.Bus.MapWritableMemory(physical, Enumerable.Repeat((byte)0xA5, 56).ToArray());
+        f.Header = header;
+        f.Storage = instructions;
+        AssertReturn(f.Invoke(GraphicsLvo.UCopperListInit, UserList), header, false);
+        AssertOwner(f.CaptureMemory(), header);
+        Assert.Equal(ExpectedCopList(instructions), Enumerable.Range(0, (int)CopListBytes)
+            .Select(i => f.Bus.ReadByte((header & 0x00FF_FFFF) + (uint)i)));
+        AssertReturn(f.Invoke(GraphicsLvo.CMove, UserList, 0x180, 0x456), null, false);
+        uint address = instructions & 0x00FF_FFFF;
+        Assert.Equal((ushort)0, f.Bus.ReadWord(address));
+        Assert.Equal(0x01800456u, f.Bus.ReadLong(address + 2));
+        Assert.Equal((ushort)0xA5A5, f.Bus.ReadWord(physical));
+        AssertReturn(f.Invoke(GraphicsLvo.FreeCopList, header), null, false);
+        Assert.Equal(new[] { (instructions, InstructionBytes), (header, CopListBytes) }, f.Frees);
+    }
+
+    public static IEnumerable<object[]> Capacities()
+    {
+        foreach (bool relocated in new[] { false, true })
+        foreach (int capacity in new[] { 1, 2, 3, 16, 17, 32 })
+        foreach (int fail in new[] { 0, 1, 2 })
+            yield return new object[] { relocated, capacity, fail };
+    }
+
+    [Theory, MemberData(nameof(Capacities))]
+    public void ConstructorPublishesOnlyAfterBothAllocations(bool relocated, int capacity, int fail)
+    {
+        using var f = new Fixture(relocated) { FailAllocationNumber = fail };
+        uint bytes = (uint)capacity * InstructionBytes;
+        var before = f.CaptureMemory();
+        var result = f.Invoke(GraphicsLvo.UCopperListInit, UserList, (uint)capacity);
+        AssertReturn(result, fail == 0 ? MockCopList : 0, false);
+        Assert.Equal(fail == 1 ? 1 : 2, f.Allocations.Count);
+        Assert.Equal((fail == 1 ? 0u : MockCopList, CopListBytes, AllocationFlags), f.Allocations[0]);
+        AssertMemoryEqual(before, f.MemoryAtAllocations[0]);
+        if (fail != 1)
         {
-            "constructor-and-free", "seeded-free", "second-allocation-failure", "first-allocation-failure",
-            "null-free", "empty-free", "foreign-marker"
-        })
-            yield return new object[] { relocated, scenario };
+            Assert.Equal((fail == 2 ? 0u : MockInstructions, bytes, 0u), f.Allocations[1]);
+            AssertMemoryEqual(WithHeapBytes(before, MockCopList, new byte[CopListBytes]), f.MemoryAtAllocations[1]);
+        }
+        if (fail != 0)
+        {
+            AssertOwner(f.CaptureMemory(), 0);
+            Assert.Equal(fail == 2 ? new[] { (MockCopList, CopListBytes) } : Array.Empty<(uint, uint)>(), f.Frees);
+            return;
+        }
+
+        // Only the header is cleared. AllocMem supplies uninitialized instruction bytes.
+        var published = WithOwnerLinks(WithHeapBytes(before, MockCopList,
+            ExpectedCopList(MockInstructions, (ushort)capacity)), MockCopList);
+        AssertMemoryEqual(published, f.CaptureMemory());
+        Assert.Empty(f.Frees);
+        AssertReturn(f.Invoke(GraphicsLvo.FreeCopList, MockCopList), null, false);
+        Assert.Equal(new[] { (MockInstructions, bytes), (MockCopList, CopListBytes) }, f.Frees);
+        AssertSnapshots(new[] { published, published }, f.MemoryAtFrees);
+        AssertMemoryEqual(published, f.CaptureMemory());
+    }
+
+    public static IEnumerable<object[]> BlockCases()
+    {
+        foreach (bool relocated in new[] { false, true })
+        foreach (bool wait in new[] { false, true })
+        foreach (int capacity in new[] { 1, 2, 16 })
+        foreach (int fail in new[] { 0, 3, 4 })
+            yield return new object[] { relocated, wait, capacity, fail };
+    }
+
+    [Theory, MemberData(nameof(BlockCases))]
+    public void BumpMovesLastInstructionOrRollsBackCount(bool relocated, bool wait, int capacity, int fail)
+    {
+        using var f = new Fixture(relocated) { FailAllocationNumber = fail };
+        var bus = f.Bus;
+        AssertReturn(f.Invoke(GraphicsLvo.UCopperListInit, UserList, (uint)capacity), MockCopList, false);
+        uint last = MockInstructions + (uint)(capacity - 1) * InstructionBytes;
+        for (int i = 0; i < capacity; i++)
+        {
+            uint slot = MockInstructions + (uint)i * InstructionBytes;
+            Assert.Equal(slot, bus.ReadLong(MockCopList + 16));
+            AssertReturn(f.Invoke(wait ? GraphicsLvo.CWait : GraphicsLvo.CMove,
+                UserList, 0xCAFE0180, 0xBEEF0123), null, false);
+            Assert.Equal((ushort)(wait ? 1 : 0), bus.ReadWord(slot));
+            Assert.Equal(0x01800123u, bus.ReadLong(slot + 2));
+            Assert.Equal((ushort)i, bus.ReadWord(MockCopList + 28));
+            AssertReturn(f.Invoke(GraphicsLvo.CBump, UserList), null, false);
+        }
+        Assert.Equal(MockCopList, bus.ReadLong(UserList + 4));
+        Assert.Equal((fail == 3 ? 0u : NextBlock, CopListBytes, 1u), f.Allocations[2]);
+        if (fail != 3) Assert.Equal((fail == 4 ? 0u : NextStorage, 96u, 1u), f.Allocations[3]);
+        if (fail != 0)
+        {
+            Assert.Equal(MockCopList, bus.ReadLong(UserList + 8));
+            Assert.Equal(0u, bus.ReadLong(MockCopList));
+            Assert.Equal((ushort)(capacity - 1), bus.ReadWord(MockCopList + 28));
+            Assert.Equal(last + InstructionBytes, bus.ReadLong(MockCopList + 16));
+            Assert.Equal(0x01800123u, bus.ReadLong(last + 2));
+            Assert.Equal(fail == 4 ? new[] { (NextBlock, CopListBytes) } : Array.Empty<(uint, uint)>(), f.Frees);
+            return;
+        }
+        Assert.Equal(NextBlock, bus.ReadLong(UserList + 8));
+        Assert.Equal(NextBlock, bus.ReadLong(MockCopList));
+        Assert.Equal((ushort)2, bus.ReadWord(last));
+        Assert.Equal(NextBlock, bus.ReadLong(last + 2));
+        Assert.Equal(NextStorage, bus.ReadLong(NextBlock + 12));
+        Assert.Equal(NextStorage + 6, bus.ReadLong(NextBlock + 16));
+        Assert.Equal(0x00010010u, bus.ReadLong(NextBlock + 28));
+        Assert.Equal((ushort)(wait ? 1 : 0), bus.ReadWord(NextStorage));
+        Assert.Equal(0x01800123u, bus.ReadLong(NextStorage + 2));
+        Assert.Equal((byte)0xA5, bus.ReadByte(NextStorage + 6));
+        AssertReturn(f.Invoke(GraphicsLvo.FreeCopList, MockCopList), null, false);
+        Assert.Equal(new[] { (MockInstructions, (uint)capacity * 6), (MockCopList, CopListBytes),
+            (NextStorage, 96u), (NextBlock, CopListBytes) }, f.Frees);
     }
 
     [Theory]
-    [MemberData(nameof(MockCases))]
-    public void UserCopperListsUseActualExecFreeArgumentsAndOrderedOwnerPublication(bool relocated, string scenario)
+    [InlineData(true)]
+    [InlineData(false)]
+    public void NullFreeAndImplicitInitializationUsePublicVectors(bool relocated)
     {
-        using var fixture = new Fixture(relocated);
-        var initializing = scenario is "constructor-and-free" or "second-allocation-failure" or "first-allocation-failure";
-        if (scenario is "seeded-free" or "foreign-marker")
-            fixture.SeedOwnedList(MockCopList, MockInstructions);
-        if (scenario == "empty-free")
-            fixture.SeedBytes(MockCopList, new byte[CopListBytes]);
-        if (scenario == "foreign-marker")
-            fixture.Bus.WriteWord(MockCopList + (uint)GraphicsLayouts.CopListFlags, 0x464F);
-        fixture.FailAllocationNumber = scenario switch
-        {
-            "first-allocation-failure" => 1,
-            "second-allocation-failure" => 2,
-            _ => 0
-        };
-
-        var before = fixture.CaptureMemory();
-        var result = fixture.Invoke(initializing ? GraphicsLvo.UCopperListInit : GraphicsLvo.FreeCopList,
-            initializing ? UserList : scenario == "null-free" ? 0 : MockCopList);
-        var failures = new List<string>();
-        var afterFirstClear = WithHeapBytes(before, MockCopList, new byte[CopListBytes]);
-        var expectedAllocations = scenario switch
-        {
-            "constructor-and-free" => new[]
-            {
-                (MockCopList, CopListBytes, AllocationFlags),
-                (MockInstructions, InstructionBytes, AllocationFlags)
-            },
-            "second-allocation-failure" => new[]
-            {
-                (MockCopList, CopListBytes, AllocationFlags), (0u, InstructionBytes, AllocationFlags)
-            },
-            "first-allocation-failure" => new[] { (0u, CopListBytes, AllocationFlags) },
-            _ => Array.Empty<(uint, uint, uint)>()
-        };
-        Check(failures, "Exec AllocMem D0/D1", () => Assert.Equal(expectedAllocations, fixture.Allocations));
-        Check(failures, "no native publication before both allocations", () =>
-        {
-            var expectedSnapshots = scenario switch
-            {
-                "constructor-and-free" or "second-allocation-failure" => new[] { before, afterFirstClear },
-                "first-allocation-failure" => new[] { before },
-                _ => Array.Empty<MemorySnapshot>()
-            };
-            AssertSnapshots(expectedSnapshots, fixture.MemoryAtAllocations);
-        });
-
-        if (scenario == "constructor-and-free")
-        {
-            var published = PublishedMemory(before, MockCopList, MockInstructions);
-            Check(failures, "constructor header, buffers, links, and guards", () =>
-                AssertMemoryEqual(published, fixture.CaptureMemory()));
-            Check(failures, "no premature retirement", () => Assert.Empty(fixture.Frees));
-            Check(failures, "UCopperListInit caller", () => AssertReturn(result, MockCopList, expectFallback: false));
-            if (!result.UsedFallback && result.Value == MockCopList)
-            {
-                // Feed the constructor's actual header to FreeCopList. No
-                // seed, header repair, or argument adapter runs between calls.
-                var freed = fixture.Invoke(GraphicsLvo.FreeCopList, result.Value);
-                Check(failures, "roundtrip exact Exec releases", () => Assert.Equal(new[]
-                {
-                    (MockInstructions, InstructionBytes), (MockCopList, CopListBytes)
-                }, fixture.Frees));
-                Check(failures, "roundtrip retirement boundaries", () => AssertSnapshots(
-                    new[] { published, WithOwnerLinks(published, 0) }, fixture.MemoryAtFrees));
-                Check(failures, "roundtrip final bytes", () =>
-                    AssertMemoryEqual(WithOwnerLinks(published, 0), fixture.CaptureMemory()));
-                Check(failures, "roundtrip allocation count", () =>
-                    Assert.Equal(expectedAllocations, fixture.Allocations));
-                Check(failures, "FreeCopList caller", () => AssertReturn(freed, 0, expectFallback: false));
-            }
-            else
-            {
-                failures.Add("No native CopList pointer returned; the unchanged-constructor Free could not run.");
-            }
-        }
-        else
-        {
-            var expectedFrees = scenario switch
-            {
-                "seeded-free" => new[] { (MockInstructions, InstructionBytes), (MockCopList, CopListBytes) },
-                "second-allocation-failure" => new[] { (MockCopList, CopListBytes) },
-                _ => Array.Empty<(uint, uint)>()
-            };
-            var expectedFinal = scenario switch
-            {
-                "seeded-free" => WithOwnerLinks(before, 0),
-                "second-allocation-failure" => afterFirstClear,
-                _ => before
-            };
-            Check(failures, "Exec FreeMem A1/D0", () => Assert.Equal(expectedFrees, fixture.Frees));
-            Check(failures, "retirement publication boundaries", () =>
-            {
-                var snapshots = scenario switch
-                {
-                    "seeded-free" => new[] { before, WithOwnerLinks(before, 0) },
-                    "second-allocation-failure" => new[] { afterFirstClear },
-                    _ => Array.Empty<MemorySnapshot>()
-                };
-                AssertSnapshots(snapshots, fixture.MemoryAtFrees);
-            });
-            Check(failures, "final owned bytes and guards", () => AssertMemoryEqual(expectedFinal, fixture.CaptureMemory()));
-            var claimed = scenario is "seeded-free" or "null-free" or "empty-free";
-            Check(failures, "caller return and fallback", () =>
-                AssertReturn(result, claimed ? 0u : initializing ? 1u : CapturedFreeD0, !claimed));
-        }
-        Assert.True(failures.Count == 0,
-            $"{(relocated ? "HUNK" : "fixed")}, {scenario}:\n" + string.Join("\n", failures));
+        using var f = new Fixture(relocated);
+        AssertReturn(f.Invoke(GraphicsLvo.FreeCopList, 0), null, false);
+        Assert.Empty(f.Frees);
+        AssertReturn(f.Invoke(GraphicsLvo.CWait, UserList, 0xFF, 0xFE), null, false);
+        AssertOwner(f.CaptureMemory(), MockCopList);
+        Assert.Equal((ushort)16, f.Bus.ReadWord(MockCopList + 30));
+        Assert.Equal(0x00FF00FEu, f.Bus.ReadLong(MockInstructions + 2));
+        AssertReturn(f.Invoke(GraphicsLvo.UCopperListInit, UserList, 3), MockCopList, false);
+        Assert.Equal(2, f.Allocations.Count);
+        Assert.Equal(MockInstructions, f.Bus.ReadLong(MockCopList + 16));
+        Assert.Equal((ushort)0, f.Bus.ReadWord(MockCopList + 28));
     }
 
     [Theory]
@@ -168,7 +186,7 @@ public sealed class NativeGraphicsUCopperListExecAbiTests
         AssertReturn(allocated, copList, expectFallback: false);
         Assert.Equal(new[]
         {
-            (copList, CopListBytes, AllocationFlags), (instructions, InstructionBytes, AllocationFlags)
+            (copList, CopListBytes, AllocationFlags), (instructions, InstructionBytes, 0u)
         }, fixture.Allocations);
         Assert.Empty(fixture.Frees);
         Assert.Equal(2, fixture.MemoryAtAllocations.Count);
@@ -196,39 +214,34 @@ public sealed class NativeGraphicsUCopperListExecAbiTests
         // These are real ExecMemoryServices calls with real A1/D0. Incorrect
         // arguments are never repaired, skipped, or redirected to a mock.
         var freed = fixture.Invoke(GraphicsLvo.FreeCopList, allocated.Value);
-        AssertReturn(freed, 0, expectFallback: false);
+        AssertReturn(freed, null, expectFallback: false);
         Assert.Equal(new[] { (instructions, InstructionBytes), (copList, CopListBytes) }, fixture.Frees);
         Assert.Equal(2, fixture.Allocations.Count);
         Assert.Equal(2, fixture.MemoryAtFrees.Count);
         AssertMemoryEqual(published, fixture.MemoryAtFrees[0]);
         var beforeSecondFree = fixture.MemoryAtFrees[1];
-        AssertOwner(beforeSecondFree, 0); // Next, FirstCopList, and CopList all clear before release54
+        AssertOwner(beforeSecondFree, copList); // FreeCopList only receives the chain head.
         Assert.Equal(ExpectedCopList(instructions), HeapBytes(beforeSecondFree, copList, (int)CopListBytes));
         AssertFreeChunk(beforeSecondFree, instructions, initialFreeBytes - 56);
-        AssertNonHeapMemoryEqual(WithOwnerLinks(published, 0), beforeSecondFree);
+        AssertNonHeapMemoryEqual(published, beforeSecondFree);
         fixture.AssertSingleFreeChunk(copList, initialFreeBytes);
-        AssertNonHeapMemoryEqual(WithOwnerLinks(before, 0), fixture.CaptureMemory());
+        AssertNonHeapMemoryEqual(published, fixture.CaptureMemory());
         // Freed bytes now belong to the classic MemChunk lists. Their
         // metadata changes are legitimate; the caller-owned UCopList is not.
     }
 
-    private static byte[] ExpectedCopList(uint instructions)
+    private static byte[] ExpectedCopList(uint instructions, ushort capacity = 1)
     {
         Assert.Equal((int)CopListBytes, GraphicsLayouts.CopListSize);
         Assert.Equal((int)InstructionBytes, GraphicsLayouts.CopInsSize);
         Assert.Equal(12, GraphicsLayouts.UCopListSize);
         var header = new byte[CopListBytes];
-        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(GraphicsLayouts.CopListSystem), UserList);
         BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(GraphicsLayouts.CopListCopIns), instructions);
         BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(GraphicsLayouts.CopListCopPtr), instructions);
-        BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(GraphicsLayouts.CopListMaxCount), 1);
-        BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(GraphicsLayouts.CopListFlags), 0x5543);
+        BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(GraphicsLayouts.CopListMaxCount), capacity);
+        BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(GraphicsLayouts.CopListSlRepeat), 1);
         return header; // Count, every unconsumed pointer, and reserved words remain clear.
     }
-
-    private static MemorySnapshot PublishedMemory(MemorySnapshot before, uint copList, uint instructions)
-        => WithOwnerLinks(WithHeapBytes(WithHeapBytes(before, copList, ExpectedCopList(instructions)),
-            instructions, new byte[InstructionBytes]), copList);
 
     private static MemorySnapshot WithHeapBytes(MemorySnapshot source, uint address, byte[] bytes)
     {
@@ -282,18 +295,9 @@ public sealed class NativeGraphicsUCopperListExecAbiTests
         AssertNonHeapMemoryEqual(expected, actual);
     }
 
-    private static void Check(List<string> failures, string contract, Action assertion)
+    private static void AssertReturn(CallResult result, uint? expectedD0, bool expectFallback)
     {
-        try { assertion(); }
-        catch (Exception exception) when (exception is not OutOfMemoryException)
-        {
-            failures.Add(contract + ": " + exception.Message);
-        }
-    }
-
-    private static void AssertReturn(CallResult result, uint expectedD0, bool expectFallback)
-    {
-        Assert.Equal(expectedD0, result.Value);
+        if (expectedD0.HasValue) Assert.Equal(expectedD0.Value, result.Value);
         Assert.Equal(expectFallback, result.UsedFallback);
         Assert.Equal(result.CallerReturnAddress, result.ProgramCounter);
         Assert.Equal(result.CallerStackPointer, result.StackPointer);
@@ -373,6 +377,8 @@ public sealed class NativeGraphicsUCopperListExecAbiTests
         }
 
         internal AmigaBus Bus { get; } = new();
+        internal uint Header { get; set; } = MockCopList;
+        internal uint Storage { get; set; } = MockInstructions;
         internal int FailAllocationNumber { get; set; }
         internal List<(uint Address, uint Size, uint Flags)> Allocations { get; } = new();
         internal List<(uint Address, uint Size)> Frees { get; } = new();
@@ -396,8 +402,10 @@ public sealed class NativeGraphicsUCopperListExecAbiTests
                 var number = Allocations.Count + 1;
                 var result = number == FailAllocationNumber ? 0u : number switch
                 {
-                    1 => MockCopList,
-                    2 => MockInstructions,
+                    1 => Header,
+                    2 => Storage,
+                    3 => NextBlock,
+                    4 => NextStorage,
                     _ => 0u
                 };
                 var size = state.D[0];
@@ -406,9 +414,10 @@ public sealed class NativeGraphicsUCopperListExecAbiTests
                 MemoryAtAllocations.Add(CaptureMemory());
                 if (result != 0)
                 {
-                    Assert.InRange(size, 1u, HeapAddress + HeapSize - result);
+                    Assert.InRange(size, 1u, 256u);
+                    Assert.True((ulong)result + size <= 0x1_0000_0000UL);
                     if ((flags & (uint)ExecApi.MemoryFlags.Clear) != 0)
-                        Bus.ClearMemory(result, checked((int)size));
+                        Bus.ClearMemory(result & 0x00FF_FFFF, checked((int)size));
                 }
                 state.D[0] = result;
                 PoisonVolatile(state, preserveD0: true);
@@ -485,25 +494,9 @@ public sealed class NativeGraphicsUCopperListExecAbiTests
             Assert.Equal(bytes, Bus.ReadLong(address + (uint)ExecLayout.MemChunk.Bytes));
         }
 
-        internal void SeedOwnedList(uint copList, uint instructions)
-        {
-            SeedBytes(copList, ExpectedCopList(instructions));
-            SeedBytes(instructions, new byte[InstructionBytes]);
-            Bus.WriteLong(UserList + (uint)GraphicsLayouts.UCopListNext, 0);
-            Bus.WriteLong(UserList + (uint)GraphicsLayouts.UCopListFirstCopList, copList);
-            Bus.WriteLong(UserList + (uint)GraphicsLayouts.UCopListCopList, copList);
-        }
-
-        internal void SeedBytes(uint address, byte[] bytes)
-        {
-            for (var index = 0; index < bytes.Length; index++)
-                Bus.WriteByte(address + (uint)index, bytes[index], 0);
-        }
-
         internal void AssertPublishedList(uint copList, uint instructions)
         {
             Assert.Equal(ExpectedCopList(instructions), ReadBytes(copList, (int)CopListBytes));
-            Assert.Equal(new byte[InstructionBytes], ReadBytes(instructions, (int)InstructionBytes));
             AssertOwner(CaptureMemory(), copList);
         }
 
@@ -523,7 +516,7 @@ public sealed class NativeGraphicsUCopperListExecAbiTests
             state.A[1] = 0xA1A1_A1A1;
         }
 
-        internal CallResult Invoke(GraphicsLvo vector, uint list)
+        internal CallResult Invoke(GraphicsLvo vector, uint list, uint first = 1, uint second = 0xD1D1_0101)
         {
             var entry = _nativeCodeAddress + (uint)Image.Value.Entries[vector];
             var vectorAddress = checked((uint)((long)_graphicsBase + (int)vector));
@@ -534,40 +527,32 @@ public sealed class NativeGraphicsUCopperListExecAbiTests
             Bus.WriteWord(ReturnAddress, 0x4E71);
             _cpu.Reset(CallerAddress, StackPointer);
             Assert.Equal(M68kCpuState.ResetStatusRegister, _cpu.State.StatusRegister);
-            var originalD0 = vector == GraphicsLvo.UCopperListInit ? 1u : CapturedFreeD0;
-            _cpu.State.D[0] = originalD0;
-            _cpu.State.D[1] = 0xD1D1_0101;
-            _cpu.State.A[0] = list;
-            _cpu.State.A[1] = 0xA1A1_A1A1;
-            // This gate proves allocator-call ABI only. Each independent
-            // public caller supplies GfxBase again; saved registers and
-            // volatile provider-tailchain parity are separate future units.
+            bool usesA1 = vector is GraphicsLvo.CMove or GraphicsLvo.CWait or GraphicsLvo.CBump;
+            _cpu.State.D[0] = first;
+            _cpu.State.D[1] = second;
+            _cpu.State.A[0] = usesA1 ? 0xA0A0_A0A0 : list;
+            _cpu.State.A[1] = usesA1 ? list : 0xA1A1_A1A1;
+            for (int i = 2; i < 8; i++) _cpu.State.D[i] = 0xD0000000 + (uint)i;
+            for (int i = 2; i < 6; i++) _cpu.State.A[i] = 0xA0000000 + (uint)i;
             _cpu.State.A[6] = _graphicsBase;
+            var savedD = _cpu.State.D.Skip(2).ToArray();
+            var savedA = _cpu.State.A.Skip(2).ToArray();
             _cpu.ExecuteInstruction();
             Assert.Equal(vectorAddress, _cpu.State.ProgramCounter);
             Assert.Equal(StackPointer - 4, _cpu.State.A[7]);
             Assert.Equal(ReturnAddress, Bus.ReadLong(_cpu.State.A[7]));
             var usedFallback = false;
-            var arrivedByBranch = false;
             var enteredBody = false;
             for (var instruction = 0; instruction < 8192; instruction++)
             {
                 var pc = _cpu.State.ProgramCounter;
-                var opcode = Bus.ReadWord(pc);
                 enteredBody |= pc == entry;
-                usedFallback |= pc == _nativeCodeAddress + (uint)Image.Value.Fallback ||
-                    (opcode == 0x4E75 && arrivedByBranch && _cpu.State.D[0] == originalD0);
-                uint? branchTarget = null;
-                if ((opcode & 0xF000) == 0x6000 && (opcode & 0x0F00) != 0x0100)
-                {
-                    var displacement = (opcode & 0xFF) == 0
-                        ? unchecked((short)Bus.ReadWord(pc + 2)) : unchecked((sbyte)opcode);
-                    branchTarget = unchecked((uint)((long)pc + 2 + displacement));
-                }
+                usedFallback |= pc == _nativeCodeAddress + (uint)Image.Value.Fallback;
                 _cpu.ExecuteInstruction();
-                arrivedByBranch = branchTarget == _cpu.State.ProgramCounter;
                 if (_cpu.State.ProgramCounter != ReturnAddress)
                     continue;
+                Assert.Equal(savedD, _cpu.State.D.Skip(2));
+                Assert.Equal(savedA, _cpu.State.A.Skip(2));
                 Assert.True(enteredBody, "The public vector did not enter its requested native body.");
                 return new CallResult(_cpu.State.D[0], usedFallback, _cpu.State.ProgramCounter,
                     _cpu.State.A[7], ReturnAddress, StackPointer);
