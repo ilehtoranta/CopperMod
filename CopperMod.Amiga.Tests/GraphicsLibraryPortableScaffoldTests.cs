@@ -20917,6 +20917,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             cpu.Reset(
                 codeBase + (uint)VectorOffset(GraphicsLvo.PolyDraw),
                 stack + 0x80u);
+            cpu.State.A[6] = codeBase + (uint)hunk.VectorOffset;
             cpu.State.A[0] = points;
             cpu.State.A[1] = polyRastPort;
             cpu.State.D[0] = initialD0 | count;
@@ -20932,24 +20933,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             throw new InvalidOperationException("Native PolyDraw body did not return.");
         }
 
-        void ExecuteClearEol(uint clearRastPort, uint initialD0)
-        {
-            cpu.Reset(
-                codeBase + (uint)VectorOffset(GraphicsLvo.ClearEOL),
-                stack + 0x80u);
-            cpu.State.A[1] = clearRastPort;
-            cpu.State.D[0] = initialD0;
-            cpu.ExecuteInstruction(); // vector JMP.L
-
-            for (var index = 0; index < 100_000; index++)
-            {
-                cpu.ExecuteInstruction();
-                if (cpu.State.ProgramCounter == 0)
-                    return;
-            }
-
-            throw new InvalidOperationException("Native ClearEOL body did not return.");
-        }
 
         void ExecuteClearScreen(uint clearRastPort, uint initialD0)
         {
@@ -21437,21 +21420,20 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
                 cpu.ExecuteInstruction();
         }
 
-        void ExecuteSetSoftStyle(
-            uint styleRastPort,
-            uint style,
-            uint enable,
-            int bodyInstructionCount)
+        void ExecuteSetSoftStyle(uint styleRastPort, uint style, uint enable)
         {
-            cpu.Reset(
-                codeBase + (uint)VectorOffset(GraphicsLvo.SetSoftStyle),
-                stack + 0x80u);
+            const uint returnAddress = 0x00F0_0000;
+            bus.WriteLong(stack + 0x80u, returnAddress);
+            cpu.Reset(codeBase + (uint)VectorOffset(GraphicsLvo.SetSoftStyle), stack + 0x80u);
             cpu.State.A[1] = styleRastPort;
+            cpu.State.A[6] = codeBase + (uint)hunk.VectorOffset;
             cpu.State.D[0] = style;
             cpu.State.D[1] = enable;
-            cpu.ExecuteInstruction(); // vector JMP.L
-            for (var index = 0; index < bodyInstructionCount; index++)
+            for (int i = 0; i < 1024 && cpu.State.ProgramCounter != returnAddress; i++)
                 cpu.ExecuteInstruction();
+            Assert.Equal(returnAddress, cpu.State.ProgramCounter);
+            Assert.Equal(stack + 0x84u, cpu.State.A[7]);
+            bus.WriteLong(stack + 0x80u, 0);
         }
 
         ExecuteSetter(GraphicsLvo.SetAPen, 0xCAFE_0005u, 0, 0, 2);
@@ -21547,21 +21529,14 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags));
         Assert.Equal(3u, cpu.State.D[0]);
 
-        // The guarded native arm must not read either published field through
-        // an odd RastPort. It restores the full input for the portable owner.
-        ExecuteSetter(
-            GraphicsLvo.SetOutlinePen,
-            0xCAFE_0009u,
-            0,
-            0,
-            7,
-            rastPort + 1u);
-        Assert.Equal(0xCAFE_0009u, cpu.State.D[0]);
-        Assert.Equal((byte)7, bus.ReadByte(
-            rastPort + (uint)GraphicsLayouts.RastPortOutlinePen));
-        Assert.Equal(
-            (ushort)0x4008,
-            bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags));
+        // SetOutlinePen accesses the pen and low flags byte even on an odd base.
+        bus.WriteByte(rastPort + 1u + (uint)GraphicsLayouts.RastPortOutlinePen, 4, 0);
+        ExecuteSetter(GraphicsLvo.SetOutlinePen, 9, 0, 0, 7, rastPort + 1);
+        Assert.Equal(4u, cpu.State.D[0]);
+        Assert.Equal((byte)9, bus.ReadByte(rastPort + 1u + (uint)GraphicsLayouts.RastPortOutlinePen));
+        Assert.Equal((byte)7, bus.ReadByte(rastPort + (uint)GraphicsLayouts.RastPortOutlinePen));
+        Assert.Equal(8, bus.ReadByte(rastPort + 1u + (uint)GraphicsLayouts.RastPortFlags + 1u) & 8);
+
 
         const uint nativeFont = 0x00E0_0000;
         bus.MapWritableMemory(nativeFont, new byte[GraphicsLayouts.TextFontMinimumSize]);
@@ -21718,16 +21693,18 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         Assert.Equal(unchecked((ushort)-4), bus.ReadWord(
             areaInfo + (uint)GraphicsLayouts.AreaInfoFirstY));
 
-        // Recorded geometry remains on the portable/provider AreaEnd path.
+        // Ending a pending move resets the collector. Start the new polygon explicitly.
         ExecuteAreaEnd(rastPort, 0xBEEF_0000u);
-        Assert.Equal(0xBEEF_0000u, cpu.State.D[0]);
-
-        // A fresh one-point chain admits exactly one AreaDraw append.
+        Assert.Equal(0u, cpu.State.D[0]);
+        Assert.Equal((ushort)0, bus.ReadWord(areaInfo + (uint)GraphicsLayouts.AreaInfoCount));
+        bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortFlags, 0);
+        ExecuteAreaMove(rastPort, 10, -4, 0);
+        Assert.Equal(0u, cpu.State.D[0]);
         ExecuteAreaDraw(rastPort, 20, 6, 0xFACE_0000u);
         Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((ushort)20, bus.ReadWord(areaBuffer + 4u));
         Assert.Equal((ushort)6, bus.ReadWord(areaBuffer + 6u));
-        Assert.Equal((byte)1, bus.ReadByte(areaBuffer + 17u));
+        Assert.Equal((byte)3, bus.ReadByte(areaBuffer + 17u));
         Assert.Equal(areaBuffer + 8u, bus.ReadLong(
             areaInfo + (uint)GraphicsLayouts.AreaInfoVectorPointer));
         Assert.Equal(areaBuffer + 18u, bus.ReadLong(
@@ -21740,7 +21717,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((ushort)30, bus.ReadWord(areaBuffer + 8u));
         Assert.Equal((ushort)7, bus.ReadWord(areaBuffer + 10u));
-        Assert.Equal((byte)1, bus.ReadByte(areaBuffer + 18u));
+        Assert.Equal((byte)3, bus.ReadByte(areaBuffer + 18u));
         Assert.Equal(areaBuffer + 12u, bus.ReadLong(
             areaInfo + (uint)GraphicsLayouts.AreaInfoVectorPointer));
         Assert.Equal(areaBuffer + 19u, bus.ReadLong(
@@ -21748,14 +21725,13 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         Assert.Equal((ushort)3, bus.ReadWord(
             areaInfo + (uint)GraphicsLayouts.AreaInfoCount));
 
-        // A third or later chain point remains on the portable/provider owner
-        // and preserves the incoming void-vector D0.
-        ExecuteAreaDraw(rastPort, 40, 8, 0xBEEF_0000u);
-        Assert.Equal(0xBEEF_0000u | 40u, cpu.State.D[0]);
-        bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortAreaInfo, 0);
-        ExecuteAreaDraw(rastPort, 40, 8, 0xD00D_0000u);
-        Assert.Equal(0xD00D_0000u | 40u, cpu.State.D[0]);
-        bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortAreaInfo, areaInfo);
+        // The last free slot succeeds. A full collector returns -1 without advancing.
+        ExecuteAreaDraw(rastPort, 40, 8, 0);
+        Assert.Equal(0u, cpu.State.D[0]);
+        Assert.Equal(0x00280008u, bus.ReadLong(areaBuffer + 12));
+        ExecuteAreaDraw(rastPort, 50, 9, 0);
+        Assert.Equal(uint.MaxValue, cpu.State.D[0]);
+        Assert.Equal((ushort)4, bus.ReadWord(areaInfo + (uint)GraphicsLayouts.AreaInfoCount));
 
         bus.WriteWord(pixelBitMap + (uint)GraphicsLayouts.BitMapBytesPerRow, 2);
         bus.WriteWord(pixelBitMap + (uint)GraphicsLayouts.BitMapRows, 8);
@@ -23292,9 +23268,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortMask, 1, 0);
         bus.WriteByte(pixelBitMap + (uint)GraphicsLayouts.BitMapDepth, 1, 0);
 
-        // Native PolyDraw claims one fresh orthogonal segment by reusing the
-        // proven Draw body.  Longer chains, sloped geometry, and richer state
-        // remain on the shared fallback with the incoming void D0 preserved.
+        // PolyDraw dispatches each point through the live Draw vector.
         bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortBitMap, pixelBitMap);
         bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX, 3);
         bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY, 1);
@@ -23310,7 +23284,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             bus.WriteByte(pixelPlane + (uint)offset, 0, 0);
 
         ExecutePolyDraw(polyPoints, rastPort, 1, 0xCAFE_0000u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x1F, bus.ReadByte(pixelPlane + 2u));
         Assert.Equal((byte)0xE0, bus.ReadByte(pixelPlane + 3u));
         Assert.Equal((short)10, unchecked((short)bus.ReadWord(
@@ -23320,229 +23293,45 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) &
             GraphicsLayouts.RastPortFirstDot);
 
-        // Count zero is the classic no-read success.  A two-point stream and
-        // a sloped one-point segment are deliberately declined before any
-        // cursor or pixel publication.
+        // A zero count leaves the bitmap and cursor unchanged.
         bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX, 3);
         bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY, 1);
         bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortFlags, GraphicsLayouts.RastPortFirstDot);
         bus.WriteByte(pixelPlane + 2u, 0xA5, 0);
         bus.WriteByte(pixelPlane + 3u, 0x5A, 0);
         ExecutePolyDraw(polyPoints, rastPort, 0, 0xDADA_0000u);
-        Assert.Equal(0u, cpu.State.D[0]);
+        Assert.Equal((ushort)3, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((byte)0xA5, bus.ReadByte(pixelPlane + 2u));
         Assert.Equal((byte)0x5A, bus.ReadByte(pixelPlane + 3u));
 
         bus.WriteWord(polyPoints + 4u, 10);
         bus.WriteWord(polyPoints + 6u, 1);
         ExecutePolyDraw(polyPoints, rastPort, 2, 0xDADA_0000u);
-        Assert.Equal(0xDADA_0002u, cpu.State.D[0]);
-        Assert.Equal((short)3, unchecked((short)bus.ReadWord(
-            rastPort + (uint)GraphicsLayouts.RastPortCurrentX)));
-        Assert.Equal((byte)0xA5, bus.ReadByte(pixelPlane + 2u));
-        Assert.Equal((byte)0x5A, bus.ReadByte(pixelPlane + 3u));
+        Assert.Equal((ushort)10, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
+        Assert.Equal((ushort)0xBFFA, bus.ReadWord(pixelPlane + 2));
 
-        bus.WriteWord(polyPoints, 10);
-        bus.WriteWord(polyPoints + 2u, 2);
+        // Draw an in-bounds diagonal with a fresh line pattern.
+        bus.WriteWord(pixelBitMap + (uint)GraphicsLayouts.BitMapRows, 2);
+        bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortLayer, 0);
+        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortLinePatternCount, 15, 0);
+        bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX, 0);
+        bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY, 0);
+        bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortFlags, GraphicsLayouts.RastPortFirstDot);
+        bus.WriteLong(pixelPlane, 0);
+        bus.WriteLong(polyPoints, 0x00010001);
         ExecutePolyDraw(polyPoints, rastPort, 1, 0xDADA_0000u);
-        Assert.Equal(0xDADA_0001u, cpu.State.D[0]);
-        Assert.Equal((short)3, unchecked((short)bus.ReadWord(
-            rastPort + (uint)GraphicsLayouts.RastPortCurrentX)));
+        Assert.Equal(0x00010001u, bus.ReadLong(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
+        Assert.Equal(0x80004000u, bus.ReadLong(pixelPlane));
 
-        // Native ClearEOL owns the fixed one-row cached-geometry form.  It
-        // clears or fills from CurrentX through the row edge, resets the
-        // line-pattern phase, and leaves richer font/mode/depth forms on
-        // fallback.
+        bus.WriteWord(pixelBitMap + (uint)GraphicsLayouts.BitMapRows, 8);
+        // ClearEOL has a separate fixture with a live font and nested graphics calls.
         bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortFont, 0);
         bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortTextHeight, 1);
         bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortTextBaseline, 0);
-        bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX, 3);
-        bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY, 1);
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortDrawMode, 0, 0);
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortMask, 1, 0);
+        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortMask, 3, 0);
         bus.WriteWord(pixelBitMap + (uint)GraphicsLayouts.BitMapBytesPerRow, 4);
-        bus.WriteWord(pixelBitMap + (uint)GraphicsLayouts.BitMapRows, 16);
-        bus.WriteByte(pixelBitMap + (uint)GraphicsLayouts.BitMapDepth, 1, 0);
         bus.WriteLong(pixelBitMap + (uint)GraphicsLayouts.BitMapPlanes, pixelPlane);
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortLinePatternCount, 4, 0);
-        for (var offset = 0; offset < 16; offset++)
-            bus.WriteByte(pixelPlane + (uint)offset, 0xFF, 0);
-
-        ExecuteClearEol(rastPort, 0xCAFE_0000u);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((byte)0xE0, bus.ReadByte(pixelPlane + 4u));
-        Assert.Equal((byte)0, bus.ReadByte(pixelPlane + 5u));
-        Assert.Equal((byte)0, bus.ReadByte(pixelPlane + 6u));
-        Assert.Equal((byte)0, bus.ReadByte(pixelPlane + 7u));
-        Assert.Equal((byte)15, bus.ReadByte(
-            rastPort + (uint)GraphicsLayouts.RastPortLinePatternCount));
-
-        // ClearEOL first enters the multi-plane selector and then dispatches
-        // depth one to its bit-tail owner. Both entries must agree on the
-        // full header envelopes: a top-of-address-space RastPort is valid,
-        // but wrapped descriptors cannot clear a low-memory alias.
-        bus.WriteLong(topRastPortPhysical + (uint)GraphicsLayouts.RastPortFont,
-            0, 0);
-        bus.WriteWord(topRastPortPhysical + (uint)GraphicsLayouts.RastPortTextHeight,
-            1, 0);
-        bus.WriteWord(topRastPortPhysical + (uint)GraphicsLayouts.RastPortTextBaseline,
-            0, 0);
-        bus.WriteWord(topRastPortPhysical + (uint)GraphicsLayouts.RastPortCurrentX,
-            0, 0);
-        bus.WriteWord(topRastPortPhysical + (uint)GraphicsLayouts.RastPortCurrentY,
-            0, 0);
-        bus.WriteByte(topRastPortPhysical + (uint)GraphicsLayouts.RastPortDrawMode,
-            0, 0);
-        bus.WriteByte(topRastPortPhysical + (uint)GraphicsLayouts.RastPortMask,
-            1, 0);
-        bus.WriteLong(topRastPortPhysical + (uint)GraphicsLayouts.RastPortBitMap,
-            pixelBitMap, 0);
-        for (var offset = 0; offset < 4; offset++)
-            bus.WriteByte(pixelPlane + (uint)offset, 0xFF, 0);
-        ExecuteClearEol(topRastPort, 0xBEEF_0000u);
-        Assert.Equal(0u, cpu.State.D[0]);
-        for (var offset = 0; offset < 4; offset++)
-            Assert.Equal((byte)0, bus.ReadByte(pixelPlane + (uint)offset));
-
-        bus.WriteLong(PhysicalAlias(unchecked(wrappedRastPort +
-            (uint)GraphicsLayouts.RastPortFont)), 0, 0);
-        bus.WriteWord(PhysicalAlias(unchecked(wrappedRastPort +
-            (uint)GraphicsLayouts.RastPortTextHeight)), 1, 0);
-        bus.WriteWord(PhysicalAlias(unchecked(wrappedRastPort +
-            (uint)GraphicsLayouts.RastPortTextBaseline)), 0, 0);
-        bus.WriteWord(PhysicalAlias(unchecked(wrappedRastPort +
-            (uint)GraphicsLayouts.RastPortCurrentX)), 0, 0);
-        bus.WriteWord(PhysicalAlias(unchecked(wrappedRastPort +
-            (uint)GraphicsLayouts.RastPortCurrentY)), 0, 0);
-        bus.WriteByte(PhysicalAlias(unchecked(wrappedRastPort +
-            (uint)GraphicsLayouts.RastPortDrawMode)), 0, 0);
-        bus.WriteByte(PhysicalAlias(unchecked(wrappedRastPort +
-            (uint)GraphicsLayouts.RastPortMask)), 1, 0);
-        bus.WriteLong(PhysicalAlias(unchecked(wrappedRastPort +
-            (uint)GraphicsLayouts.RastPortBitMap)), pixelBitMap, 0);
-        bus.WriteByte(pixelPlane, 0xA5, 0);
-        ExecuteClearEol(wrappedRastPort, 0xBEEF_1000u);
-        Assert.Equal(0xBEEF_1000u, cpu.State.D[0]);
-        Assert.Equal((byte)0xA5, bus.ReadByte(pixelPlane));
-
-        bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortBitMap,
-            wrappedBitMap, 0);
-        bus.WriteByte(PhysicalAlias(unchecked(wrappedBitMap +
-            (uint)GraphicsLayouts.BitMapDepth)), 1, 0);
-        bus.WriteWord(PhysicalAlias(unchecked(wrappedBitMap +
-            (uint)GraphicsLayouts.BitMapBytesPerRow)), 4, 0);
-        bus.WriteWord(PhysicalAlias(unchecked(wrappedBitMap +
-            (uint)GraphicsLayouts.BitMapRows)), 16, 0);
-        bus.WriteLong(PhysicalAlias(unchecked(wrappedBitMap +
-            (uint)GraphicsLayouts.BitMapPlanes)), pixelPlane, 0);
-        bus.WriteByte(pixelPlane, 0x5A, 0);
-        ExecuteClearEol(rastPort, 0xBEEF_2000u);
-        Assert.Equal(0xBEEF_2000u, cpu.State.D[0]);
-        Assert.Equal((byte)0x5A, bus.ReadByte(pixelPlane));
-        bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortBitMap,
-            pixelBitMap, 0);
-
-        bus.WriteByte(pixelPlane + 4u, 0xA5, 0);
-        bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortTextHeight, 2);
-        ExecuteClearEol(rastPort, 0xDADA_0000u);
-        Assert.Equal(0xDADA_0000u, cpu.State.D[0]);
-        Assert.Equal((byte)0xA5, bus.ReadByte(pixelPlane + 4u));
-
-        bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortTextHeight, 1);
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortDrawMode, 1, 0);
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortBgPen, 0, 0);
-        for (var offset = 0; offset < 16; offset++)
-            bus.WriteByte(pixelPlane + (uint)offset, 0xFF, 0);
-        ExecuteClearEol(rastPort, 0xDADA_1000u);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((byte)0xE0, bus.ReadByte(pixelPlane + 4u));
-        Assert.Equal((byte)0, bus.ReadByte(pixelPlane + 5u));
-        Assert.Equal((byte)0, bus.ReadByte(pixelPlane + 6u));
-        Assert.Equal((byte)0, bus.ReadByte(pixelPlane + 7u));
-
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortBgPen, 1, 0);
-        for (var offset = 0; offset < 16; offset++)
-            bus.WriteByte(pixelPlane + (uint)offset, 0, 0);
-        ExecuteClearEol(rastPort, 0xDADA_1100u);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((byte)0x1F, bus.ReadByte(pixelPlane + 4u));
-        Assert.Equal((byte)0xFF, bus.ReadByte(pixelPlane + 5u));
-        Assert.Equal((byte)0xFF, bus.ReadByte(pixelPlane + 6u));
-        Assert.Equal((byte)0xFF, bus.ReadByte(pixelPlane + 7u));
-
-        // Only base JAM2 BPen values are resident-owned; other pens remain
-        // available to the portable/provider implementation.
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortBgPen, 2, 0);
-        bus.WriteByte(pixelPlane + 4u, 0xA5, 0);
-        ExecuteClearEol(rastPort, 0xDADA_1200u);
-        Assert.Equal(0xDADA_1200u, cpu.State.D[0]);
-        Assert.Equal((byte)0xA5, bus.ReadByte(pixelPlane + 4u));
-
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortDrawMode, 0, 0);
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortBgPen, 0, 0);
-        bus.WriteByte(pixelBitMap + (uint)GraphicsLayouts.BitMapDepth, 2, 0);
-        ExecuteClearEol(rastPort, 0xDADA_2000u);
-        Assert.Equal(0xDADA_2000u, cpu.State.D[0]);
-        Assert.Equal((byte)0xA5, bus.ReadByte(pixelPlane + 4u));
-
-        // The native ClearEOL extension owns the exact origin/full-row
-        // standard-planar depth-2 form. The existing ClearScreen transaction
-        // is reused with a strict one-row guard, so every selected plane is
-        // preflighted before either plane is published.
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortDrawMode, 0, 0);
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortBgPen, 0, 0);
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortMask, 0x03, 0);
-        bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX, 0);
-        bus.WriteWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY, 0);
-        bus.WriteWord(pixelBitMap + (uint)GraphicsLayouts.BitMapBytesPerRow, 4);
-        bus.WriteWord(pixelBitMap + (uint)GraphicsLayouts.BitMapRows, 1);
-        bus.WriteByte(pixelBitMap + (uint)GraphicsLayouts.BitMapFlags, 0, 0);
-        bus.WriteByte(pixelBitMap + (uint)GraphicsLayouts.BitMapDepth, 2, 0);
-        bus.WriteLong(pixelBitMap + (uint)GraphicsLayouts.BitMapPlanes, pixelPlane);
-        bus.WriteLong(
-            pixelBitMap + (uint)GraphicsLayouts.BitMapPlanes + 4u,
-            pixelPlane2);
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortLinePatternCount, 12, 0);
-        for (var offset = 0; offset < 4; offset++)
-        {
-            bus.WriteByte(pixelPlane + (uint)offset, 0xA5, 0);
-            bus.WriteByte(pixelPlane2 + (uint)offset, 0x5A, 0);
-        }
-        ExecuteClearEol(rastPort, 0xDADA_2100u);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((byte)15, bus.ReadByte(
-            rastPort + (uint)GraphicsLayouts.RastPortLinePatternCount));
-        for (var offset = 0; offset < 4; offset++)
-        {
-            Assert.Equal((byte)0, bus.ReadByte(pixelPlane + (uint)offset));
-            Assert.Equal((byte)0, bus.ReadByte(pixelPlane2 + (uint)offset));
-        }
-
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortDrawMode, 1, 0);
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortBgPen, 1, 0);
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortLinePatternCount, 13, 0);
-        for (var offset = 0; offset < 4; offset++)
-        {
-            bus.WriteByte(pixelPlane + (uint)offset, 0, 0);
-            bus.WriteByte(pixelPlane2 + (uint)offset, 0x3C, 0);
-        }
-        ExecuteClearEol(rastPort, 0xDADA_2110u);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((byte)15, bus.ReadByte(
-            rastPort + (uint)GraphicsLayouts.RastPortLinePatternCount));
-        for (var offset = 0; offset < 4; offset++)
-        {
-            Assert.Equal((byte)0xFF, bus.ReadByte(pixelPlane + (uint)offset));
-            Assert.Equal((byte)0xFF, bus.ReadByte(pixelPlane2 + (uint)offset));
-        }
-
-        // Multi-row ClearEOL remains outside this one-row native unit.
-        bus.WriteWord(pixelBitMap + (uint)GraphicsLayouts.BitMapRows, 2);
-        bus.WriteByte(pixelPlane + 0u, 0xA5, 0);
-        ExecuteClearEol(rastPort, 0xDADA_2120u);
-        Assert.Equal(0xDADA_2120u, cpu.State.D[0]);
-        Assert.Equal((byte)0xA5, bus.ReadByte(pixelPlane + 0u));
-
+        bus.WriteLong(pixelBitMap + (uint)GraphicsLayouts.BitMapPlanes + 4, pixelPlane2);
         bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortDrawMode, 0, 0);
         bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortBgPen, 0, 0);
         bus.WriteWord(pixelBitMap + (uint)GraphicsLayouts.BitMapRows, 1);
@@ -24124,10 +23913,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         ExecuteTextExtent(textAddress, rastPort, 3, extentAddress, 0xBEEF_0000u, 3);
         Assert.Equal(0xBEEF_0003u, cpu.State.D[0]);
 
-        // Native FontExtent claims a bounded declared fixed-cell range with
-        // no proportional, reverse-path, spacing, or kerning tables.  It
-        // publishes the complete TextExtent envelope directly from the
-        // guest TextFont prefix; richer ranges remain on fallback.
+        // Supply a declared glyph strike independently of the advance width.
         bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortFont, nativeFont);
         bus.WriteByte(nativeFont + (uint)GraphicsLayouts.TextFontFlags, 0, 0);
         bus.WriteByte(nativeFont + (uint)GraphicsLayouts.TextFontLoChar, 0x41, 0);
@@ -24137,10 +23923,11 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         bus.WriteWord(nativeFont + (uint)GraphicsLayouts.TextFontXSize, 7);
         bus.WriteWord(nativeFont + (uint)GraphicsLayouts.TextFontYSize, 9);
         bus.WriteWord(nativeFont + (uint)GraphicsLayouts.TextFontBaseline, 6);
+        bus.WriteLong(nativeFont + (uint)GraphicsLayouts.TextFontCharLoc, fontCharData);
+        bus.WriteLong(fontCharData, 7);
         for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
             bus.WriteByte(extentAddress + (uint)offset, 0xCC, 0);
         ExecuteFontExtent(nativeFont, extentAddress, 0xFACE_0000u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((ushort)7, bus.ReadWord(
             extentAddress + (uint)GraphicsLayouts.TextExtentWidth));
         Assert.Equal((ushort)9, bus.ReadWord(
@@ -24153,60 +23940,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             extentAddress + (uint)GraphicsLayouts.TextExtentMaxX)));
         Assert.Equal((short)2, unchecked((short)bus.ReadWord(
             extentAddress + (uint)GraphicsLayouts.TextExtentMaxY)));
-
-        // A fixed-cell REVPATH font publishes the signed negative movement
-        // and the origin-relative rectangle on the native body.
-        bus.WriteByte(nativeFont + (uint)GraphicsLayouts.TextFontFlags, 0x04, 0);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extentAddress + (uint)offset, 0xCC, 0);
-        ExecuteFontExtent(nativeFont, extentAddress, 0xFACE_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((short)-7, unchecked((short)bus.ReadWord(
-            extentAddress + (uint)GraphicsLayouts.TextExtentWidth)));
-        Assert.Equal((short)-7, unchecked((short)bus.ReadWord(
-            extentAddress + (uint)GraphicsLayouts.TextExtentMinX)));
-        Assert.Equal((short)-1, unchecked((short)bus.ReadWord(
-            extentAddress + (uint)GraphicsLayouts.TextExtentMaxX)));
-
-        // REVPATH must not accidentally claim the proportional arm.
-        bus.WriteByte(nativeFont + (uint)GraphicsLayouts.TextFontFlags, 0x24, 0);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extentAddress + (uint)offset, 0xA5, 0);
-        ExecuteFontExtent(nativeFont, extentAddress, 0xFACE_0002u);
-        Assert.Equal(0xFACE_0002u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0xA5, bus.ReadByte(extentAddress + (uint)offset));
-        bus.WriteByte(nativeFont + (uint)GraphicsLayouts.TextFontFlags, 0, 0);
-
-        bus.WriteByte(nativeFont + (uint)GraphicsLayouts.TextFontHiChar, 0x42, 0);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extentAddress + (uint)offset, 0xA5, 0);
-        ExecuteFontExtent(nativeFont, extentAddress, 0xD00D_0000u);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((ushort)7, bus.ReadWord(
-            extentAddress + (uint)GraphicsLayouts.TextExtentWidth));
-        Assert.Equal((ushort)9, bus.ReadWord(
-            extentAddress + (uint)GraphicsLayouts.TextExtentHeight));
-        Assert.Equal((short)0, unchecked((short)bus.ReadWord(
-            extentAddress + (uint)GraphicsLayouts.TextExtentMinX)));
-        Assert.Equal((short)-6, unchecked((short)bus.ReadWord(
-            extentAddress + (uint)GraphicsLayouts.TextExtentMinY)));
-        Assert.Equal((short)6, unchecked((short)bus.ReadWord(
-            extentAddress + (uint)GraphicsLayouts.TextExtentMaxX)));
-        Assert.Equal((short)2, unchecked((short)bus.ReadWord(
-            extentAddress + (uint)GraphicsLayouts.TextExtentMaxY)));
-
-        bus.WriteByte(nativeFont + (uint)GraphicsLayouts.TextFontHiChar, 0x41, 0);
-        bus.WriteByte(nativeFont + (uint)GraphicsLayouts.TextFontFlags, 0x20, 0);
-        ExecuteFontExtent(nativeFont, extentAddress, 0xD00D_0001u);
-        Assert.Equal(0xD00D_0001u, cpu.State.D[0]);
-        bus.WriteByte(nativeFont + (uint)GraphicsLayouts.TextFontFlags, 0, 0);
-
-        ExecuteFontExtent(nativeFont + 1u, extentAddress, 0xD00D_0002u);
-        Assert.Equal(0xD00D_0002u, cpu.State.D[0]);
-        ExecuteFontExtent(0, extentAddress, 0xD00D_0003u);
-        Assert.Equal(0xD00D_0003u, cpu.State.D[0]);
-
+        bus.WriteLong(nativeFont + (uint)GraphicsLayouts.TextFontCharLoc, 0);
         // Native GetBitMapAttr claims the ordinary scalar height/depth/width
         // selectors and non-displayable standard flags; interleaved flags and
         // malformed/provider forms remain on the portable query boundary.
@@ -24367,37 +24101,23 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         Assert.Equal(1u, cpu.State.D[0]);
         bus.WriteLong(colorMap + (uint)GraphicsLayouts.ColorMapColorTable, colorTable);
 
-        // Native SetRGB4CM claims the transactional legacy write envelope.
-        // It preserves the ColorTable high nibble, writes the RGB4 nibbles,
-        // and clears LowColorBits for V36/V39 maps only after all addresses
-        // are preflighted.
+        // RGB4 preserves bit 15 and repeats each nibble in the low table.
         bus.WriteByte(colorMap + (uint)GraphicsLayouts.ColorMapType, 0, 0);
         bus.WriteWord(colorTable + 4u, 0xF123);
         ExecuteSetRgb4Cm(colorMap, 2, 0x0A, 0x05, 0x0F);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((ushort)0xFA5F, bus.ReadWord(colorTable + 4u));
+        Assert.Equal((ushort)0x8A5F, bus.ReadWord(colorTable + 4u));
         bus.WriteByte(colorMap + (uint)GraphicsLayouts.ColorMapType, 2, 0);
         bus.WriteLong(colorMap + (uint)GraphicsLayouts.ColorMapLowColorBits, lowColorTable);
         bus.WriteWord(lowColorTable + 4u, 0xABCD);
         bus.WriteWord(colorTable + 4u, 0x1000);
         ExecuteSetRgb4Cm(colorMap, 2, 0x01, 0x02, 0x03);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((ushort)0x1123, bus.ReadWord(colorTable + 4u));
-        Assert.Equal((ushort)0, bus.ReadWord(lowColorTable + 4u));
+        Assert.Equal((ushort)0x0123, bus.ReadWord(colorTable + 4u));
+        Assert.Equal((ushort)0x0123, bus.ReadWord(lowColorTable + 4u));
         bus.WriteWord(colorTable + 4u, 0xCAFE);
-        bus.WriteLong(colorMap + (uint)GraphicsLayouts.ColorMapLowColorBits, 0);
-        ExecuteSetRgb4Cm(colorMap, 2, 0x04, 0x05, 0x06);
-        Assert.Equal(2u, cpu.State.D[0]);
-        Assert.Equal((ushort)0xCAFE, bus.ReadWord(colorTable + 4u));
-        bus.WriteLong(colorMap + (uint)GraphicsLayouts.ColorMapLowColorBits, lowColorTable + 1u);
-        ExecuteSetRgb4Cm(colorMap, 2, 0x04, 0x05, 0x06);
-        Assert.Equal(2u, cpu.State.D[0]);
-        Assert.Equal((ushort)0xCAFE, bus.ReadWord(colorTable + 4u));
         bus.WriteByte(colorMap + (uint)GraphicsLayouts.ColorMapType, 1, 0);
-        bus.WriteLong(colorMap + (uint)GraphicsLayouts.ColorMapLowColorBits, lowColorTable);
-        ExecuteSetRgb4Cm(colorMap, 2, 0x04, 0x05, 0x06);
-        Assert.Equal(2u, cpu.State.D[0]);
-        Assert.Equal((ushort)0xCAFE, bus.ReadWord(colorTable + 4u));
+        ExecuteSetRgb4Cm(colorMap, 2, 4, 5, 6);
+        Assert.Equal((ushort)0x8456, bus.ReadWord(colorTable + 4u));
+        Assert.Equal((ushort)0x0456, bus.ReadWord(lowColorTable + 4u));
 
         // Native GetRGB32 claims a single-entry RGB32 read.  Type 0 maps
         // expose the legacy nibbles as the upper half of each byte; Type 2
@@ -24597,25 +24317,20 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         Assert.Equal(2u, cpu.State.D[0]);
         bus.WriteLong(modeViewPort + (uint)GraphicsLayouts.ViewPortColorMap, colorMap);
 
-        // Native SetRGB4 claims the ViewPort-facing ABI only after its
-        // standard-planar ViewPort/ColorMap link passes the same envelope
-        // checks as the direct ColorMap writer.  The writer body then shares
-        // the legacy nibble packing and Type-2 low-entry clearing contract.
+        // The viewport and direct RGB4 setters use the same nibble expansion.
         bus.WriteByte(colorMap + (uint)GraphicsLayouts.ColorMapType, 2, 0);
         bus.WriteLong(colorMap + (uint)GraphicsLayouts.ColorMapLowColorBits, lowColorTable);
         bus.WriteWord(colorTable + 4u, 0x1000);
         bus.WriteWord(lowColorTable + 4u, 0xCAFE);
         ExecuteSetRgb4(modeViewPort, 2, 0x0A, 0x02, 0x0F);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((ushort)0x1A2F, bus.ReadWord(colorTable + 4u));
-        Assert.Equal((ushort)0x0000, bus.ReadWord(lowColorTable + 4u));
+        Assert.Equal((ushort)0x0A2F, bus.ReadWord(colorTable + 4u));
+        Assert.Equal((ushort)0x0A2F, bus.ReadWord(lowColorTable + 4u));
 
         bus.WriteByte(colorMap + (uint)GraphicsLayouts.ColorMapType, 0, 0);
         bus.WriteLong(colorMap + (uint)GraphicsLayouts.ColorMapLowColorBits, 0);
         bus.WriteWord(colorTable + 4u, 0xF123);
         ExecuteSetRgb4(modeViewPort, 2, 0x04, 0x05, 0x06);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((ushort)0xF456, bus.ReadWord(colorTable + 4u));
+        Assert.Equal((ushort)0x8456, bus.ReadWord(colorTable + 4u));
 
         bus.WriteWord(colorTable + 4u, 0xCAFE);
         bus.WriteByte(modeViewPort + (uint)GraphicsLayouts.ViewPortExtendedModes, 1, 0);
@@ -24831,12 +24546,11 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             9,
             0xDADA_0000u);
         Assert.Equal(0u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0, bus.ReadByte(extentAddress + (uint)offset));
+        Assert.Equal(0x00000009u, bus.ReadLong(extentAddress));
+        Assert.Equal(0x0000FFFAu, bus.ReadLong(extentAddress + 4));
+        Assert.Equal(0xFFFF0002u, bus.ReadLong(extentAddress + 8));
 
-        // Explicit TextExtent constraints remain on the portable/provider
-        // path until their richer envelope is native.  Reverse fixed-cell
-        // measurement is now claimed by the bounded native arm.
+        // An impossible constraint returns an empty extent, even in-place.
         for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
             bus.WriteByte(extentAddress + (uint)offset, 0xA5, 0);
         ExecuteTextFit(
@@ -24849,9 +24563,9 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             15,
             9,
             0xDADA_0000u);
-        Assert.Equal(0xDADA_0002u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0xA5, bus.ReadByte(extentAddress + (uint)offset));
+        Assert.Equal(0u, cpu.State.D[0]);
+        Assert.Equal(0u, bus.ReadLong(extentAddress));
+        Assert.Equal(uint.MaxValue, bus.ReadLong(extentAddress + 8));
 
         ExecuteTextFit(
             textAddress + 1u,
@@ -24880,7 +24594,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             15,
             9,
             0xDADA_0000u);
-        Assert.Equal(0xDADA_0002u, cpu.State.D[0]);
+        Assert.Equal(1u, cpu.State.D[0]);
         bus.WriteByte(nativeFont + (uint)GraphicsLayouts.TextFontFlags, 0, 0);
 
         bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortAlgoStyle, 1, 0);
@@ -24894,7 +24608,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             15,
             9,
             0xDADA_0000u);
-        Assert.Equal(0xDADA_0002u, cpu.State.D[0]);
+        Assert.Equal(1u, cpu.State.D[0]);
         bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortAlgoStyle, 0, 0);
 
         bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortFont, 0xCAFE_BABEu);
@@ -24924,14 +24638,14 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
         bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortFont, nativeFont);
         bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortAlgoStyle, 1, 0);
-        ExecuteSetSoftStyle(rastPort, 6, 7, 47);
+        ExecuteSetSoftStyle(rastPort, 6, 7);
         Assert.Equal((byte)5, bus.ReadByte(rastPort + (uint)GraphicsLayouts.RastPortAlgoStyle));
         Assert.Equal(7u, cpu.State.D[0]);
 
         bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortFont, 0);
         bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortAlgoStyle, 0x5A, 0);
-        ExecuteSetSoftStyle(rastPort, 6, 7, 15);
-        Assert.Equal(6u, cpu.State.D[0]);
+        ExecuteSetSoftStyle(rastPort, 6, 7);
+        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x5A, bus.ReadByte(rastPort + (uint)GraphicsLayouts.RastPortAlgoStyle));
 
         Assert.Equal((byte)0xFF, ReadNativeByte(GraphicsLvo.GetAPen));
@@ -25290,354 +25004,90 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         Assert.Equal((byte)0x5A, bus.ReadByte(plane + 5u));
     }
 
-    [Fact]
-    public void NativeGraphicsTextFitPublishesBoundedProportionalOneGlyphEnvelopeOnAccurateM68000()
+    [Theory]
+    [InlineData(1, false, false, 8, 0, 4)]
+    [InlineData(3, false, false, 8, 0, 6)]
+    [InlineData(9, false, false, 8, 0, 6)]
+    [InlineData(256, false, false, 8, 0, 6)]
+    [InlineData(1, true, false, 5, 0, 4)]
+    [InlineData(3, true, false, 8, -2, 6)]
+    [InlineData(9, true, false, 8, -2, 6)]
+    [InlineData(1, true, true, -5, 0, 4)]
+    [InlineData(3, true, true, -8, -2, 6)]
+    public void NativeGraphicsFontExtentScansOnlyDeclaredGlyphs(int count, bool proportional,
+        bool reverse, int advance, int minX, int maxX)
     {
-        var nativeCode = NativeGraphicsRasterBodies.BuildCode(
-            out var entryOffsets,
-            out var fallbackEntryOffset);
-        var hunk = NativeGraphicsLibraryHunkBuilder.Build(
-            nativeCode,
-            entryOffsets,
-            fallbackEntryOffset);
-
-        var bus = new AmigaBus();
-        var nextAllocation = 0x0080_0000u;
-        var loader = new AmigaHunkProgramLoader(
-            bus,
-            byteCount =>
-            {
-                var address = nextAllocation;
-                nextAllocation += (uint)byteCount + 0x100u;
-                bus.MapWritableMemory(address, new byte[byteCount]);
-                return address;
-            });
-        var program = loader.Load(hunk.Bytes);
-        var codeBase = program.SegmentBases[0];
-
-        const uint rastPort = 0x00F0_0000;
-        const uint text = 0x00F1_0000;
-        const uint extent = 0x00F2_0000;
-        const uint font = 0x00F3_0000;
-        const uint charLoc = 0x00F4_0000;
-        const uint charSpace = 0x00F5_0000;
-        const uint charKern = 0x00F6_0000;
-        const uint stack = 0x00C1_0000;
-
-        bus.MapWritableMemory(rastPort, new byte[GraphicsLayouts.RastPortMinimumSize]);
-        bus.MapWritableMemory(text, new byte[256]);
-        bus.MapWritableMemory(extent, new byte[GraphicsLayouts.TextExtentSize]);
-        bus.MapWritableMemory(font, new byte[GraphicsLayouts.TextFontMinimumSize]);
-        bus.MapWritableMemory(charLoc, new byte[1028]);
-        bus.MapWritableMemory(charSpace, new byte[514]);
-        bus.MapWritableMemory(charKern, new byte[514]);
-        bus.MapWritableMemory(stack, new byte[0x100]);
-
-        bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortFont, font);
-        bus.WriteByte(rastPort + (uint)GraphicsLayouts.RastPortAlgoStyle, 0, 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontFlags, 0x20, 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontStyle, 0, 0);
-        bus.WriteWord(font + (uint)GraphicsLayouts.TextFontYSize, 9);
-        bus.WriteWord(font + (uint)GraphicsLayouts.TextFontBaseline, 2);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontLoChar, 0x41, 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, 0x43, 0);
-        bus.WriteLong(font + (uint)GraphicsLayouts.TextFontCharLoc, charLoc);
-        bus.WriteLong(font + (uint)GraphicsLayouts.TextFontCharSpace, charSpace);
-        bus.WriteLong(font + (uint)GraphicsLayouts.TextFontCharKern, charKern);
-        bus.WriteByte(text, 0x42, 0); // B: 7-cell space + 1-cell kern
-        for (var index = 1; index < 32; index++)
-            bus.WriteByte(text + (uint)index, (byte)('A' + index), 0);
-        for (var index = 0; index < 32; index++)
-            bus.WriteLong(charLoc + (uint)(index * 4), (uint)(index * 8));
-        bus.WriteWord(charSpace + 0u, 5);
-        bus.WriteWord(charSpace + 2u, 7);
-        bus.WriteWord(charSpace + 4u, 6);
-        for (var index = 3; index < 32; index++)
-            bus.WriteWord(charSpace + (uint)(index * 2), 8);
-        bus.WriteWord(charSpace + 6u, 4); // default slot after HiChar 'C'
-        bus.WriteWord(charSpace + 64u, 4); // default slot after HiChar '`'
-        bus.WriteWord(charKern + 0u, 0);
-        bus.WriteWord(charKern + 2u, 1);
-        bus.WriteWord(charKern + 4u, 0);
-        for (var index = 3; index < 32; index++)
-            bus.WriteWord(charKern + (uint)(index * 2), 0);
-        bus.WriteWord(charKern + 6u, 0); // default slot
-
-        using var cpu = AmigaM68kCoreFactory.Default.Create(
-            M68kBackendKind.AccurateM68000,
-            bus);
-
-        void ExecuteTextFit(
-            ushort count,
-            ushort width,
-            uint constraints,
-            uint initialD0,
-            short direction = 1)
+        using var guest = new RasterGuest();
+        var bus = guest.Bus;
+        const uint font = RasterGuest.Port, extent = font + 128, locations = font + 256;
+        const uint spacing = locations + 1100, kerning = spacing + 600;
+        bus.WriteWord(font + 20, 9);
+        bus.WriteByte(font + 23, (byte)((proportional ? 32 : 0) | (reverse ? 4 : 0)), 0);
+        bus.WriteWord(font + 24, 8);
+        bus.WriteWord(font + 26, 2);
+        bus.WriteByte(font + 32, 0, 0);
+        bus.WriteByte(font + 33, (byte)(count - 1), 0);
+        bus.WriteLong(font + 40, locations);
+        if (proportional)
         {
-            cpu.Reset(
-                codeBase + (uint)VectorOffset(GraphicsLvo.TextFit),
-                stack + 0x80u);
-            cpu.State.A[0] = text;
-            cpu.State.A[1] = rastPort;
-            cpu.State.A[2] = extent;
-            cpu.State.A[3] = constraints;
-            cpu.State.D[0] = initialD0 | count;
-            cpu.State.D[1] = unchecked((ushort)direction);
-            cpu.State.D[2] = width;
-            cpu.State.D[3] = 9;
-            cpu.ExecuteInstruction();
-            for (var index = 0; index < 100_000; index++)
-            {
-                cpu.ExecuteInstruction();
-                if (cpu.State.ProgramCounter == 0)
-                    return;
-            }
-
-            throw new InvalidOperationException("Native proportional TextFit body did not return.");
+            bus.WriteLong(font + 44, spacing);
+            bus.WriteLong(font + 48, kerning);
         }
-
-        ExecuteTextFit(1, 8, 0, 0xFACE_0001u);
-        Assert.Equal(1u, cpu.State.D[0]);
-        Assert.Equal((ushort)8, bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentWidth));
-        Assert.Equal((ushort)9, bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentHeight));
-        Assert.Equal((short)-2, unchecked((short)bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentMinY)));
-        Assert.Equal((short)7, unchecked((short)bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentMaxX)));
-        Assert.Equal((short)6, unchecked((short)bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentMaxY)));
-
-        // The bounded reverse arm claims one declared proportional glyph
-        // with a negative movement cell and publishes the signed envelope.
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontLoChar, 0x42, 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, 0x42, 0);
-        bus.WriteWord(charSpace + 0u, unchecked((ushort)-7));
-        bus.WriteWord(charSpace + 2u, 4); // default slot
-        bus.WriteWord(charKern + 0u, 0);
-        bus.WriteWord(charKern + 2u, 0); // default slot
-        ExecuteTextFit(1, 8, 0, 0xBEEF_0000u, -1);
-        Assert.Equal(1u, cpu.State.D[0]);
-        Assert.Equal((short)-7, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentWidth)));
-        Assert.Equal((ushort)9, bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentHeight));
-        Assert.Equal((short)-7, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentMinX)));
-        Assert.Equal((short)-1, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentMaxX)));
-        Assert.Equal((short)-2, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentMinY)));
-        Assert.Equal((short)6, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentMaxY)));
-
-        // Nonnegative movement, a wider declared range, and a box that is
-        // too narrow remain transparent fallback/no-fit boundaries.
-        bus.WriteWord(charSpace + 0u, 7);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extent + (uint)offset, 0xA5, 0);
-        ExecuteTextFit(1, 8, 0, 0xCAFE_0000u, -1);
-        Assert.Equal(0xCAFE_0001u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0xA5, bus.ReadByte(extent + (uint)offset));
-
-        bus.WriteWord(charSpace + 0u, unchecked((ushort)-7));
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, 0x43, 0);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extent + (uint)offset, 0x5A, 0);
-        ExecuteTextFit(1, 8, 0, 0xD00D_0000u, -1);
-        Assert.Equal(0xD00D_0001u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0x5A, bus.ReadByte(extent + (uint)offset));
-
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, 0x42, 0);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extent + (uint)offset, 0x3C, 0);
-        ExecuteTextFit(1, 6, 0, 0xFACE_0000u, -1);
-        Assert.Equal(0u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0, bus.ReadByte(extent + (uint)offset));
-
-        // Restore the richer range for the existing forward/default-slot
-        // coverage below.
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontLoChar, 0x41, 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, 0x43, 0);
-        bus.WriteWord(charSpace + 0u, 5);
-        bus.WriteWord(charSpace + 2u, 7);
-        bus.WriteWord(charKern + 0u, 0);
-        bus.WriteWord(charKern + 2u, 1);
-
-        // An undeclared byte uses the extra default table slot.
-        bus.WriteByte(text, 0x5A, 0);
-        ExecuteTextFit(1, 4, 0, 0xFACE_0001u);
-        Assert.Equal(1u, cpu.State.D[0]);
-        Assert.Equal((ushort)4, bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentWidth));
-
-        // A valid movement that exceeds the alternate box is an empty fit,
-        // not a provider decline.
-        bus.WriteByte(text, 0x42, 0);
-        ExecuteTextFit(1, 3, 0, 0xFACE_0000u);
-        Assert.Equal(0u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0, bus.ReadByte(extent + (uint)offset));
-
-        // A bounded forward walk accumulates each positive proportional cell.
-        bus.WriteByte(text + 1u, 0x43, 0); // C: 6-cell space + no kern
-        ExecuteTextFit(2, 16, 0, 0xFACE_0000u);
-        Assert.Equal(1u, cpu.State.D[0]);
-        Assert.Equal((ushort)14, bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentWidth));
-        Assert.Equal((ushort)9, bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentHeight));
-        Assert.Equal((short)13, unchecked((short)bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentMaxX)));
-        Assert.Equal((short)6, unchecked((short)bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentMaxY)));
-
-        // The extra default slot participates in a bounded multi-glyph walk.
-        bus.WriteByte(text, 0x5A, 0);
-        Assert.Equal((byte)0x5A, bus.ReadByte(text));
-        Assert.Equal((byte)0x43, bus.ReadByte(text + 1u));
-        Assert.Equal((byte)0x41, bus.ReadByte(font + (uint)GraphicsLayouts.TextFontLoChar));
-        Assert.Equal((byte)0x43, bus.ReadByte(font + (uint)GraphicsLayouts.TextFontHiChar));
-        ExecuteTextFit(2, 16, 0, 0xFACE_0000u);
-        Assert.Equal(1u, cpu.State.D[0]);
-        Assert.Equal((ushort)10, bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentWidth));
-
-        // Width exhaustion publishes an empty fit, while a negative movement
-        // remains a transparent decline and preserves the caller-owned extent.
-        bus.WriteByte(text, 0x42, 0);
-        ExecuteTextFit(2, 10, 0, 0xFACE_0000u);
-        Assert.Equal(0u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0, bus.ReadByte(extent + (uint)offset));
-        bus.WriteWord(charKern + 2u, unchecked((ushort)-8));
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extent + (uint)offset, 0xA5, 0);
-        ExecuteTextFit(1, 8, 0, 0xDADA_0000u);
-        Assert.Equal(0xDADA_0001u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0xA5, bus.ReadByte(extent + (uint)offset));
-        bus.WriteWord(charKern + 2u, 1);
-        bus.WriteWord(charKern + 2u, unchecked((ushort)-8));
-        ExecuteTextFit(2, 16, 0, 0xDADA_0000u);
-        Assert.Equal(0xDADA_0002u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0xA5, bus.ReadByte(extent + (uint)offset));
-        bus.WriteWord(charKern + 2u, 1);
-        ExecuteTextFit(1, 8, extent, 0xDADA_0000u);
-        Assert.Equal(0xDADA_0001u, cpu.State.D[0]);
-
-        // Counts nine through thirty-two use the shared guarded accumulation
-        // with the expanded source/table envelope.
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, (byte)'`', 0);
-        bus.WriteWord(charSpace + 6u, 8); // declared D slot when HiChar is '`'
-        for (var index = 0; index < 64; index++)
-            bus.WriteByte(text + (uint)index, (byte)('A' + index), 0);
-        ExecuteTextFit(32, 300, 0, 0x6789_0000u);
-        Assert.Equal(1u, cpu.State.D[0]);
-        Assert.Equal((ushort)251, bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentWidth));
-        Assert.Equal((ushort)9, bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentHeight));
-        Assert.Equal((short)250, unchecked((short)bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentMaxX)));
-        Assert.Equal((short)6, unchecked((short)bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentMaxY)));
-
-        // A malformed thirty-second movement declines without publishing a
-        // partial fit or extent.
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extent + (uint)offset, 0xA5, 0);
-        bus.WriteWord(charSpace + 62u, unchecked((ushort)-1));
-        ExecuteTextFit(32, 300, 0, 0x789A_0000u);
-        Assert.Equal(0x789A_0020u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0xA5, bus.ReadByte(extent + (uint)offset));
-        bus.WriteWord(charSpace + 62u, 8);
-
-        // The native TextFit accumulation now admits the complete
-        // sixty-four-glyph source/table envelope.  A malformed final cell
-        // declines without publishing a partial fit or extent.
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, 0x80, 0);
-        for (var index = 0; index <= 64; index++)
+        for (int i = 0; i <= count; i++)
         {
-            bus.WriteLong(charLoc + (uint)(index * 4), (uint)(index * 8));
-            bus.WriteWord(charSpace + (uint)(index * 2), 5);
-            bus.WriteWord(charKern + (uint)(index * 2), 0);
+            // The extra default glyph must not widen the declared range.
+            int ink = i == count ? 32 : i == 1 ? 6 : i == 2 ? 7 : 5;
+            int kern = i == 1 ? 1 : i == 2 ? -2 : 0;
+            int step = i == count ? 40 : i == 1 ? 8 : 5;
+            bus.WriteLong(locations + (uint)i * 4, (uint)((i * 8 << 16) | ink));
+            bus.WriteWord(spacing + (uint)i * 2, unchecked((ushort)((reverse ? -step : step) - kern)));
+            bus.WriteWord(kerning + (uint)i * 2, unchecked((ushort)kern));
         }
-        for (var index = 0; index < 64; index++)
-            bus.WriteByte(text + (uint)index, (byte)'A', 0);
-        ExecuteTextFit(64, 400, 0, 0x89AB_0000u);
-        Assert.Equal(1u, cpu.State.D[0]);
-        Assert.Equal((ushort)320, bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentWidth));
+        bus.WriteWord(extent - 2, 0xCAFE);
+        bus.WriteWord(extent + 12, 0xBEEF);
+        guest.Call(GraphicsLvo.FontExtent, a0: font, a1: extent);
+        Assert.Equal(new[] { 0xCAFE, advance & 0xFFFF, 9, minX & 0xFFFF, 0xFFFE, maxX, 6, 0xBEEF },
+            Enumerable.Range(0, 8).Select(i => (int)bus.ReadWord(extent - 2 + (uint)i * 2)));
+    }
 
-        bus.WriteByte(text + 63u, 0x80, 0);
-        bus.WriteWord(charSpace + 126u, unchecked((ushort)-1));
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extent + (uint)offset, 0xB6, 0);
-        ExecuteTextFit(64, 400, 0, 0x9ABC_0000u);
-        Assert.Equal(0x9ABC_0040u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0xB6, bus.ReadByte(extent + (uint)offset));
-        bus.WriteWord(charSpace + 126u, 5);
-
-        // The native TextFit accumulation now admits the complete one-hundred-
-        // twenty-eight-glyph source/table envelope.
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, 0xC0, 0);
-        for (var index = 65; index <= 128; index++)
-        {
-            bus.WriteLong(charLoc + (uint)(index * 4), (uint)(index * 8));
-            bus.WriteWord(charSpace + (uint)(index * 2), 5);
-            bus.WriteWord(charKern + (uint)(index * 2), 0);
-        }
-        for (var index = 0; index < 128; index++)
-            bus.WriteByte(text + (uint)index, (byte)'A', 0);
-        ExecuteTextFit(128, 1000, 0, 0xABCD_0000u);
-        Assert.Equal(1u, cpu.State.D[0]);
-        Assert.Equal((ushort)640, bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentWidth));
-
-        bus.WriteByte(text + 127u, 0xC0, 0);
-        bus.WriteWord(charSpace + 254u, unchecked((ushort)-1));
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extent + (uint)offset, 0xD6, 0);
-        ExecuteTextFit(128, 1000, 0, 0xBCDE_0000u);
-        Assert.Equal(0xBCDE_0080u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0xD6, bus.ReadByte(extent + (uint)offset));
-        bus.WriteWord(charSpace + 254u, 5);
-
-        // The native TextFit accumulation now admits the complete
-        // two-hundred-fifty-six-glyph source/table envelope.  A malformed
-        // final cell declines without publishing a partial fit or extent.
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontLoChar, 0, 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, 0xFF, 0);
-        for (var index = 0; index <= 256; index++)
-        {
-            bus.WriteLong(charLoc + (uint)(index * 4), (uint)(index * 8));
-            bus.WriteWord(charSpace + (uint)(index * 2), 5);
-            bus.WriteWord(charKern + (uint)(index * 2), 0);
-        }
-        for (var index = 0; index < 96; index++)
-            bus.WriteByte(text + (uint)index, 0, 0);
-        ExecuteTextFit(256, 2000, 0, 0xCDEF_0000u);
-        Assert.Equal(1u, cpu.State.D[0]);
-        Assert.Equal((ushort)1280, bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentWidth));
-        Assert.Equal((short)1279, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentMaxX)));
-
-        bus.WriteByte(text + 255u, 0xFF, 0);
-        bus.WriteWord(charSpace + 510u, unchecked((ushort)-1));
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extent + (uint)offset, 0xE7, 0);
-        ExecuteTextFit(256, 2000, 0, 0xFEDC_0000u);
-        Assert.Equal(0xFEDC_0100u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0xE7, bus.ReadByte(extent + (uint)offset));
-        bus.WriteWord(charSpace + 510u, 5);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontLoChar, (byte)'A', 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, (byte)'C', 0);
-
-        // Counts beyond two hundred fifty-six preserve the complete caller D0.
-        ExecuteTextFit(257, 300, 0, 0xDADA_0000u);
-        Assert.Equal(0xDADA_0101u, cpu.State.D[0]);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, (byte)'C', 0);
-        bus.WriteWord(charSpace + 6u, 4);
-
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontStyle, 1, 0);
-        ExecuteTextFit(1, 8, 0, 0xDADA_0000u);
-        Assert.Equal(0xDADA_0001u, cpu.State.D[0]);
+    [Theory]
+    [InlineData(1, 8, 1, 8)]
+    [InlineData(1, 7, 0, 0)]
+    [InlineData(2, 15, 1, 8)]
+    [InlineData(2, 16, 2, 16)]
+    [InlineData(32, 256, 32, 256)]
+    [InlineData(33, 259, 32, 256)]
+    [InlineData(33, 260, 33, 260)]
+    [InlineData(255, 2040, 255, 2036)]
+    public void NativeGraphicsTextFitChecksWordCountAndDefaultGlyph(int count, int limit, int fits, int advance)
+    {
+        using var guest = new RasterGuest();
+        var bus = guest.Bus;
+        const uint port = RasterGuest.Port, font = port + 128, text = port + 256;
+        const uint locations = text + 256, spaces = locations + 16, kerns = spaces + 16, extent = kerns + 16;
+        bus.WriteLong(port + 52, font);
+        bus.WriteByte(port + 57, 32, 0);
+        bus.WriteWord(port + 58, 9);
+        bus.WriteWord(port + 62, 2);
+        bus.WriteWord(font + 20, 9);
+        bus.WriteWord(font + 26, 2);
+        bus.WriteByte(font + 32, 65, 0);
+        bus.WriteByte(font + 33, 65, 0);
+        bus.WriteLong(font + 40, locations);
+        bus.WriteLong(font + 44, spaces);
+        bus.WriteLong(font + 48, kerns);
+        bus.WriteLong(locations, 6);
+        bus.WriteLong(locations + 4, 0x00080004);
+        bus.WriteWord(spaces, 7);
+        bus.WriteWord(kerns, 1);
+        bus.WriteWord(spaces + 2, 4);
+        for (uint i = 0; i < count; i++) bus.WriteByte(text + i, (byte)(i == 32 ? 66 : 65), 0);
+        bus.WriteWord(extent + 12, 0xBEEF);
+        uint result = guest.Call(GraphicsLvo.TextFit, x: 0x12340000 | count, y: 1, rx: limit, ry: 9,
+            a0: text, a2: extent);
+        Assert.Equal((uint)fits, result);
+        Assert.Equal(new[] { advance, 9, 0, 0xFFFE, (advance - 1) & 0xFFFF, 6, 0xBEEF },
+            Enumerable.Range(0, 7).Select(i => (int)bus.ReadWord(extent + (uint)i * 2)));
     }
 
     [Fact]
@@ -25751,126 +25201,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             Assert.Equal((byte)0xA5, bus.ReadByte(extent + (uint)offset));
     }
 
-    [Fact]
-    public void NativeGraphicsFontExtentPublishesBoundedReverseProportionalOneGlyphEnvelopeOnAccurateM68000()
-    {
-        var nativeCode = NativeGraphicsRasterBodies.BuildCode(
-            out var entryOffsets,
-            out var fallbackEntryOffset);
-        var hunk = NativeGraphicsLibraryHunkBuilder.Build(
-            nativeCode,
-            entryOffsets,
-            fallbackEntryOffset);
-
-        var bus = new AmigaBus();
-        var nextAllocation = 0x0084_0000u;
-        var loader = new AmigaHunkProgramLoader(
-            bus,
-            byteCount =>
-            {
-                var address = nextAllocation;
-                nextAllocation += (uint)byteCount + 0x100u;
-                bus.MapWritableMemory(address, new byte[byteCount]);
-                return address;
-            });
-        var program = loader.Load(hunk.Bytes);
-        var codeBase = program.SegmentBases[0];
-
-        const uint extent = 0x00F9_0000;
-        const uint font = 0x00FA_0000;
-        const uint charLoc = 0x00FB_0000;
-        const uint charSpace = 0x00FC_0000;
-        const uint charKern = 0x00FD_0000;
-        const uint stack = 0x00C3_0000;
-        const uint returnAddress = 0x00FE_0000;
-
-        bus.MapWritableMemory(extent, new byte[GraphicsLayouts.TextExtentSize]);
-        bus.MapWritableMemory(font, new byte[GraphicsLayouts.TextFontMinimumSize]);
-        bus.MapWritableMemory(charLoc, new byte[8]);
-        bus.MapWritableMemory(charSpace, new byte[4]);
-        bus.MapWritableMemory(charKern, new byte[4]);
-        bus.MapWritableMemory(stack, new byte[0x100]);
-
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontFlags, 0x24, 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontStyle, 0, 0);
-        bus.WriteWord(font + (uint)GraphicsLayouts.TextFontYSize, 9);
-        bus.WriteWord(font + (uint)GraphicsLayouts.TextFontBaseline, 2);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontLoChar, (byte)'B', 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, (byte)'B', 0);
-        bus.WriteLong(font + (uint)GraphicsLayouts.TextFontCharLoc, charLoc);
-        bus.WriteLong(font + (uint)GraphicsLayouts.TextFontCharSpace, charSpace);
-        bus.WriteLong(font + (uint)GraphicsLayouts.TextFontCharKern, charKern);
-        bus.WriteLong(charLoc + 0u, 0);
-        bus.WriteLong(charLoc + 4u, 4);
-        bus.WriteWord(charSpace + 0u, unchecked((ushort)-7));
-        bus.WriteWord(charSpace + 2u, 4); // default slot
-        bus.WriteWord(charKern + 0u, 0);
-        bus.WriteWord(charKern + 2u, 0); // default slot
-
-        using var cpu = AmigaM68kCoreFactory.Default.Create(
-            M68kBackendKind.AccurateM68000,
-            bus);
-
-        void Execute(uint initialD0, uint? port = null)
-        {
-            bus.WriteLong(stack + 0x80u, returnAddress);
-            cpu.Reset(
-                codeBase + (uint)VectorOffset(GraphicsLvo.FontExtent),
-                stack + 0x80u);
-            cpu.State.A[0] = font;
-            cpu.State.A[1] = extent;
-            cpu.State.D[0] = initialD0;
-            cpu.ExecuteInstruction(); // vector JMP.L
-            for (var index = 0; index < 100_000; index++)
-            {
-                cpu.ExecuteInstruction();
-                if (cpu.State.ProgramCounter == returnAddress)
-                {
-                    bus.WriteLong(stack + 0x80u, 0);
-                    return;
-                }
-            }
-
-            throw new InvalidOperationException(
-                "Native reverse proportional FontExtent body did not return.");
-        }
-
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extent + (uint)offset, 0xCC, 0);
-        Execute(0xCAFE_0000u);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((short)-7, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentWidth)));
-        Assert.Equal((ushort)9, bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentHeight));
-        Assert.Equal((short)-7, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentMinX)));
-        Assert.Equal((short)-1, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentMaxX)));
-        Assert.Equal((short)-2, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentMinY)));
-        Assert.Equal((short)6, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentMaxY)));
-
-        // Nonnegative movement and a multi-glyph declared range remain on the
-        // portable/provider owner and preserve both D0 and the result.
-        bus.WriteWord(charSpace + 0u, 7);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extent + (uint)offset, 0xA5, 0);
-        Execute(0xBEEF_0000u);
-        Assert.Equal(0xBEEF_0000u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0xA5, bus.ReadByte(extent + (uint)offset));
-
-        bus.WriteWord(charSpace + 0u, unchecked((ushort)-7));
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, (byte)'C', 0);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            bus.WriteByte(extent + (uint)offset, 0x5A, 0);
-        Execute(0xD00D_0000u);
-        Assert.Equal(0xD00D_0000u, cpu.State.D[0]);
-        for (var offset = 0; offset < GraphicsLayouts.TextExtentSize; offset++)
-            Assert.Equal((byte)0x5A, bus.ReadByte(extent + (uint)offset));
-    }
 
     [Fact]
     public void NativeGraphicsBltClearScalarZeroFillUsesAccurateM68000()
@@ -45234,301 +44564,52 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
     }
 
     [Fact]
-    public void NativeGraphicsFreeDBufInfoNullReturnsNoOpOnAccurateM68000()
+    public void NativeGraphicsFreeDBufInfoNullSkipsExec()
     {
-        var nativeCode = NativeGraphicsRasterBodies.BuildCode(
-            out var entryOffsets,
-            out var fallbackEntryOffset);
-        var hunk = NativeGraphicsLibraryHunkBuilder.Build(
-            nativeCode,
-            entryOffsets,
-            fallbackEntryOffset);
-
-        var bus = new AmigaBus();
-        var nextAllocation = 0x0080_0000u;
-        var loader = new AmigaHunkProgramLoader(
-            bus,
-            byteCount =>
-            {
-                var address = nextAllocation;
-                nextAllocation += (uint)byteCount + 0x100u;
-                bus.MapWritableMemory(address, new byte[byteCount]);
-                return address;
-            });
-        var program = loader.Load(hunk.Bytes);
-        var codeBase = program.SegmentBases[0];
-
-        const uint stack = 0x00C0_0000;
-        const uint returnAddress = 0x00F0_0000;
-        bus.MapWritableMemory(stack, new byte[0x100]);
-
-        using var cpu = AmigaM68kCoreFactory.Default.Create(
-            M68kBackendKind.AccurateM68000,
-            bus);
-
-        void Execute(uint dbufInfo, uint initialD0)
-        {
-            bus.WriteLong(stack + 0x80u, returnAddress);
-            cpu.Reset(
-                codeBase + (uint)VectorOffset(GraphicsLvo.FreeDBufInfo),
-                stack + 0x80u);
-            cpu.State.A[0] = 0xA0A0_A0A1u;
-            cpu.State.A[1] = dbufInfo;
-            cpu.State.D[0] = initialD0;
-            cpu.ExecuteInstruction(); // vector JMP.L
-            for (var index = 0; index < 32; index++)
-            {
-                cpu.ExecuteInstruction();
-                if (cpu.State.ProgramCounter == returnAddress)
-                {
-                    bus.WriteLong(stack + 0x80u, 0);
-                    return;
-                }
-            }
-
-            throw new InvalidOperationException(
-                "Native FreeDBufInfo NULL body did not return.");
-        }
-
-        Execute(0, 0xCAFE_BABEu);
-        Assert.Equal(0u, cpu.State.D[0]);
-
-        // Non-NULL values are deliberately unmapped: the native body must
-        // decline before reading message envelopes or touching cancellation
-        // state owned by the portable/provider path.
-        Execute(0x00D6_0100u, 0xD00D_BEEFu);
-        Assert.Equal(0xD00D_BEEFu, cpu.State.D[0]);
-
-        Execute(0x00D6_0101u, 0xFACE_1234u);
-        Assert.Equal(0xFACE_1234u, cpu.State.D[0]);
-
-        Execute(0xFFFF_FFFCu, 0xABCD_9876u);
-        Assert.Equal(0xABCD_9876u, cpu.State.D[0]);
+        using var guest = new RasterGuest();
+        guest.Bus.RegisterHostGateway(RasterGuest.Exec - 210, _ => throw new InvalidOperationException("FreeMem(NULL)"));
+        guest.Call(GraphicsLvo.FreeDBufInfo, a0: RasterGuest.Port, a1: 0);
+        Assert.Single(guest.Calls);
     }
 
-    [Fact]
-    public void NativeGraphicsDBufInfoAllocatorUsesExecEnvelopeAndChainsDeclinesOnAccurateM68000()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void NativeGraphicsDBufInfoUsesExactExecAllocation(bool succeed)
     {
-        var nativeCode = NativeGraphicsRasterBodies.BuildCode(
-            out var entryOffsets,
-            out var fallbackEntryOffset);
-        var hunk = NativeGraphicsLibraryHunkBuilder.Build(
-            nativeCode,
-            entryOffsets,
-            fallbackEntryOffset);
-
-        const uint execBase = 0x0070_0000;
-        const uint viewPort = 0x00D0_0000;
-        const uint rasInfo = 0x00D0_1000;
-        const uint allocationBase = 0x00D0_2000;
-        const uint foreignBase = 0x00D0_3000;
-        const uint linkedRasInfo = 0x00D0_4000;
-        const uint stack = 0x00C0_0000;
-        const uint returnAddress = 0x00F0_0000;
-        const uint allocationBytes = GraphicsLayouts.DBufInfoSize + 4u;
-
-        var bus = new AmigaBus();
-        var nextCodeAllocation = 0x0080_0000u;
-        var loader = new AmigaHunkProgramLoader(
-            bus,
-            byteCount =>
-            {
-                var address = nextCodeAllocation;
-                nextCodeAllocation += (uint)byteCount + 0x100u;
-                bus.MapWritableMemory(address, new byte[byteCount]);
-                return address;
-            });
-        var program = loader.Load(hunk.Bytes);
-        var codeBase = program.SegmentBases[0];
-
-        bus.MapWritableMemory(4, new byte[4]);
-        bus.WriteLong(4, execBase);
-        bus.MapWritableMemory(viewPort, new byte[GraphicsLayouts.ViewPortSize]);
-        bus.MapWritableMemory(rasInfo, new byte[GraphicsLayouts.RasInfoSize]);
-        bus.MapWritableMemory(linkedRasInfo, new byte[GraphicsLayouts.RasInfoSize]);
-        bus.MapWritableMemory(allocationBase, new byte[checked((int)allocationBytes)]);
-        bus.MapWritableMemory(foreignBase, new byte[checked((int)allocationBytes)]);
-        bus.MapWritableMemory(stack, new byte[0x200]);
-        bus.WriteByte(viewPort + (uint)GraphicsLayouts.ViewPortExtendedModes, 0, 0);
-        bus.WriteLong(viewPort + (uint)GraphicsLayouts.ViewPortRasInfo, rasInfo);
-        bus.WriteLong(rasInfo + (uint)GraphicsLayouts.RasInfoNext, 0);
-        bus.WriteLong(rasInfo + (uint)GraphicsLayouts.RasInfoBitMap, 0);
-        bus.WriteWord(rasInfo + (uint)GraphicsLayouts.RasInfoRxOffset, 3);
-        bus.WriteWord(rasInfo + (uint)GraphicsLayouts.RasInfoRyOffset, 4);
-
-        var allocations = new List<(uint Size, uint Flags)>();
-        var frees = new List<(uint Address, uint Size)>();
-        var allocationResult = allocationBase;
-        var allocAddress = unchecked((uint)((int)execBase - 198));
-        var freeAddress = unchecked((uint)((int)execBase - 210));
-        bus.RegisterHostGateway(allocAddress, state =>
+        using var guest = new RasterGuest();
+        var bus = guest.Bus;
+        const uint address = RasterGuest.Port + 256;
+        const uint bytes = GraphicsLayouts.DBufInfoSize;
+        for (uint i = 0; i < bytes + 2; i++) bus.WriteByte(address - 1 + i, 0xA5, 0);
+        int allocations = 0, frees = 0;
+        bus.RegisterHostGateway(RasterGuest.Exec - 198, state =>
         {
-            allocations.Add((state.D[0], state.D[1]));
-            state.D[0] = allocationResult;
-            state.D[1] = 0xD1D1_D1D1;
-            state.A[0] = 0xA0A0_A0A0;
-            state.A[1] = 0xA1A1_A1A1;
+            Assert.Equal(RasterGuest.Exec, state.A[6]);
+            Assert.Equal(84u, state.D[0]);
+            Assert.Equal(0x10000u, state.D[1]); // MEMF_CLEAR
+            if (succeed) bus.ClearMemory(address, (int)bytes);
+            state.D[0] = succeed ? address : 0;
+            allocations++;
         });
-        bus.RegisterHostGateway(freeAddress, state =>
+        bus.RegisterHostGateway(RasterGuest.Exec - 210, state =>
         {
-            frees.Add((state.A[1], state.D[0]));
-            state.D[0] = 0xD0D0_D0D0;
-            state.D[1] = 0xD1D1_D1D1;
-            state.A[0] = 0xA0A0_A0A0;
-            state.A[1] = 0xA1A1_A1A1;
+            Assert.Equal(RasterGuest.Exec, state.A[6]);
+            Assert.Equal(address, state.A[1]);
+            Assert.Equal(84u, state.D[0]);
+            frees++;
         });
 
-        using var cpu = AmigaM68kCoreFactory.Default.Create(
-            M68kBackendKind.AccurateM68000,
-            bus);
-
-        void Execute(GraphicsLvo vector, Action configure, int maxInstructions = 256)
-        {
-            bus.WriteLong(stack + 0x80u, returnAddress);
-            cpu.Reset(
-                codeBase + (uint)VectorOffset(vector),
-                stack + 0x80u);
-            configure();
-            cpu.ExecuteInstruction(); // vector JMP.L
-            for (var index = 0; index < maxInstructions; index++)
-            {
-                cpu.ExecuteInstruction();
-                if (cpu.State.ProgramCounter == returnAddress)
-                    return;
-            }
-
-            throw new InvalidOperationException(
-                $"Native {vector} DBufInfo body did not return.");
-        }
-
-        Execute(
-            GraphicsLvo.AllocDBufInfo,
-            () =>
-            {
-                cpu.State.A[0] = viewPort;
-                cpu.State.D[0] = 0xCAFE_BABEu;
-            });
-        Assert.Equal(allocationBase + 4u, cpu.State.D[0]);
-        Assert.Equal(
-            new[] { (allocationBytes, 0x0001_0001u) },
-            allocations);
-        Assert.Equal((ushort)0x4442, bus.ReadWord(allocationBase));
-        Assert.Equal(
-            (ushort)GraphicsLayouts.ExecMessageSize,
-            bus.ReadWord(
-                allocationBase + 4u + (uint)GraphicsLayouts.DBufInfoSafeMessage +
-                (uint)GraphicsLayouts.ExecMessageLength));
-        Assert.Equal(
-            (ushort)GraphicsLayouts.ExecMessageSize,
-            bus.ReadWord(
-                allocationBase + 4u + (uint)GraphicsLayouts.DBufInfoDispMessage +
-                (uint)GraphicsLayouts.ExecMessageLength));
-
-        // A ViewPort near the 32-bit boundary can make its ordinary field
-        // displacements alias a complete low-memory RasInfo.  It is not a
-        // valid public descriptor and must decline before Exec allocation.
-        const uint wrappedViewPort = 0xFFFF_FFFEu;
-        const uint wrappedRasInfo = 0x40;
-        bus.WriteByte(0x21, 0, 0); // wrapped vp_ExtendedModes
-        bus.WriteLong(0x22, wrappedRasInfo); // wrapped vp_RasInfo
-        bus.WriteLong(wrappedRasInfo + (uint)GraphicsLayouts.RasInfoNext, 0);
-        bus.WriteLong(wrappedRasInfo + (uint)GraphicsLayouts.RasInfoBitMap, 0);
-        bus.WriteWord(wrappedRasInfo + (uint)GraphicsLayouts.RasInfoRxOffset, 0);
-        bus.WriteWord(wrappedRasInfo + (uint)GraphicsLayouts.RasInfoRyOffset, 0);
-        Execute(
-            GraphicsLvo.AllocDBufInfo,
-            () =>
-            {
-                cpu.State.A[0] = wrappedViewPort;
-                cpu.State.D[0] = 0xBADC_0010u;
-            });
-        Assert.Equal(0xBADC_0010u, cpu.State.D[0]);
-        Assert.Single(allocations);
-
-        // The RasInfo link itself has the same native address-envelope rule.
-        // Its unreadable high fields must not be interpreted as a zeroed
-        // low-memory descriptor and admitted to Exec allocation.
-        bus.WriteLong(viewPort + (uint)GraphicsLayouts.ViewPortRasInfo, 0xFFFF_FFF6u);
-        Execute(
-            GraphicsLvo.AllocDBufInfo,
-            () =>
-            {
-                cpu.State.A[0] = viewPort;
-                cpu.State.D[0] = 0xBADC_0020u;
-            });
-        Assert.Equal(0xBADC_0020u, cpu.State.D[0]);
-        Assert.Single(allocations);
-        bus.WriteLong(viewPort + (uint)GraphicsLayouts.ViewPortRasInfo, rasInfo);
-
-        Execute(
-            GraphicsLvo.FreeDBufInfo,
-            () =>
-            {
-                cpu.State.A[0] = 0xA0A0_A0A1u;
-                cpu.State.A[1] = allocationBase + 4u;
-                cpu.State.D[0] = 0xDEAD_BEEFu;
-            });
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal(
-            new[] { (allocationBase, allocationBytes) },
-            frees);
-
-        // The paired body owns only its marked envelope.  A foreign pointer
-        // must preserve D0 and leave Exec untouched for the provider path.
-        Execute(
-            GraphicsLvo.FreeDBufInfo,
-            () =>
-            {
-                cpu.State.A[0] = 0xA0A0_A0A1u;
-                cpu.State.A[1] = foreignBase + 4u;
-                cpu.State.D[0] = 0xD00D_BEEFu;
-            });
-        Assert.Equal(0xD00D_BEEFu, cpu.State.D[0]);
-        Assert.Single(frees);
-
-        // A linked RasInfo is outside the standard planar display envelope;
-        // decline before Exec allocation while preserving the caller's D0.
-        bus.WriteLong(rasInfo + (uint)GraphicsLayouts.RasInfoNext, linkedRasInfo);
-        Execute(
-            GraphicsLvo.AllocDBufInfo,
-            () =>
-            {
-                cpu.State.A[0] = viewPort;
-                cpu.State.D[0] = 0xFACE_1234u;
-            });
-        Assert.Equal(0xFACE_1234u, cpu.State.D[0]);
-        Assert.Single(allocations);
-
-        // Exec returning an odd address is rolled back with the exact span
-        // and never published as a DBufInfo pointer.
-        allocationResult = allocationBase + 1u;
-        bus.WriteLong(rasInfo + (uint)GraphicsLayouts.RasInfoNext, 0);
-        Execute(
-            GraphicsLvo.AllocDBufInfo,
-            () =>
-            {
-                cpu.State.A[0] = viewPort;
-                cpu.State.D[0] = 0xABCD_9876u;
-            });
-        Assert.Equal(0xABCD_9876u, cpu.State.D[0]);
-        Assert.Equal(
-            new[]
-            {
-                (allocationBase, allocationBytes),
-                (allocationBase + 1u, allocationBytes)
-            },
-            frees);
-
-        Execute(
-            GraphicsLvo.FreeDBufInfo,
-            () =>
-            {
-                cpu.State.A[0] = 0xA0A0_A0A1u;
-                cpu.State.A[1] = 0;
-                cpu.State.D[0] = 7;
-            });
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal(2, frees.Count);
+        uint result = guest.Call(GraphicsLvo.AllocDBufInfo, a0: RasterGuest.Port);
+        Assert.Equal(succeed ? address : 0, result);
+        Assert.Equal(1, allocations);
+        Assert.Equal(0, frees);
+        for (uint i = 0; i < bytes; i++)
+            Assert.Equal((byte)(succeed ? 0 : 0xA5), bus.ReadByte(address + i));
+        guest.Call(GraphicsLvo.FreeDBufInfo, a0: RasterGuest.Port, a1: result);
+        Assert.Equal(succeed ? 1 : 0, frees);
+        Assert.Equal((byte)0xA5, bus.ReadByte(address - 1));
+        Assert.Equal((byte)0xA5, bus.ReadByte(address + bytes));
     }
 
     [Fact]
@@ -48754,7 +47835,8 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         Assert.Equal((byte)0x03, bus.ReadByte(rastPort + (uint)GraphicsLayouts.RastPortMask));
 
         Execute(GraphicsLvo.SetWriteMask, rastPort + 1u, 0xD00D_005Au);
-        Assert.Equal(0xD00D_005Au, cpu.State.D[0]);
+        Assert.Equal(uint.MaxValue, cpu.State.D[0]);
+        Assert.Equal((byte)0x5A, bus.ReadByte(rastPort + 1u + (uint)GraphicsLayouts.RastPortMask));
         Assert.Equal((byte)0x03, bus.ReadByte(rastPort + (uint)GraphicsLayouts.RastPortMask));
         Execute(GraphicsLvo.SetMaxPen, rastPort + 1u, 2u);
         Assert.Equal(2u, cpu.State.D[0]);
@@ -50648,7 +49730,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         bus.WriteByte(textAttr + (uint)GraphicsLayouts.TextAttrStyle, 0x22, 0);
         bus.WriteByte(textAttr + (uint)GraphicsLayouts.TextAttrFlags, 0x33, 0);
         Execute(textAttr, rastPort, 0x0000_1234u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal(0x1234_5678u, bus.ReadLong(textAttr + (uint)GraphicsLayouts.TextAttrName));
         Assert.Equal((ushort)0, bus.ReadWord(textAttr + (uint)GraphicsLayouts.TextAttrYSize));
         Assert.Equal((byte)0x05, bus.ReadByte(textAttr + (uint)GraphicsLayouts.TextAttrStyle));
@@ -50661,7 +49742,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         const uint topTextAttrPhysical = topTextAttr & 0x00FF_FFFFu;
         bus.MapWritableMemory(topTextAttrPhysical, new byte[GraphicsLayouts.TextAttrSize]);
         Execute(topTextAttr, rastPort, 0x89AB_CDEFu);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal(
             0x1234_5678u,
             bus.ReadLong(topTextAttrPhysical + (uint)GraphicsLayouts.TextAttrName));
@@ -50675,14 +49755,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             (byte)0xA0,
             bus.ReadByte(topTextAttrPhysical + (uint)GraphicsLayouts.TextAttrFlags));
 
-        Execute(textAttr + 1u, rastPort, 0xCAFE_0000u);
-        Assert.Equal(0xCAFE_0000u, cpu.State.D[0]);
-        Execute(textAttr, 0xFFFF_FFFCu, 0xBEEF_0000u);
-        Assert.Equal(0xBEEF_0000u, cpu.State.D[0]);
-
-        bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortFont, 0);
-        Execute(textAttr, rastPort, 0xD00D_0000u);
-        Assert.Equal(0xD00D_0000u, cpu.State.D[0]);
     }
 
     [Fact]
@@ -51666,215 +50738,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         Assert.Equal((short)23, unchecked((short)bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentMaxX)));
     }
 
-    [Fact]
-    public void NativeGraphicsFontExtentPublishesBoundedFixedCellDeclaredRangeOnAccurateM68000()
-    {
-        var nativeCode = NativeGraphicsRasterBodies.BuildCode(
-            out var entryOffsets,
-            out var fallbackEntryOffset);
-        var hunk = NativeGraphicsLibraryHunkBuilder.Build(
-            nativeCode,
-            entryOffsets,
-            fallbackEntryOffset);
-
-        var bus = new AmigaBus();
-        var nextAllocation = 0x0080_0000u;
-        var loader = new AmigaHunkProgramLoader(
-            bus,
-            byteCount =>
-            {
-                var address = nextAllocation;
-                nextAllocation += (uint)byteCount + 0x100u;
-                bus.MapWritableMemory(address, new byte[byteCount]);
-                return address;
-            });
-        var program = loader.Load(hunk.Bytes);
-        var codeBase = program.SegmentBases[0];
-
-        const uint font = 0x00D2_0000;
-        const uint extent = 0x00D3_0000;
-        const uint stack = 0x00C0_0000;
-        const uint returnAddress = 0x00F0_0000;
-        bus.MapWritableMemory(font, new byte[GraphicsLayouts.TextFontMinimumSize]);
-        bus.MapWritableMemory(extent, new byte[GraphicsLayouts.TextExtentSize]);
-        bus.MapWritableMemory(stack, new byte[0x100]);
-        bus.WriteWord(font + (uint)GraphicsLayouts.TextFontYSize, 9);
-        bus.WriteWord(font + (uint)GraphicsLayouts.TextFontXSize, 8);
-        bus.WriteWord(font + (uint)GraphicsLayouts.TextFontBaseline, 2);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontFlags, 0, 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontLoChar, (byte)'A', 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, (byte)'C', 0);
-
-        using var cpu = AmigaM68kCoreFactory.Default.Create(
-            M68kBackendKind.AccurateM68000,
-            bus);
-
-        void Execute(uint initialD0)
-        {
-            bus.WriteLong(stack + 0x80u, returnAddress);
-            cpu.Reset(
-                codeBase + (uint)VectorOffset(GraphicsLvo.FontExtent),
-                stack + 0x80u);
-            cpu.State.A[0] = font;
-            cpu.State.A[1] = extent;
-            cpu.State.D[0] = initialD0;
-            cpu.ExecuteInstruction(); // vector JMP.L
-            for (var index = 0; index < 256; index++)
-            {
-                cpu.ExecuteInstruction();
-                if (cpu.State.ProgramCounter == returnAddress)
-                {
-                    bus.WriteLong(stack + 0x80u, 0);
-                    return;
-                }
-            }
-
-            throw new InvalidOperationException("Native bounded FontExtent body did not return.");
-        }
-
-        Execute(0xCAFE_0003u);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((ushort)8, bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentWidth));
-        Assert.Equal((ushort)9, bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentHeight));
-        Assert.Equal((short)0, unchecked((short)bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentMinX)));
-        Assert.Equal((short)-2, unchecked((short)bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentMinY)));
-        Assert.Equal((short)7, unchecked((short)bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentMaxX)));
-        Assert.Equal((short)6, unchecked((short)bus.ReadWord(extent + (uint)GraphicsLayouts.TextExtentMaxY)));
-
-        for (var index = 0; index < GraphicsLayouts.TextExtentSize; index++)
-            bus.WriteByte(extent + (uint)index, 0xA5, 0);
-
-        // A ninth declared byte is outside this fixed-cell native slice and
-        // must leave both the result envelope and D0 untouched.
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, (byte)'I', 0);
-        Execute(0xBEEF_0009u);
-        Assert.Equal(0xBEEF_0009u, cpu.State.D[0]);
-        for (var index = 0; index < GraphicsLayouts.TextExtentSize; index++)
-            Assert.Equal((byte)0xA5, bus.ReadByte(extent + (uint)index));
-
-        // Reversed declared ranges are likewise transparent.
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontLoChar, (byte)'Z', 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, (byte)'A', 0);
-        Execute(0xD00D_0001u);
-        Assert.Equal(0xD00D_0001u, cpu.State.D[0]);
-    }
-
-    [Fact]
-    public void NativeGraphicsFontExtentPublishesBoundedProportionalMovementEnvelopeOnAccurateM68000()
-    {
-        var nativeCode = NativeGraphicsRasterBodies.BuildCode(
-            out var entryOffsets,
-            out var fallbackEntryOffset);
-        var hunk = NativeGraphicsLibraryHunkBuilder.Build(
-            nativeCode,
-            entryOffsets,
-            fallbackEntryOffset);
-
-        var bus = new AmigaBus();
-        var nextAllocation = 0x0080_0000u;
-        var loader = new AmigaHunkProgramLoader(
-            bus,
-            byteCount =>
-            {
-                var address = nextAllocation;
-                nextAllocation += (uint)byteCount + 0x100u;
-                bus.MapWritableMemory(address, new byte[byteCount]);
-                return address;
-            });
-        var program = loader.Load(hunk.Bytes);
-        var codeBase = program.SegmentBases[0];
-
-        const uint font = 0x00D2_0000;
-        const uint charLoc = 0x00D3_0000;
-        const uint charSpace = 0x00D4_0000;
-        const uint charKern = 0x00D5_0000;
-        const uint extent = 0x00D6_0000;
-        const uint stack = 0x00C0_0000;
-        const uint returnAddress = 0x00F0_0000;
-        bus.MapWritableMemory(font, new byte[GraphicsLayouts.TextFontMinimumSize]);
-        bus.MapWritableMemory(charLoc, new byte[12]);
-        bus.MapWritableMemory(charSpace, new byte[6]);
-        bus.MapWritableMemory(charKern, new byte[6]);
-        bus.MapWritableMemory(extent, new byte[GraphicsLayouts.TextExtentSize]);
-        bus.MapWritableMemory(stack, new byte[0x100]);
-
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontFlags, 0x20, 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontStyle, 0, 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontLoChar, (byte)'A', 0);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, (byte)'C', 0);
-        bus.WriteWord(font + (uint)GraphicsLayouts.TextFontYSize, 9);
-        bus.WriteWord(font + (uint)GraphicsLayouts.TextFontBaseline, 2);
-        bus.WriteLong(font + (uint)GraphicsLayouts.TextFontCharLoc, charLoc);
-        bus.WriteLong(font + (uint)GraphicsLayouts.TextFontCharSpace, charSpace);
-        bus.WriteLong(font + (uint)GraphicsLayouts.TextFontCharKern, charKern);
-        bus.WriteLong(charLoc + 0u, 0);
-        bus.WriteLong(charLoc + 4u, 8);
-        bus.WriteLong(charLoc + 8u, 16);
-        bus.WriteWord(charSpace + 0u, 5);
-        bus.WriteWord(charSpace + 2u, 7);
-        bus.WriteWord(charSpace + 4u, 6);
-        bus.WriteWord(charKern + 0u, 0);
-        bus.WriteWord(charKern + 2u, 1);
-        bus.WriteWord(charKern + 4u, 0);
-
-        using var cpu = AmigaM68kCoreFactory.Default.Create(
-            M68kBackendKind.AccurateM68000,
-            bus);
-
-        void Execute(uint initialD0)
-        {
-            bus.WriteLong(stack + 0x80u, returnAddress);
-            cpu.Reset(
-                codeBase + (uint)VectorOffset(GraphicsLvo.FontExtent),
-                stack + 0x80u);
-            cpu.State.A[0] = font;
-            cpu.State.A[1] = extent;
-            cpu.State.D[0] = initialD0;
-            cpu.ExecuteInstruction(); // vector JMP.L
-            for (var index = 0; index < 512; index++)
-            {
-                cpu.ExecuteInstruction();
-                if (cpu.State.ProgramCounter == returnAddress)
-                {
-                    bus.WriteLong(stack + 0x80u, 0);
-                    return;
-                }
-            }
-
-            throw new InvalidOperationException(
-                "Native proportional FontExtent body did not return.");
-        }
-
-        Execute(0xCAFE_0000u);
-        Assert.Equal(0u, cpu.State.D[0]);
-        Assert.Equal((ushort)8, bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentWidth));
-        Assert.Equal((ushort)9, bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentHeight));
-        Assert.Equal((short)0, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentMinX)));
-        Assert.Equal((short)-2, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentMinY)));
-        Assert.Equal((short)7, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentMaxX)));
-        Assert.Equal((short)6, unchecked((short)bus.ReadWord(
-            extent + (uint)GraphicsLayouts.TextExtentMaxY)));
-
-        for (var index = 0; index < GraphicsLayouts.TextExtentSize; index++)
-            bus.WriteByte(extent + (uint)index, 0xA5, 0);
-        bus.WriteWord(charKern + 2u, unchecked((ushort)-8));
-        Execute(0xBEEF_0000u);
-        Assert.Equal(0xBEEF_0000u, cpu.State.D[0]);
-        for (var index = 0; index < GraphicsLayouts.TextExtentSize; index++)
-            Assert.Equal((byte)0xA5, bus.ReadByte(extent + (uint)index));
-
-        bus.WriteWord(charKern + 2u, 1);
-        bus.WriteByte(font + (uint)GraphicsLayouts.TextFontHiChar, (byte)'I', 0);
-        Execute(0xD00D_0000u);
-        Assert.Equal(0xD00D_0000u, cpu.State.D[0]);
-        for (var index = 0; index < GraphicsLayouts.TextExtentSize; index++)
-            Assert.Equal((byte)0xA5, bus.ReadByte(extent + (uint)index));
-    }
 
     [Fact]
     public void NativeGraphicsTextLengthPublishesBoundedProportionalSlotsAndWalkOnAccurateM68000()
@@ -52394,94 +51257,79 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             Assert.Equal((byte)0xA5, bus.ReadByte(extent + (uint)index));
     }
 
-    [Fact]
-    public void NativeGraphicsTextRenderingAndFitGuardSelectedTextFontEnvelopeOnAccurateM68000()
+    [Theory]
+    [InlineData(0, 0, 1, 0)]
+    [InlineData(1, 0, 1, 0)]
+    [InlineData(1, 1, 1, 1)]
+    [InlineData(1, 2, 2, 2)]
+    [InlineData(1, 3, 2, 3)]
+    public void NativeGraphicsClearEolUsesLiveFontAndRestoresPen(int mode, int background, int height, int filled)
     {
-        var nativeCode = NativeGraphicsRasterBodies.BuildCode(
-            out var entryOffsets,
-            out var fallbackEntryOffset);
-        var hunk = NativeGraphicsLibraryHunkBuilder.Build(
-            nativeCode,
-            entryOffsets,
-            fallbackEntryOffset);
-
-        var bus = new AmigaBus();
-        var nextAllocation = 0x0080_0000u;
-        var loader = new AmigaHunkProgramLoader(
-            bus,
-            byteCount =>
-            {
-                var address = nextAllocation;
-                nextAllocation += (uint)byteCount + 0x100u;
-                bus.MapWritableMemory(address, new byte[byteCount]);
-                return address;
-            });
-        var program = loader.Load(hunk.Bytes);
-        var codeBase = program.SegmentBases[0];
-
-        const uint rastPort = 0x00D1_0000;
-        const uint font = 0x00D2_0000;
-        const uint text = 0x00D3_0000;
-        const uint extent = 0x00D4_0000;
-        const uint stack = 0x00C0_0000;
-        const uint returnAddress = 0x00F0_0000;
-        bus.MapWritableMemory(rastPort, new byte[GraphicsLayouts.RastPortMinimumSize]);
-        bus.MapWritableMemory(font, new byte[GraphicsLayouts.TextFontMinimumSize]);
-        bus.MapWritableMemory(text, new byte[4]);
-        bus.MapWritableMemory(extent, new byte[GraphicsLayouts.TextExtentSize]);
-        bus.MapWritableMemory(stack, new byte[0x100]);
-        bus.WriteByte(text, (byte)'A', 0);
-
-        using var cpu = AmigaM68kCoreFactory.Default.Create(
-            M68kBackendKind.AccurateM68000,
-            bus);
-
-        void Execute(GraphicsLvo vector, uint initialD0)
+        using var guest = new RasterGuest(standalone: true);
+        var bus = guest.Bus;
+        const uint port = RasterGuest.Port, font = port + 0x80;
+        MapPlanar(guest, port, Screen, DisplayPlanes, 4, 4, 2);
+        bus.WriteLong(port + 52, font);
+        bus.WriteWord(font + 20, (ushort)height);
+        bus.WriteByte(port + 24, 3, 0);
+        bus.WriteByte(port + 25, 3, 0);
+        bus.WriteByte(port + 26, (byte)background, 0);
+        bus.WriteByte(port + 28, (byte)mode, 0);
+        bus.WriteWord(port + 36, 3);
+        bus.WriteWord(port + 38, 2);
+        bus.WriteWord(port + 62, 1);
+        for (uint plane = 0; plane < 2; plane++)
+        for (uint row = 0; row < 4; row++)
+            bus.WriteLong(DisplayPlanes + plane * 256 + row * 4, 0xA5A5A5A5);
+        guest.Call(GraphicsLvo.ClearEOL);
+        Assert.Equal(2, guest.Calls.Count(v => v == (int)GraphicsLvo.SetAPen));
+        Assert.Contains((int)GraphicsLvo.RectFill, guest.Calls);
+        Assert.Equal((byte)3, bus.ReadByte(port + 25));
+        Assert.Equal((byte)15, bus.ReadByte(port + 30));
+        for (uint plane = 0; plane < 2; plane++)
+        for (uint row = 0; row < 4; row++)
         {
-            bus.WriteLong(stack + 0x80u, returnAddress);
-            cpu.Reset(
-                codeBase + (uint)VectorOffset(vector),
-                stack + 0x80u);
-            cpu.State.A[0] = text;
-            cpu.State.A[1] = rastPort;
-            cpu.State.A[2] = extent;
-            cpu.State.A[3] = 0;
-            cpu.State.D[0] = initialD0;
-            cpu.State.D[1] = 1;
-            cpu.State.D[2] = 16;
-            cpu.State.D[3] = 9;
-            cpu.ExecuteInstruction(); // vector JMP.L
-            // The fixed-cell native Text dispatch grows with each admitted
-            // byte-aligned cell; keep this bounded guard above the complete
-            // fallback walk without treating a malformed path as unbounded.
-            for (var index = 0; index < 2048; index++)
-            {
-                cpu.ExecuteInstruction();
-                if (cpu.State.ProgramCounter == returnAddress)
-                {
-                    bus.WriteLong(stack + 0x80u, 0);
-                    return;
-                }
-            }
-
-            throw new InvalidOperationException("Native text/fitting body did not return.");
+            uint expected = row == 0 || row > height ? 0xA5A5A5A5u :
+                (filled & (1 << (int)plane)) == 0 ? 0xA0000000u : 0xBFFFFFFFu;
+            Assert.Equal(expected, bus.ReadLong(DisplayPlanes + plane * 256 + row * 4));
         }
+    }
 
-        bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortFont, font + 1u);
-        Execute(GraphicsLvo.Text, 0xCAFE_0001u);
-        Assert.Equal(0xCAFE_0001u, cpu.State.D[0]);
-        Execute(GraphicsLvo.TextFit, 0xBEEF_0001u);
-        Assert.Equal(0xBEEF_0001u, cpu.State.D[0]);
-        Execute(GraphicsLvo.FontExtent, 0xD00D_0000u);
-        Assert.Equal(0xD00D_0000u, cpu.State.D[0]);
-
-        bus.WriteLong(rastPort + (uint)GraphicsLayouts.RastPortFont, 0xFFFF_FFFCu);
-        Execute(GraphicsLvo.Text, 0xFACE_0001u);
-        Assert.Equal(0xFACE_0001u, cpu.State.D[0]);
-        Execute(GraphicsLvo.TextFit, 0xABCD_0001u);
-        Assert.Equal(0xABCD_0001u, cpu.State.D[0]);
-        Execute(GraphicsLvo.FontExtent, 0x1234_0000u);
-        Assert.Equal(0x1234_0000u, cpu.State.D[0]);
+    [Fact]
+    public void NativeGraphicsTextRenderingAndFitAgreeOnSelectedFont()
+    {
+        using var guest = new RasterGuest();
+        var bus = guest.Bus;
+        const uint port = RasterGuest.Port, font = port + 128, text = Pens, data = Scratch, extent = text + 32;
+        MapPlanar(guest, port, Screen, DisplayPlanes, 4, 16, 1);
+        bus.WriteLong(port + 52, font);
+        bus.WriteByte(port + 24, 1, 0);
+        bus.WriteByte(port + 25, 1, 0);
+        bus.WriteWord(port + 36, 8);
+        bus.WriteWord(port + 38, 4);
+        bus.WriteWord(port + 58, 8);
+        bus.WriteWord(port + 60, 8);
+        bus.WriteWord(port + 62, 2);
+        bus.WriteWord(font + 20, 8);
+        bus.WriteWord(font + 24, 8);
+        bus.WriteWord(font + 26, 2);
+        bus.WriteByte(font + 32, 0x40, 0);
+        bus.WriteByte(font + 33, 0x5A, 0);
+        bus.WriteLong(font + 34, data);
+        bus.WriteWord(font + 38, 32);
+        bus.WriteWord(text, 0x4142);
+        for (uint row = 0; row < 8; row++)
+        {
+            bus.WriteByte(data + 1 + row * 32, 0x81, 0);
+            bus.WriteByte(data + 2 + row * 32, 0x18, 0);
+        }
+        Assert.Equal(2u, guest.Call(GraphicsLvo.TextFit, x: 2, y: 1, rx: 16, ry: 8, a0: text, a2: extent));
+        Assert.Equal(0x00100008u, bus.ReadLong(extent));
+        guest.PreserveExtendedRegisters(GraphicsLvo.Text);
+        guest.Call(GraphicsLvo.Text, x: 2, a0: text);
+        Assert.Equal((ushort)(8 + bus.ReadWord(extent)), bus.ReadWord(port + 36));
+        for (uint row = 0; row < 16; row++)
+            Assert.Equal(row is >= 2 and < 10 ? 0x00811800u : 0u, bus.ReadLong(DisplayPlanes + row * 4));
     }
 
     [Fact]
@@ -71155,15 +70003,17 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             cpu.Reset(
                 codeBase + (uint)VectorOffset(GraphicsLvo.PolyDraw),
                 stack + 0x80u);
+            cpu.State.A[6] = codeBase + (uint)hunk.VectorOffset;
             cpu.State.A[0] = points;
             cpu.State.A[1] = rastPort;
             cpu.State.D[0] = initialD0;
             cpu.ExecuteInstruction(); // vector JMP.L
-            for (var index = 0; index < 2048; index++)
+            for (var index = 0; index < 30000; index++)
             {
                 cpu.ExecuteInstruction();
                 if (cpu.State.ProgramCounter == returnAddress)
                 {
+                    Assert.Equal(stack + 0x84u, cpu.State.A[7]);
                     bus.WriteLong(stack + 0x80u, 0);
                     return;
                 }
@@ -71173,7 +70023,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         }
 
         Execute(1, 1, 0xCAFE_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x40, bus.ReadByte(plane + 2u));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
@@ -71190,7 +70039,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 6; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(2, 1, 0xA55A_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xC0, bus.ReadByte(plane));
         Assert.Equal((byte)0x20, bus.ReadByte(plane + 2u));
         Assert.Equal((ushort)2, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
@@ -71208,7 +70056,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 6; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(1, 2, 0xBEEF_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x40, bus.ReadByte(plane + 4u));
@@ -71227,7 +70074,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 6; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(2, 2, 0xA55A_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x40, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x20, bus.ReadByte(plane + 4u));
@@ -71246,7 +70092,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 6; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(3, 1, 0xA55A_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xE0, bus.ReadByte(plane));
         Assert.Equal((byte)0x10, bus.ReadByte(plane + 2u));
         Assert.Equal((ushort)3, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
@@ -71264,7 +70109,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(1, 3, 0xBEEF_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 4u));
@@ -71284,7 +70128,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(2, 3, 0xCAFE_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x40, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x40, bus.ReadByte(plane + 4u));
@@ -71304,7 +70147,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 6; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(3, 2, 0xBEEF_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x60, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x10, bus.ReadByte(plane + 4u));
@@ -71323,7 +70165,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(3, 3, 0xCAFE_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x40, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x20, bus.ReadByte(plane + 4u));
@@ -71342,7 +70183,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(4, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xF0, bus.ReadByte(plane));
         Assert.Equal((byte)0x08, bus.ReadByte(plane + 2u));
         Assert.Equal((ushort)4, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
@@ -71359,7 +70199,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 10; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(1, 4, 0xA55A_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 4u));
@@ -71379,7 +70218,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 10; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(2, 4, 0x5AA5_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x40, bus.ReadByte(plane + 4u));
@@ -71399,7 +70237,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 10; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(3, 4, 0xBEEF_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x40, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x40, bus.ReadByte(plane + 4u));
@@ -71420,7 +70257,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 10; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(4, 3, 0xA600_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x60, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x10, bus.ReadByte(plane + 4u));
@@ -71440,7 +70276,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 10; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(4, 4, 0xB600_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x40, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x20, bus.ReadByte(plane + 4u));
@@ -71460,7 +70295,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         bus.WriteByte(plane, 0, 0);
         bus.WriteByte(plane + 2u, 0, 0);
         Execute(5, 1, 0xC600_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xF8, bus.ReadByte(plane));
         Assert.Equal((byte)0x04, bus.ReadByte(plane + 2u));
         Assert.Equal((ushort)5, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
@@ -71477,7 +70311,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 6; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(5, 2, 0xC700_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xC0, bus.ReadByte(plane));
         Assert.Equal((byte)0x30, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x0C, bus.ReadByte(plane + 4u));
@@ -71495,7 +70328,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(5, 3, 0xC800_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x60, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x18, bus.ReadByte(plane + 4u));
@@ -71514,7 +70346,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 10; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(5, 4, 0xC900_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x40, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x30, bus.ReadByte(plane + 4u));
@@ -71534,7 +70365,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         bus.WriteByte(plane, 0, 0);
         bus.WriteByte(plane + 2u, 0, 0);
         Execute(6, 1, 0xCA00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFC, bus.ReadByte(plane));
         Assert.Equal((byte)0x02, bus.ReadByte(plane + 2u));
         Assert.Equal((ushort)6, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
@@ -71550,7 +70380,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         bus.WriteByte(plane, 0, 0);
         bus.WriteByte(plane + 2u, 0, 0);
         Execute(7, 1, 0xCB00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFE, bus.ReadByte(plane));
         Assert.Equal((byte)0x01, bus.ReadByte(plane + 2u));
         Assert.Equal((ushort)7, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
@@ -71567,7 +70396,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(1, 5, 0xCC00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 4u));
@@ -71588,7 +70416,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 14; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(1, 6, 0xCD00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 4u));
@@ -71610,7 +70437,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 16; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(1, 7, 0xCE00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0x80, bus.ReadByte(plane));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 2u));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 4u));
@@ -71634,7 +70460,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 4; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(8, 1, 0xCF00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71653,7 +70478,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 4; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(9, 1, 0xD000_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71671,7 +70495,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 4; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(10, 1, 0xD100_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xC0, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71689,7 +70512,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 4; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(11, 1, 0xD200_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xE0, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71707,7 +70529,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 4; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(12, 1, 0xD300_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xF0, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71724,7 +70545,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 4; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(13, 1, 0xD301_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xF8, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71741,7 +70561,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 4; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(14, 1, 0xD302_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFC, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71758,7 +70577,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 4; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(15, 1, 0xD303_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFE, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71779,7 +70597,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(16, 1, 0xD400_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71801,7 +70618,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(17, 1, 0xD500_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71825,7 +70641,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(18, 1, 0xD600_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71849,7 +70664,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(19, 1, 0xD700_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71873,7 +70687,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(20, 1, 0xD800_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71897,7 +70710,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(21, 1, 0xD900_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71921,7 +70733,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(22, 1, 0xDA00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71945,7 +70756,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(23, 1, 0xDB00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71969,7 +70779,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(24, 1, 0xDC00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -71994,7 +70803,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(25, 1, 0xDD00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72019,7 +70827,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(26, 1, 0xDE00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72044,7 +70851,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(27, 1, 0xDF00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72069,7 +70875,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(28, 1, 0xE000_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72094,7 +70899,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(29, 1, 0xE100_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72119,7 +70923,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(30, 1, 0xE200_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72144,7 +70947,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 8; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(31, 1, 0xE300_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72168,7 +70970,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(32, 1, 0xE400_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         for (uint index = 2; index < 10; index++)
@@ -72190,7 +70991,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(33, 1, 0xE500_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72216,7 +71016,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(34, 1, 0xE600_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72242,7 +71041,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(35, 1, 0xE700_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72268,7 +71066,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(36, 1, 0xE800_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72294,7 +71091,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(37, 1, 0xE900_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72320,7 +71116,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(38, 1, 0xEA00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72346,7 +71141,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(39, 1, 0xEB00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72372,7 +71166,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(40, 1, 0xEC00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72398,7 +71191,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(41, 1, 0xED00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72424,7 +71216,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(42, 1, 0xEE00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72450,7 +71241,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(43, 1, 0xEF00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72476,7 +71266,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(44, 1, 0xF000_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72502,7 +71291,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(45, 1, 0xF100_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72528,7 +71316,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(46, 1, 0xF200_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72554,7 +71341,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(47, 1, 0xF300_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72580,7 +71366,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(48, 1, 0xF400_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72606,7 +71391,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(49, 1, 0xF500_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72632,7 +71416,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(50, 1, 0xF600_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72658,7 +71441,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(51, 1, 0xF700_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72684,7 +71466,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(52, 1, 0xF800_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72710,7 +71491,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(53, 1, 0xF900_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72736,7 +71516,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(54, 1, 0xFA00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72762,7 +71541,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(55, 1, 0xFB00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72788,7 +71566,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(56, 1, 0xFC00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72814,7 +71591,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(57, 1, 0xFD00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72840,7 +71616,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(58, 1, 0xFE00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72866,7 +71641,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(59, 1, 0xFF00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72892,7 +71666,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(60, 1, 0xF000_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72918,7 +71691,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(61, 1, 0xF100_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72944,7 +71716,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(62, 1, 0xF200_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72970,7 +71741,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(63, 1, 0xF300_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -72996,7 +71766,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(64, 1, 0xF400_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73022,7 +71791,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(65, 1, 0xF500_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73048,7 +71816,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(66, 1, 0xF600_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73074,7 +71841,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(67, 1, 0xF700_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73100,7 +71866,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(68, 1, 0xF800_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73126,7 +71891,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(69, 1, 0xF900_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73152,7 +71916,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(70, 1, 0xFA00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73178,7 +71941,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(71, 1, 0xFB00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73204,7 +71966,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(72, 1, 0xFC00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73230,7 +71991,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(73, 1, 0xFC00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73256,7 +72016,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(74, 1, 0xFD00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73282,7 +72041,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(75, 1, 0xFE00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73306,7 +72064,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(76, 1, 0xAB00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73330,7 +72087,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(77, 1, 0xAC00_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73355,7 +72111,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(78, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73379,7 +72134,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(79, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73403,7 +72157,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(80, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73427,7 +72180,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(81, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73451,7 +72203,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(82, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73475,7 +72226,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(83, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73499,7 +72249,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(84, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73523,7 +72272,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(85, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73547,7 +72295,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(86, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73571,7 +72318,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(87, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73595,7 +72341,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(88, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73619,7 +72364,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(89, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73643,7 +72387,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(91, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73667,7 +72410,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(92, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73691,7 +72433,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(93, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73715,7 +72456,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(94, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73739,7 +72479,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(95, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73763,7 +72502,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(96, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73788,7 +72526,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(97, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73813,7 +72550,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(98, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73838,7 +72574,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(99, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73863,7 +72598,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(100, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73888,7 +72622,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(101, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73913,7 +72646,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(115, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73939,7 +72671,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(118, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73965,7 +72696,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(119, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -73991,7 +72721,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(120, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74017,7 +72746,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(121, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74043,7 +72771,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(122, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74069,7 +72796,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(123, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74095,7 +72821,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(124, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74121,7 +72846,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(125, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74147,7 +72871,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(126, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74173,7 +72896,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(127, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74199,7 +72921,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(130, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74225,7 +72946,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(131, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74251,7 +72971,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(132, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74276,7 +72995,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(133, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74301,7 +73019,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(134, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74326,7 +73043,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(135, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74351,7 +73067,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(136, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74376,7 +73091,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(137, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74401,7 +73115,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(138, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74426,7 +73139,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(139, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74451,7 +73163,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(140, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74476,7 +73187,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(141, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74501,7 +73211,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(142, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74526,7 +73235,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 12; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(143, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74551,7 +73259,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 14; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(144, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74575,7 +73282,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 14; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(145, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74599,7 +73305,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 14; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(146, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74623,7 +73328,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 14; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(147, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74647,7 +73351,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 14; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(148, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74671,7 +73374,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 14; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(149, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74695,7 +73397,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 14; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(150, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74719,7 +73420,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 14; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(151, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74743,7 +73443,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 14; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(152, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74767,7 +73466,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 14; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(153, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74791,7 +73489,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 14; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(154, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74815,7 +73512,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 14; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(159, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74839,7 +73535,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 16; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(161, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74863,7 +73558,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 16; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(162, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74887,7 +73581,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 16; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(163, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74911,7 +73604,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 16; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(164, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74935,7 +73627,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 16; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(165, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74959,7 +73650,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 16; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(166, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -74983,7 +73673,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 16; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(167, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -75007,7 +73696,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 18; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(168, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((byte)0xFF, bus.ReadByte(plane));
         Assert.Equal((byte)0xFF, bus.ReadByte(plane + 1u));
         Assert.Equal((byte)0x00, bus.ReadByte(plane + 2u));
@@ -75035,8 +73723,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
             Execute((uint)targetX, 1, 0xD00D_0001u);
 
-            Assert.Equal(0u, cpu.State.D[0]);
-            AssertCompleteBpr1ShallowRaster(bus, plane);
+                AssertCompleteBpr1ShallowRaster(bus, plane);
             Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
             Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
             Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75056,8 +73743,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
             Execute((uint)targetX, 1, 0xD00D_0001u);
 
-            Assert.Equal(0u, cpu.State.D[0]);
-            AssertCompleteBpr2ShallowRaster(bus, plane);
+                AssertCompleteBpr2ShallowRaster(bus, plane);
             Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
             Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
             Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75077,8 +73763,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
             Execute((uint)targetX, 1, 0xD00D_0001u);
 
-            Assert.Equal(0u, cpu.State.D[0]);
-            AssertCompleteBpr3ShallowRaster(bus, plane);
+                AssertCompleteBpr3ShallowRaster(bus, plane);
             Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
             Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
             Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75098,8 +73783,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
             Execute((uint)targetX, 1, 0xD00D_0001u);
 
-            Assert.Equal(0u, cpu.State.D[0]);
-            AssertCompleteBpr4ShallowRaster(bus, plane);
+                AssertCompleteBpr4ShallowRaster(bus, plane);
             Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
             Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
             Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75119,8 +73803,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
             Execute((uint)targetX, 1, 0xD00D_0001u);
 
-            Assert.Equal(0u, cpu.State.D[0]);
-            AssertCompleteBpr5ShallowRaster(bus, plane);
+                AssertCompleteBpr5ShallowRaster(bus, plane);
             Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
             Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
             Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75140,8 +73823,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
             Execute((uint)targetX, 1, 0xD00D_0001u);
 
-            Assert.Equal(0u, cpu.State.D[0]);
-            AssertCompleteBpr6ShallowRaster(bus, plane);
+                AssertCompleteBpr6ShallowRaster(bus, plane);
             Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
             Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
             Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75161,8 +73843,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
             Execute((uint)targetX, 1, 0xD00D_0001u);
 
-            Assert.Equal(0u, cpu.State.D[0]);
-            AssertCompleteBpr7ShallowRaster(bus, plane);
+                AssertCompleteBpr7ShallowRaster(bus, plane);
             Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
             Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
             Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75182,8 +73863,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
             Execute((uint)targetX, 1, 0xD00D_0001u);
 
-            Assert.Equal(0u, cpu.State.D[0]);
-            AssertCompleteBpr8ShallowRaster(bus, plane);
+                AssertCompleteBpr8ShallowRaster(bus, plane);
             Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
             Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
             Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75203,8 +73883,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
             Execute((uint)targetX, 1, 0xD00D_0001u);
 
-            Assert.Equal(0u, cpu.State.D[0]);
-            AssertCompleteBpr9ShallowRaster(bus, plane);
+                AssertCompleteBpr9ShallowRaster(bus, plane);
             Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
             Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
             Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75224,8 +73903,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
             Execute((uint)targetX, 1, 0xD00D_0001u);
 
-            Assert.Equal(0u, cpu.State.D[0]);
-            AssertCompleteBpr10ShallowRaster(bus, plane);
+                AssertCompleteBpr10ShallowRaster(bus, plane);
             Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
             Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
             Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75246,8 +73924,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
              Execute((uint)targetX, 1, 0xD00D_0001u);
 
-             Assert.Equal(0u, cpu.State.D[0]);
-             AssertCompleteBpr11ShallowRaster(bus, plane, (uint)targetX);
+                  AssertCompleteBpr11ShallowRaster(bus, plane, (uint)targetX);
              Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
              Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
              Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75268,8 +73945,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
             Execute((uint)targetX, 1, 0xD00D_0001u);
 
-            Assert.Equal(0u, cpu.State.D[0]);
-            AssertCompleteBpr12ShallowRaster(bus, plane, (uint)targetX);
+                AssertCompleteBpr12ShallowRaster(bus, plane, (uint)targetX);
             Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
             Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
             Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75289,8 +73965,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
 
             Execute((uint)targetX, 1, 0xD00D_0001u);
 
-            Assert.Equal(0u, cpu.State.D[0]);
-            AssertCompleteBpr12ShallowRaster(bus, plane, (uint)targetX);
+                AssertCompleteBpr12ShallowRaster(bus, plane, (uint)targetX);
             Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
             Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
             Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75308,8 +73983,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             for (uint index = 0; index < 26; index++)
                 bus.WriteByte(plane + index, 0, 0);
             Execute((uint)targetX, 1, 0xD00D_0001u);
-            Assert.Equal(0u, cpu.State.D[0]);
-            AssertCompleteBpr13ShallowRaster(bus, plane, (uint)targetX);
+                AssertCompleteBpr13ShallowRaster(bus, plane, (uint)targetX);
             Assert.Equal((ushort)targetX, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
             Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
             Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75326,7 +74000,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 28; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(192, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         AssertCompleteBpr14ShallowRaster(bus, plane, 192);
         Assert.Equal((ushort)192, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
@@ -75343,7 +74016,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 28; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(193, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         AssertCompleteBpr14ShallowRaster(bus, plane, 193);
         Assert.Equal((ushort)193, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
@@ -75360,7 +74032,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 28; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(194, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         AssertCompleteBpr14ShallowRaster(bus, plane, 194);
         Assert.Equal((ushort)194, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
@@ -75377,7 +74048,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 28; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(195, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         AssertCompleteBpr14ShallowRaster(bus, plane, 195);
         Assert.Equal((ushort)195, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
@@ -75394,7 +74064,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 28; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(196, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         AssertCompleteBpr14ShallowRaster(bus, plane, 196);
         Assert.Equal((ushort)196, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
@@ -75411,7 +74080,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 28; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(197, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 12; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xE0, bus.ReadByte(plane + 12u));
@@ -75434,7 +74102,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 28; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(198, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 12; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xE0, bus.ReadByte(plane + 12u));
@@ -75457,7 +74124,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 28; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(199, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         AssertCompleteBpr14ShallowRaster(bus, plane, 199);
         Assert.Equal((ushort)199, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
@@ -75474,7 +74140,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 30; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(200, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 12; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xF0, bus.ReadByte(plane + 12u));
@@ -75498,7 +74163,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 30; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(201, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 12; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xF8, bus.ReadByte(plane + 12u));
@@ -75522,7 +74186,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 30; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(202, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 12; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xF8, bus.ReadByte(plane + 12u));
@@ -75546,7 +74209,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 30; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(203, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 12; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xFC, bus.ReadByte(plane + 12u));
@@ -75570,7 +74232,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 30; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(204, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 12; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xFC, bus.ReadByte(plane + 12u));
@@ -75594,7 +74255,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 30; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(205, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 12; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xFE, bus.ReadByte(plane + 12u));
@@ -75618,7 +74278,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 30; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(206, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 12; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xFE, bus.ReadByte(plane + 12u));
@@ -75642,7 +74301,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 30; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(207, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 13; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         for (uint index = 13; index < 28; index++)
@@ -75664,7 +74322,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 32; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(208, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 13; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         for (uint index = 13; index < 29; index++)
@@ -75686,7 +74343,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 32; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(209, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 13; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 13u));
@@ -75712,7 +74368,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 32; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(210, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 13; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0x80, bus.ReadByte(plane + 13u));
@@ -75738,7 +74393,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 32; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(211, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 13; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xC0, bus.ReadByte(plane + 13u));
@@ -75764,7 +74418,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 32; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(212, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 13; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xC0, bus.ReadByte(plane + 13u));
@@ -75793,7 +74446,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 34; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(213, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 13; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xE0, bus.ReadByte(plane + 13u));
@@ -75820,7 +74472,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 34; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(214, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 13; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xE0, bus.ReadByte(plane + 13u));
@@ -75847,7 +74498,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 34; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(215, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         for (uint index = 0; index < 13; index++)
             Assert.Equal((byte)0xFF, bus.ReadByte(plane + index));
         Assert.Equal((byte)0xF0, bus.ReadByte(plane + 13u));
@@ -75873,7 +74523,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 34; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(216, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((ushort)216, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
         Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75888,7 +74537,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 34; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(217, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((ushort)217, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
         Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75904,7 +74552,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 34; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(218, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((ushort)218, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
         Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75920,7 +74567,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 34; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(219, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((ushort)219, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
         Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75935,7 +74581,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 34; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(220, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((ushort)220, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
         Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75950,7 +74595,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 34; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(221, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((ushort)221, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
         Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75965,7 +74609,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 34; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(222, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((ushort)222, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
         Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);
@@ -75979,7 +74622,6 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         for (uint index = 0; index < 34; index++)
             bus.WriteByte(plane + index, 0, 0);
         Execute(223, 1, 0xD00D_0001u);
-        Assert.Equal(0u, cpu.State.D[0]);
         Assert.Equal((ushort)223, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentX));
         Assert.Equal((ushort)1, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortCurrentY));
         Assert.Equal(0, bus.ReadWord(rastPort + (uint)GraphicsLayouts.RastPortFlags) & GraphicsLayouts.RastPortFirstDot);

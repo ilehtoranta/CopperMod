@@ -73,17 +73,18 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
         private readonly IM68kCore cpu;
         private GraphicsServices? clipProvider;
 
-        internal void PreserveClipBlitRegisters()
+        internal void PreserveExtendedRegisters(GraphicsLvo vector)
         {
-            // The extended aligned-copy body borrows nonvolatile registers. ReadPixelLine8
-            // keeps GfxBase live across ClipBlit for its subsequent WaitBlit call.
-            uint slot = Graphics - 552;
+            // The extended ClipBlit and Text bodies borrow nonvolatile registers.
+            // Keep them intact at the public call boundary, including the live
+            // GfxBase needed by ReadPixelLine8 for its subsequent WaitBlit.
+            uint slot = (uint)(Graphics + (int)vector);
             const uint wrapper = 0x720000;
             Assert.Equal((ushort)0x4EF9, Bus.ReadWord(slot));
             Bus.MapWritableMemory(wrapper, new byte[]
             {
                 0x48, 0xE7, 0x3F, 0x3E, // movem.l d2-d7/a2-a6,-(sp)
-                0x4E, 0xB9, 0, 0, 0, 0, // jsr original ClipBlit
+                0x4E, 0xB9, 0, 0, 0, 0, // jsr original entry
                 0x4C, 0xDF, 0x7C, 0xFC, // movem.l (sp)+,d2-d7/a2-a6
                 0x4E, 0x75
             });
@@ -600,7 +601,7 @@ public sealed partial class GraphicsLibraryPortableScaffoldTests
             a0: RasterGuest.Port, a1: Temporary, a2: Pens));
         Assert.Contains(-552, guest.Calls);
         Assert.Equal((ushort)0x555A, bus.ReadWord(DisplayPlanes));
-        if (!standalone) guest.PreserveClipBlitRegisters();
+        if (!standalone) guest.PreserveExtendedRegisters(GraphicsLvo.ClipBlit);
         bus.WriteWord(ScratchPlanes, 0);
         Assert.Equal(8u, guest.Call(GraphicsLvo.ReadPixelLine8, rx: 8,
             a0: RasterGuest.Port, a1: Temporary, a2: Pens));
