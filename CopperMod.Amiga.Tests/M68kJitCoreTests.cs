@@ -1234,25 +1234,30 @@ public sealed class M68kJitCoreTests
 			0xF200, 0x4080, // FMOVE.L D0,FP1
 			0xF200, 0x00A2, // FADD.X FP0,FP1
 			0x60F6); // BRA.S first FMOVE
-		var cpu = (M68kJitCore)AmigaM68kCoreFactory.Default.Create(M68kBackendKind.JitM68040, bus);
+		using var cpu = (M68kJitCore)AmigaM68kCoreFactory.Default.Create(M68kBackendKind.JitM68040, bus);
 		cpu.Reset(RealFastCodeBase, 0x4000);
 		EnableM68040InstructionCache(cpu);
 		cpu.State.D[0] = 3;
 		cpu.State.M68040Fpu.FP[0] = F80(2.5);
 
 		var boundary = new PureBatchBoundary();
-		ExecuteUntilTraceHits(cpu, boundary, 1);
+		// A trace hit can belong to the branch alone. Warm up in whole
+		// iterations and measure at the FMOVE entry once native FPU code ran.
+		for (var i = 0; i < 250 && cpu.Counters.NativeM68040FpuIlInstructions == 0; i++)
+		{
+			Assert.Equal(63, cpu.ExecuteInstructions(63, cpu.State.Cycles + 100_000, boundary));
+			if (cpu.Counters.NativeM68040FpuIlInstructions == 0)
+				Thread.Sleep(1);
+		}
+		Assert.Equal(RealFastCodeBase, cpu.State.ProgramCounter);
+		Assert.True(cpu.Counters.NativeM68040FpuIlInstructions > 0);
 
 		var fpuFallbackAfterTraceInstall = cpu.Counters.M68040FpuFallbackInstructions;
 		var nativeFpuBeforeCompiledRun = cpu.Counters.NativeM68040FpuIlInstructions;
-		var sawAddResult = false;
-		for (var i = 0; i < 32 && !sawAddResult; i++)
-		{
-			cpu.ExecuteInstructions(1, cpu.State.Cycles + 100_000, boundary);
-			sawAddResult = Math.Abs(F64(cpu.State.M68040Fpu.FP[1]) - 5.5) < 0.00000001;
-		}
-
-		Assert.True(sawAddResult);
+		// Change the input after warm-up so a stale FP1 cannot satisfy the check.
+		cpu.State.D[0] = 4;
+		Assert.Equal(3, cpu.ExecuteInstructions(3, cpu.State.Cycles + 100_000, boundary));
+		Assert.Equal(6.5, F64(cpu.State.M68040Fpu.FP[1]));
 		Assert.True(cpu.Counters.CompiledTraces > 0);
 		Assert.True(cpu.Counters.TraceHits > 0);
 		Assert.True(cpu.Counters.NativeM68040FpuIlInstructions > nativeFpuBeforeCompiledRun);
@@ -1532,7 +1537,7 @@ public sealed class M68kJitCoreTests
 				state.M68040Fpu.FP[6] = ExtF80.FromBits(0x1341, 0xA489_0933_B04A_5764);
 				state.M68040Fpu.FP[7] = ExtF80.FromBits(0x081D, 0x270A_F833_7990_6295);
 			},
-			instructions: 120);
+			instructions: 120, synchronousJit: true);
 
 		Assert.True(result.Jit.Counters.NativeM68040FpuIlInstructions > 0);
 		AssertM68040FpRegistersEqual(result.Interpreter, result.Jit);
@@ -1613,7 +1618,7 @@ public sealed class M68kJitCoreTests
 		var result = ExecuteM68040FpuComparison(
 			words,
 			state => state.D[0] = data0,
-			instructions: 2_000);
+			instructions: 2_000, synchronousJit: true);
 
 		Assert.True(result.Jit.Counters.V2TraceHits > 0);
 		Assert.True(result.Jit.Counters.M68040NativeFpuConditionSites > 0);
@@ -1846,7 +1851,7 @@ public sealed class M68kJitCoreTests
 			0x60FA  // BRA.S start
 		};
 
-		var result = ExecuteM68040FpuComparison(words, _ => { }, instructions: 200);
+		var result = ExecuteM68040FpuComparison(words, _ => { }, instructions: 200, synchronousJit: true);
 
 		Assert.Equal(result.Interpreter.State.A[7], result.Jit.State.A[7]);
 		Assert.Equal(M68040FpuHelpers.NullStateFrame, result.InterpreterBus.ReadLong(0x4000 - M68040FpuHelpers.NullStateFrameSize));
@@ -3431,8 +3436,9 @@ public sealed class M68kJitCoreTests
 		var interpreterBus = CreateRealFastCodeBus();
 		WriteWords(jitBus, RealFastCodeBase, words);
 		WriteWords(interpreterBus, RealFastCodeBase, words);
-		var jit = m68040
-			? (M68kJitCore)AmigaM68kCoreFactory.Default.Create(M68kBackendKind.JitM68040, jitBus)
+		// Install the graph for the requested hot root deterministically.
+		using var jit = m68040
+			? M68kJitCore.CreateM68040(jitBus, synchronousJit: true)
 			: new M68kJitCore(jitBus, enableV2: true);
 		var interpreter = new M68kInterpreter(interpreterBus);
 		jit.Reset(RealFastCodeBase + 2, 0x4000);
@@ -7755,7 +7761,8 @@ public sealed class M68kJitCoreTests
 		ushort[] words,
 		Action<M68kCpuState> initializeState,
 		Action<AmigaBus, AmigaBus>? initializeBus = null,
-		int instructions = 800)
+		int instructions = 800,
+		bool synchronousJit = false)
 	{
 		var interpreterBus = CreateRealFastCodeBus();
 		var jitBus = CreateRealFastCodeBus();
@@ -7763,7 +7770,11 @@ public sealed class M68kJitCoreTests
 		WriteWords(jitBus, RealFastCodeBase, words);
 		initializeBus?.Invoke(interpreterBus, jitBus);
 		var interpreter = new M68040Interpreter(interpreterBus, M68020CpuProfile.Ocs68040Accelerator25Mhz);
-		var jit = (M68kJitCore)AmigaM68kCoreFactory.Default.Create(M68kBackendKind.JitM68040, jitBus);
+		// Tests with a fixed instruction budget must install their trace before
+		// the measurement window, independently of background compiler scheduling.
+		var jit = synchronousJit
+			? M68kJitCore.CreateM68040(jitBus, synchronousJit: true)
+			: (M68kJitCore)AmigaM68kCoreFactory.Default.Create(M68kBackendKind.JitM68040, jitBus);
 		interpreter.Reset(RealFastCodeBase, 0x4000);
 		jit.Reset(RealFastCodeBase, 0x4000);
 		interpreter.State.ResetStackPointers(0x4000, 0, supervisorMode: true);
