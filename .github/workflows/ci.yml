@@ -93,8 +93,8 @@ jobs:
       - name: Build full Amiga integration suite
         run: dotnet build CopperMod.Amiga.Tests/CopperMod.Amiga.Tests.csproj --configuration Release -p:CopperStartRoot="${{ github.workspace }}/CopperStart"
 
-      - name: Test full graphics scaffold, native fonts, image profiles, DBufInfo and copper lists
-        run: dotnet test CopperMod.Amiga.Tests/CopperMod.Amiga.Tests.csproj --configuration Release --no-build -p:CopperStartRoot="${{ github.workspace }}/CopperStart" --filter "FullyQualifiedName~GraphicsLibraryPortableScaffoldTests|FullyQualifiedName~NativeGraphicsFontTests|FullyQualifiedName~NativeGraphicsImageProfileTests|FullyQualifiedName~NativeGraphicsUCopperListExecAbiTests|FullyQualifiedName~DBufInfo|FullyQualifiedName~DoubleBuffer"
+      - name: Test full graphics scaffold, native fonts, image profiles, DBufInfo, RastPort ABI and copper lists
+        run: dotnet test CopperMod.Amiga.Tests/CopperMod.Amiga.Tests.csproj --configuration Release --no-build -p:CopperStartRoot="${{ github.workspace }}/CopperStart" --filter "FullyQualifiedName~GraphicsLibraryPortableScaffoldTests|FullyQualifiedName~NativeGraphicsFontTests|FullyQualifiedName~NativeGraphicsImageProfileTests|FullyQualifiedName~NativeGraphicsUCopperListExecAbiTests|FullyQualifiedName~DBufInfo|FullyQualifiedName~DoubleBuffer|FullyQualifiedName~NativeGraphicsRastPortBytePublicAbiTests|FullyQualifiedName~NativeGraphicsSetOutlinePenPublicAbiTests"
 
       - name: Test native graphics CloseFont admission
         run: dotnet test CopperMod.Amiga.Graphics.Tests\CopperMod.Amiga.Graphics.Tests.csproj --configuration Release -p:CopperStartRoot="${{ github.workspace }}/CopperStart"
