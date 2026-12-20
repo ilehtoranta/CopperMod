@@ -80,12 +80,21 @@ public sealed partial class KickstartRomLayersDifferentialTests
         bus.WriteLong(list + 8, list);
         bool Finished(M68kCpuState state) => state.D[7] == marker &&
             bus.ReadLong(context.ExecBase + ExecLayout.ExecBase.ThisTask) == task;
-        var (state, _) = context.InvokeCore(context.ExecBase, ExecLvo.AddTask, registers =>
+        var (state, returned) = context.InvokeCore(context.ExecBase, ExecLvo.AddTask, registers =>
         {
             registers.A[1] = task;
             registers.A[2] = entry;
             registers.A[3] = 0;
         }, MaximumVectorInstructions, Finished);
+        if (returned && !Finished(state))
+        {
+            Assert.Equal(task, state.D[0]);
+            // AddTask may return to the synthetic caller with the new task ready.
+            // Block that caller in Exec instead of spinning at the return sentinel.
+            // This disposable machine stops at the guest marker, so no wakeup is needed.
+            context.InvokeCore(context.ExecBase, ExecLvo.Wait, registers => registers.D[0] = 0,
+                MaximumVectorInstructions, Finished);
+        }
         for (var chunk = 0; !Finished(state) && !state.Halted && chunk < 160; chunk++)
             context.Boot.ContinueExecution(250_000);
         Assert.True(Finished(state), $"Guest task ${task:X8} stopped at ${state.ProgramCounter:X8} before writing ${marker:X8}.");
