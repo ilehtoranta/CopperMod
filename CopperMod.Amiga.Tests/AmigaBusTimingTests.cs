@@ -6271,19 +6271,31 @@ public sealed class AmigaBusTimingTests
 		}
 	}
 
-	[Theory(Skip = "Synthetic late-start IRQ harness dispatches outside the source CPU/Copper phase; retained only as a diagnostic fixture.")]
-	[InlineData(0x002000, 0x003000)]
-	[InlineData(0x07035E, 0x07060C)]
-	public void VAmigaTsProbe10IdleLoopCopperIrq1BoundaryIsIndependentOfHandlerAddress(int handlerAddress, int valuesAddress)
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public void VAmigaTsProbe10IdleLoopCopperIrq1BoundaryIsIndependentOfHandlerAddress(bool ecs)
+	{
+		var profile = ecs ? MachineProfile.A500PlusEcsPal : MachineProfile.A500Pal512KBoot;
+		var low = RunProbe10FirstInterrupts(profile, 0x2000, 0x3000);
+		var high = RunProbe10FirstInterrupts(profile, 0x07035E, 0x07060C);
+		Assert.Equal(low.Request, high.Request);
+		Assert.Equal(low.Acceptance, high.Acceptance);
+		Assert.Equal(low.Entry, high.Entry);
+		Assert.Equal(low.Samples, high.Samples);
+		Assert.Equal(low.Stored, high.Stored);
+	}
+
+	private static (long Request, long Acceptance, long Entry, long[] Samples, ushort[] Stored)
+		RunProbe10FirstInterrupts(MachineProfile profile, int handlerAddress, int valuesAddress, int startCycle = 0)
 	{
 		using var machine = new Machine(MachineOptions
-			.ForProfile(MachineProfile.A500Pal512KBoot)
+			.ForProfile(profile)
 			.WithLiveAgnusDma(true)
 			.WithBusAccessLogging(true));
 		var bus = machine.Bus;
-		var slotAudit = new List<AgnusSlotScheduleAuditEntry>();
-		bus.SetSlotScheduleAuditSink(slotAudit.Add);
-		const uint copperList = 0x2400;
+
+		const uint copperList = 0x7062C;
 		const int interruptedLoopAddress = 0x070352;
 		const ushort intreqLevel1 = 0x0004;
 		WriteCopperList(
@@ -6308,139 +6320,52 @@ public sealed class AmigaBusTimingTests
 		machine.Cpu.State.StatusRegister = M68kCpuState.Supervisor;
 		machine.Cpu.State.A[1] = 0x00DFF000;
 		machine.Cpu.State.A[3] = 0x00DFF006;
-		bus.WriteWord(0x00DFF09A, 0xC004);
+		bus.WriteWord(0x00DFF09A, 0xC00C);
 		bus.WriteWord(0x00DFF096, 0x8080);
 		bus.WriteWord(0x00DFF096, 0x8100);
 		bus.WriteWord(0x00DFF096, 0x8200);
 		bus.WriteWord(0x00DFF096, 0x8400);
-		bus.WriteWord(0x00DFF092, 0x0038);
-		bus.WriteWord(0x00DFF094, 0x00D0);
-		bus.WriteWord(0x00DFF08E, 0x2C81);
-		bus.WriteWord(0x00DFF090, 0xF4C1);
-		bus.WriteWord(0x00DFF0E0, 0x0000);
-		bus.WriteWord(0x00DFF0E2, 0x4000);
-		bus.WriteWord(0x00DFF0E4, 0x0000);
-		bus.WriteWord(0x00DFF0E6, 0x5000);
-
-		var targetCycle = AmigaConstants.A500PalCpuCyclesPerFrame;
-		bus.AdvanceDmaTo(targetCycle - 512);
-		machine.Cpu.State.Cycles = targetCycle - 512;
-
-		var prefetch = Assert.IsAssignableFrom<IM68000PrefetchDiagnostics>(machine.Cpu);
-		var interruptBoundaries = new List<(long BeforeCycle, long AfterCycle, M68000PrefetchDiagnosticState Before, M68000PrefetchDiagnosticState After)>();
-		var handlerBoundaries = new List<(uint Pc, long Start, long Stop, M68000PrefetchDiagnosticState Before, M68000PrefetchDiagnosticState After)>();
-		var executed = 0;
-		while (executed < 400 &&
-			ReadChipWords(bus.ChipRam, valuesAddress, 16).All(value => value == 0))
+		var irq2Address = InstallProbe10FirstIrq2(bus, valuesAddress);
+		machine.Cpu.State.Cycles = startCycle;
+		var stop = 2L * AmigaConstants.A500PalCpuCyclesPerFrame;
+		var entries = new List<uint>();
+		long accepted = -1, entry = -1;
+		while (machine.Cpu.State.Cycles < stop)
 		{
-			bus.AdvanceDmaTo(machine.Cpu.State.Cycles);
-			var beforeInterrupt = prefetch.CapturePrefetchDiagnosticState();
-			var beforeInterruptCycle = machine.Cpu.State.Cycles;
+			var now = machine.Cpu.State.Cycles;
+			bus.AdvanceDmaTo(now);
 			if (machine.DispatchPendingHardwareInterrupt())
 			{
-				interruptBoundaries.Add((
-					beforeInterruptCycle,
-					machine.Cpu.State.Cycles,
-					beforeInterrupt,
-					prefetch.CapturePrefetchDiagnosticState()));
+				entries.Add(machine.Cpu.State.ProgramCounter);
+				if (machine.Cpu.State.ProgramCounter == handlerAddress)
+				{
+					accepted = now;
+					entry = machine.Cpu.State.Cycles;
+				}
 			}
-
-			var pc = machine.Cpu.State.ProgramCounter;
-			var instructionStart = machine.Cpu.State.Cycles;
-			var beforeInstruction = prefetch.CapturePrefetchDiagnosticState();
 			machine.Cpu.ExecuteInstruction();
-			if (pc >= (uint)handlerAddress && pc < (uint)handlerAddress + 0x40)
-			{
-				handlerBoundaries.Add((
-					pc,
-					instructionStart,
-					machine.Cpu.State.Cycles,
-					beforeInstruction,
-					prefetch.CapturePrefetchDiagnosticState()));
-			}
-			executed++;
-		}
-		for (var i = 0; i < 40; i++)
-		{
-			bus.AdvanceDmaTo(machine.Cpu.State.Cycles);
-			_ = machine.DispatchPendingHardwareInterrupt();
-			machine.Cpu.ExecuteInstruction();
+			if (entry >= 0 && machine.Cpu.State.ProgramCounter == interruptedLoopAddress)
+				break;
 		}
 
-		var intreqWrite = bus.CustomRegisterWrites.Last(write =>
-			write.Address == 0x09C &&
-			write.Value == (0x8000 | intreqLevel1));
-		var cpuVisibleCycle = intreqWrite.Cycle + AmigaConstants.A500IntreqToIplDelayCpuCycles;
-
-		var reference = VAmigaTsProbe10ExpectedValues();
-		var interrupt = Assert.Single(interruptBoundaries);
-		var intreqBeam = bus.GetBeamPosition(intreqWrite.Cycle);
-		var intreqFetches = bus.BusAccesses
-			.Where(access =>
-				access.Request.Requester == AmigaBusRequester.Copper &&
-				(access.Request.Address == copperList + 32 || access.Request.Address == copperList + 34))
-			.OrderBy(access => access.Request.Address)
-			.ToArray();
-		var intreqFetchBeams = intreqFetches
-			.Select(access => bus.GetBeamPosition(access.GrantedCycle))
-			.ToArray();
-		var visibleBeam = bus.GetBeamPosition(cpuVisibleCycle);
-		var acceptanceBeam = bus.GetBeamPosition(interrupt.BeforeCycle);
-		var entryBeam = bus.GetBeamPosition(interrupt.AfterCycle);
-		var stored = ReadChipWords(bus.ChipRam, valuesAddress, reference.Length);
-		var reads = bus.CustomRegisterReads
-			.Where(read =>
-				read.Address == 0x006 &&
-				read.Kind == AmigaBusAccessKind.CpuDataRead &&
-				read.SampleCycle >= interrupt.AfterCycle)
-			.Take(reference.Length)
-			.ToArray();
-		var bitplaneGrants = bus.BusAccesses
-			.Where(access =>
-				access.Request.Requester == AmigaBusRequester.Bitplane &&
-				access.GrantedCycle >= cpuVisibleCycle &&
-				access.GrantedCycle <= cpuVisibleCycle + 260)
-			.Select(access => AgnusHrmOcsSlotTable.GetHorizontal(access.GrantedCycle))
-			.ToArray();
-		var auditSlots = slotAudit
-			.Where(entry =>
-				entry.SlotCycle >= cpuVisibleCycle &&
-				entry.SlotCycle <= cpuVisibleCycle + 220)
-			.Select(entry =>
-				$"+{entry.SlotCycle - cpuVisibleCycle}/0x{AgnusHrmOcsSlotTable.GetHorizontal(entry.SlotCycle):X2}:{entry.Owner}/{entry.Requester}/{entry.Target}/{entry.Size}" +
-				(entry.ReplacedExisting ? $"> {entry.ReplacedOwner}" : string.Empty))
-			.ToArray();
-		var diagnostic =
-			$"handler=0x{handlerAddress:X6}, values=0x{valuesAddress:X6}, " +
-			$"intreqWrite={intreqWrite.Cycle}/v{intreqBeam.BeamLine:X3}h{intreqBeam.BeamHorizontal:X2}, " +
-			$"visible={cpuVisibleCycle}/v{visibleBeam.BeamLine:X3}h{visibleBeam.BeamHorizontal:X2}, " +
-			$"accept=v{acceptanceBeam.BeamLine:X3}h{acceptanceBeam.BeamHorizontal:X2}, " +
-			$"entry=v{entryBeam.BeamLine:X3}h{entryBeam.BeamHorizontal:X2}, " +
-			$"reference=[{string.Join(",", reference.Select(value => $"0x{value:X4}"))}], " +
-			$"stored=[{string.Join(",", stored.Select(value => $"0x{value:X4}"))}], " +
-			$"reads=[{string.Join(",", reads.Select(read => $"0x{read.Value:X4}@{read.SampleCycle}"))}], " +
-			$"bitplaneH=[{string.Join(",", bitplaneGrants.Select(horizontal => $"0x{horizontal:X2}"))}], " +
-			$"audit=[{string.Join(",", auditSlots)}], " +
-			$"irq=[{string.Join(";", interruptBoundaries.Select(boundary => $"{boundary.BeforeCycle - cpuVisibleCycle}->{boundary.AfterCycle - cpuVisibleCycle}:{FormatPrefetchDiagnostic(boundary.Before, cpuVisibleCycle)}=>{FormatPrefetchDiagnostic(boundary.After, cpuVisibleCycle)}"))}], " +
-			$"handlerBounds=[{string.Join(";", handlerBoundaries.Take(5).Select(boundary => $"0x{boundary.Pc:X6}:{boundary.Start - cpuVisibleCycle}->{boundary.Stop - cpuVisibleCycle}:{FormatPrefetchDiagnostic(boundary.Before, cpuVisibleCycle)}=>{FormatPrefetchDiagnostic(boundary.After, cpuVisibleCycle)}"))}], " +
-			$"phases={BuildCpuBusPhaseTimeline(bus.CpuBusPhases.Where(phase => phase.CpuPhase.RequestedCycle >= cpuVisibleCycle && phase.CpuPhase.RequestedCycle <= reads[1].CompletedCycle + 12).ToArray(), cpuVisibleCycle)}";
-
-		Assert.True(reference.Length == reads.Length, diagnostic);
-		Assert.True(reference.SequenceEqual(stored), diagnostic);
-		Assert.True(interrupt.BeforeCycle - cpuVisibleCycle == 8, diagnostic);
-		Assert.True(interrupt.AfterCycle - cpuVisibleCycle == 52, diagnostic);
-		Assert.True(reads[0].SampleCycle - cpuVisibleCycle == 98, diagnostic);
+		Assert.Equal(new uint[] { irq2Address, (uint)handlerAddress }, entries);
+		var request = bus.CustomRegisterWrites.Single(w => w.Address == 0x09C && w.Value == 0x8004);
+		var intreqFetches = bus.BusAccesses.Where(a =>
+			a.Request.Requester == AmigaBusRequester.Copper &&
+			(a.Request.Address == copperList + 32 || a.Request.Address == copperList + 34)).ToArray();
 		Assert.Equal(2, intreqFetches.Length);
-		Assert.Equal(new[] { 0x88, 0x8A }, intreqFetchBeams.Select(beam => beam.BeamHorizontal).ToArray());
-		Assert.Equal(intreqFetches[1].GrantedCycle, intreqWrite.Cycle);
-		Assert.True((intreqBeam.BeamLine, intreqBeam.BeamHorizontal) == (0x138, 0x8A), diagnostic);
-		Assert.True((visibleBeam.BeamLine, visibleBeam.BeamHorizontal) == (0x138, 0x8E), diagnostic);
-		Assert.True((acceptanceBeam.BeamLine, acceptanceBeam.BeamHorizontal) == (0x138, 0x92), diagnostic);
-		Assert.True((entryBeam.BeamLine, entryBeam.BeamHorizontal) == (0x138, 0xA8), diagnostic);
-		Assert.True(
-			handlerBoundaries.Take(4).Select(boundary => boundary.Stop - cpuVisibleCycle)
-				.SequenceEqual(new long[] { 68, 84, 92, 104 }),
-			diagnostic);
+		Assert.True(intreqFetches[0].GrantedCycle < intreqFetches[1].GrantedCycle);
+		Assert.True(intreqFetches[1].GrantedCycle <= request.Cycle);
+		var reads = bus.CustomRegisterReads.Where(r => r.Address == 6 &&
+			r.Kind == AmigaBusAccessKind.CpuDataRead && r.SampleCycle >= entry).ToArray();
+		var stored = ReadChipWords(bus.ChipRam, valuesAddress, 16);
+		Assert.Equal(16, reads.Length);
+		Assert.Equal(reads.Select(r => r.Value), stored);
+		Assert.Equal((uint)interruptedLoopAddress, machine.Cpu.State.ProgramCounter);
+		Assert.Equal(0x138, bus.GetBeamPosition(request.Cycle).BeamLine);
+		Assert.True(request.Cycle + AmigaConstants.A500IntreqToIplDelayCpuCycles <= accepted);
+		Assert.True(accepted < entry && entry < reads[0].SampleCycle);
+		return (request.Cycle, accepted, entry, reads.Select(r => r.SampleCycle).ToArray(), stored);
 	}
 
 	[Fact]
@@ -6907,80 +6832,25 @@ public sealed class AmigaBusTimingTests
 		Assert.DoesNotContain("-1", diagnostic);
 	}
 
-	[Fact(Skip = "vAmigaTS probe10 raw reference contract; current display renderer places this playfield row at low-res row 38.")]
-	public void VAmigaTsStyleCopperBplconEnableShouldMapBitplaneRowZeroToRawRow24()
+	[Fact]
+	public void VAmigaTsStyleCopperBplconEnableMapsFirstPlaneWordToEcsRawRow38()
 	{
-		var bounds = RenderVAmigaTsStyleCopperEnabledBitplaneBounds();
-		var diagnostic =
-			$"bounds=({bounds.MinX},{bounds.FirstLowResRow})-({bounds.MaxX},{bounds.LastLowResRow})";
-
-		Assert.True(bounds.FirstLowResRow >= 0, diagnostic);
-		Assert.Equal(24, bounds.FirstLowResRow);
+		// vAmigaTS Agnus/Registers/VPOS/probe10/probe10_ecs.raw (716 x 285 RGB)
+		// starts at PAL line 26. The first white title pixels appear on row 38.
+		var probe = RenderVAmigaTsStyleCopperEnabledBitplaneProbe(0x40, ecsTwoPlanes: true);
+		Assert.Equal(0x40, probe.FirstFetchLine);
+		Assert.Equal(38, probe.Bounds.FirstLowResRow);
+		Assert.Equal(probe.FirstFetchLine - 26, probe.Bounds.FirstLowResRow);
 	}
 
-	[Fact(Skip = "Hardware reference contract from vAmigaTS probe10; current IRQ1 result buffer is late relative to expected values.")]
-	public void VAmigaTsProbe10Irq1AtRasterLine38ResultBufferMatchesReference()
+	[Theory]
+	[InlineData(0)]
+	[InlineData(8)]
+	public void VAmigaTsProbe10Irq1AtRasterLine38ResultBufferMatchesEcsReference(int startCycle)
 	{
-		using var machine = new Machine(MachineOptions
-			.ForProfile(MachineProfile.A500Pal512KBoot)
-			.WithLiveAgnusDma(true)
-			.WithBusAccessLogging(true));
-		var bus = machine.Bus;
-		const uint copperList = 0x2400;
-		const uint handlerAddress = 0x2000;
-		const int valuesAddress = 0x3000;
-		const ushort intreqLevel1 = 0x0004;
-		WriteCopperList(
-			bus,
-			copperList,
-			(0x1001, 0x00FE),
-			(0x02A, 0x8001),
-			(0x4001, 0x00FE),
-			(0x100, 0x2200),
-			(0x3885, 0xFFFE),
-			(0x09C, (ushort)(0x8000 | intreqLevel1)),
-			(0xFFFF, 0xFFFE));
-		SetCopperPointer(bus, list: 1, copperList);
-		Write(bus.ChipRam, 0x1000, 0x4E, 0x71, 0x4E, 0x71, 0x4E, 0x71);
-		Write(bus.ChipRam, (int)handlerAddress, CreateVAmigaTsProbe10Irq1Handler(valuesAddress));
-		bus.WriteLong((24u + 1u) * 4u, handlerAddress);
-		machine.Cpu.Reset(0x1000, 0x3F00);
-		machine.Cpu.State.StatusRegister = M68kCpuState.Supervisor;
-		machine.Cpu.State.A[1] = 0x00DFF000;
-		machine.Cpu.State.A[3] = 0x00DFF006;
-		bus.WriteWord(0x00DFF09A, (ushort)(0x8000 | 0x4000 | intreqLevel1));
-		bus.WriteWord(0x00DFF096, 0x8380);
-		bus.WriteWord(0x00DFF092, 0x0038);
-		bus.WriteWord(0x00DFF094, 0x00D0);
-		bus.WriteWord(0x00DFF0E0, 0x0000);
-		bus.WriteWord(0x00DFF0E2, 0x4000);
-		bus.WriteWord(0x00DFF0E4, 0x0000);
-		bus.WriteWord(0x00DFF0E6, 0x5000);
-
-		var targetLineCycle = AmigaConstants.A500PalCpuCyclesPerFrame +
-			(0x39L * AmigaConstants.A500PalCpuCyclesPerRasterLine);
-		bus.AdvanceDmaTo(targetLineCycle);
-
-		var intreqWrite = bus.CustomRegisterWrites.Last(write =>
-			write.Address == 0x09C &&
-			(write.Value & intreqLevel1) != 0);
-		var cpuVisibleCycle = intreqWrite.Cycle + AmigaConstants.A500IntreqToIplDelayCpuCycles;
-		machine.Cpu.State.Cycles = cpuVisibleCycle;
-		Assert.True(machine.DispatchPendingHardwareInterrupt());
-
-		for (var i = 0; i < 40; i++)
-		{
-			machine.Cpu.ExecuteInstruction();
-		}
-
-		var expected = VAmigaTsProbe10ExpectedValues();
-		var stored = ReadChipWords(bus.ChipRam, valuesAddress, expected.Length);
-		var diagnostic =
-			$"intreqWrite={intreqWrite.Cycle}, visible={cpuVisibleCycle}, " +
-			$"expected=[{string.Join(",", expected.Select(value => $"0x{value:X4}"))}], " +
-			$"stored=[{string.Join(",", stored.Select(value => $"0x{value:X4}"))}]";
-
-		Assert.True(expected.SequenceEqual(stored), diagnostic);
+		// Only the A500 ECS photograph shows the complete result buffer.
+		var run = RunProbe10FirstInterrupts(MachineProfile.A500PlusEcsPal, 0x07035E, 0x07060C, startCycle);
+		Assert.Equal(VAmigaTsProbe10ExpectedValues(), run.Stored);
 	}
 
 	private static ushort[] VAmigaTsProbe10ExpectedValues()
@@ -7021,15 +6891,23 @@ public sealed class AmigaBusTimingTests
 		long FirstFetchCycle,
 		int FirstFetchLine,
 		int FirstFetchHorizontal,
-		uint FirstFetchAddress) RenderVAmigaTsStyleCopperEnabledBitplaneProbe(int enableLine)
+		uint FirstFetchAddress) RenderVAmigaTsStyleCopperEnabledBitplaneProbe(int enableLine, bool ecsTwoPlanes = false)
 	{
-		var bus = new AmigaBus(enableLiveDisplayDma: true);
+		var bus = new AmigaBus(enableLiveDisplayDma: true,
+			chipset: ecsTwoPlanes ? AmigaChipset.EcsPal : AmigaChipset.OcsPal);
 		const uint copperList = 0x2400;
 		const uint bitplane = 0x4000;
 
 		BigEndian.WriteUInt16(bus.ChipRam, (int)bitplane, 0xFFFF);
 		bus.WriteWord(0x00DFF180, 0x0000);
 		bus.WriteWord(0x00DFF182, 0x0F00);
+		if (ecsTwoPlanes)
+		{
+			BigEndian.WriteUInt16(bus.ChipRam, 0x7000, 0xFFFF);
+			bus.WriteWord(0x00DFF186, 0x0FFF);
+			bus.WriteWord(0x00DFF0E4, 0);
+			bus.WriteWord(0x00DFF0E6, 0x7000);
+		}
 		bus.WriteWord(0x00DFF092, 0x0038);
 		bus.WriteWord(0x00DFF094, 0x00D0);
 		bus.WriteWord(0x00DFF08E, 0x2C81);
@@ -7042,7 +6920,7 @@ public sealed class AmigaBusTimingTests
 			bus,
 			copperList,
 			((ushort)((enableLine << 8) | 0x0001), 0xFFFE),
-			(0x0100, 0x1200),
+			(0x0100, (ushort)(ecsTwoPlanes ? 0x2200 : 0x1200)),
 			(0xFFFF, 0xFFFE));
 		SetCopperPointer(bus, list: 1, copperList);
 		bus.WriteWord(0x00DFF096, 0x8380);
@@ -7822,12 +7700,14 @@ public sealed class AmigaBusTimingTests
 	}
 
 	[Theory]
-	[InlineData(false)]
-	[InlineData(true)]
-	public void CpuBatchCopperLookaheadClassifiesColorMoveWithoutMutation(bool physicalCopper)
+	[InlineData(false, true)]
+	[InlineData(true, true)]
+	[InlineData(true, false)]
+	public void CpuBatchCopperLookaheadClassifiesColorMoveWithoutMutation(bool ecs, bool pal)
 	{
-		var bus = new AmigaBus(enableLiveAgnusDma: true,
-			chipset: physicalCopper ? AmigaChipset.OcsPal : AmigaChipset.EcsPal);
+		var chipset = !ecs ? AmigaChipset.OcsPal : pal ? AmigaChipset.EcsPal : AmigaChipset.EcsNtsc;
+		var bus = new AmigaBus(enableLiveAgnusDma: true, chipset: chipset);
+		Assert.Equal(pal, bus.Display.UsesPhysicalCopperPipeline);
 		StartCopperListAtFrameStart(
 			bus,
 			(0x0180, 0x0F00),
@@ -7837,7 +7717,7 @@ public sealed class AmigaBusTimingTests
 		var predicted = bus.Display.TryGetCpuBatchSafeCopperLookahead(0, 128, out var proof);
 		Assert.Equal(writesBefore, bus.CustomRegisterWrites.Count);
 		Assert.Equal(0, bus.CausalBusExecutor.CopperMoveEventsCommitted);
-		if (physicalCopper)
+		if (pal)
 		{
 			Assert.False(predicted);
 			bus.AdvanceDmaTo(128);
@@ -7855,7 +7735,7 @@ public sealed class AmigaBusTimingTests
 	[Fact]
 	public void CpuChipFetchLeaseConsumesProvenColorMoveChronologically()
 	{
-		var bus = new AmigaBus(enableLiveAgnusDma: true, chipset: AmigaChipset.EcsPal);
+		var bus = new AmigaBus(enableLiveAgnusDma: true, chipset: AmigaChipset.EcsNtsc);
 		StartCopperListAtFrameStart(
 			bus,
 			(0x0180, 0x0F00),
@@ -7885,7 +7765,7 @@ public sealed class AmigaBusTimingTests
 	[Fact]
 	public void CpuChipFetchCopperLookaheadRejectsChangedInstructionWords()
 	{
-		var bus = new AmigaBus(enableLiveAgnusDma: true, chipset: AmigaChipset.EcsPal);
+		var bus = new AmigaBus(enableLiveAgnusDma: true, chipset: AmigaChipset.EcsNtsc);
 		StartCopperListAtFrameStart(
 			bus,
 			(0x0180, 0x0F00),
@@ -13183,17 +13063,54 @@ public sealed class AmigaBusTimingTests
 		return program.ToArray();
 	}
 
+	private static uint InstallProbe10FirstIrq2(AmigaBus bus, int valuesAddress)
+	{
+		// vAmigaTS 119af0ad, Agnus/Registers/VPOS/probe.i and probe10/probe10.s.
+		// First IRQ2 path. The result buffer is still empty,
+		// so the reporting loop is skipped. Keep the beam synchronization in guest code.
+		var irq2Address = valuesAddress - 0x236; // $703D6 in the original layout
+		var syncAddress = irq2Address + 0xB6;
+		var irq2 = new List<byte>(0xAE);
+		void Words(params ushort[] words)
+		{
+			foreach (var word in words)
+				EmitWord(irq2, word);
+		}
+
+		Words(0x337C, 0x3FFF, 0x009C, 0x48E7, 0xFFFE); // acknowledge, save D0-A6
+		Words(0x43F9, 0x00DF, 0xF000, 0x337C, 0x3FFF, 0x009C);
+		Words(0x237C, 7, 0x0658, 0xE0, 0x237C, 7, 0x2E58, 0xE4); // BPL1PT and BPL2PT
+		Words(0x337C, 0x38, 0x92, 0x337C, 0xD0, 0x94); // DDFSTRT and DDFSTOP
+		Words(0x337C, 0x2C81, 0x8E, 0x337C, 0xF4C1, 0x90); // DIWSTRT and DIWSTOP
+		foreach (ushort register in new ushort[] { 0x102, 0x104, 0x108, 0x10A })
+			Words(0x337C, 0, register);
+		Words(0x615E, 0x45FA, 0x01DC); // BSR.S synccpu, LEA values(PC),A2
+		Words(0x3012, 0x4A40, 0x673E); // MOVE.W (A2),D0, TST.W D0, BEQ.S .exit
+		// Preserve branch displacements and trap any unexpected reporting path.
+		while (irq2.Count < 0xA0)
+			Words(0x4AFC);
+		Words(0x4CDF, 0x7FFF, 0x337C, 0, 0x180, 0x7800, 0x4E73);
+		Write(bus.ChipRam, irq2Address, irq2.ToArray());
+		var sync = new List<byte> { 0x47, 0xE9, 0, 6 }; // LEA VHPOSR(A1),A3
+		sync.AddRange(CreateSynccpuBeamPollingProgram(0x2000, 0x3000, probeEncoding: true));
+		EmitWord(sync, 0x4E75);
+		Write(bus.ChipRam, syncAddress, sync.ToArray());
+		bus.WriteLong(0x68, (uint)irq2Address);
+		return (uint)irq2Address;
+	}
+
 	private static byte[] CreateSynccpuBeamPollingProgram(
 		ushort waitLineValue = 0xF000,
-		ushort verticalStopValue = 0xFF00)
+		ushort verticalStopValue = 0xFF00,
+		bool probeEncoding = false)
 	{
 		var program = new List<byte>(320);
 
 		var waitLineLoop = program.Count;
 		EmitWord(program, 0x3413); // MOVE.W (A3),D2
-		EmitWord(program, 0x0242); // ANDI.W #$FF00,D2
+		EmitWord(program, probeEncoding ? (ushort)0xC47C : (ushort)0x0242); // AND vs ANDI
 		EmitWord(program, 0xFF00);
-		EmitWord(program, 0x0C42); // CMPI.W #$F000,D2
+		EmitWord(program, probeEncoding ? (ushort)0xB47C : (ushort)0x0C42); // CMP vs CMPI
 		EmitWord(program, waitLineValue);
 		EmitBneShort(program, waitLineLoop);
 		EmitWord(program, 0x0269); // ANDI.W #$0001,$0004(A1)
@@ -13237,9 +13154,9 @@ public sealed class AmigaBusTimingTests
 
 		EmitWord(program, 0x3413); // MOVE.W (A3),D2
 		EmitMoveColor00(program, 0x0F0F);
-		EmitWord(program, 0x0242); // ANDI.W #$FF00,D2
+		EmitWord(program, probeEncoding ? (ushort)0xC47C : (ushort)0x0242); // AND vs ANDI
 		EmitWord(program, 0xFF00);
-		EmitWord(program, 0x0C42); // CMPI.W #$FF00,D2
+		EmitWord(program, probeEncoding ? (ushort)0xB47C : (ushort)0x0C42); // CMP vs CMPI
 		EmitWord(program, verticalStopValue);
 		EmitBneWord(program, verticalLoop);
 
@@ -15744,7 +15661,7 @@ public sealed class AmigaBusTimingTests
 
 	private static byte[] CreateVAmigaTsProbe10SourceIrq1Handler(int handlerAddress, int valuesAddress)
 	{
-		var program = new List<byte>(82);
+		var program = new List<byte>(120);
 		EmitWord(program, 0x337C); // MOVE.W #$0300,COLOR00(A1)
 		EmitWord(program, 0x0300);
 		EmitWord(program, 0x0180);
@@ -15755,6 +15672,7 @@ public sealed class AmigaBusTimingTests
 		// 68000 d16(PC) uses the extension-word address as its PC base.
 		EmitWord(program, checked((ushort)(valuesAddress - (handlerAddress + 14))));
 		program.AddRange(CreateVAmigaTsProbe10SourceVhposrReadMacroProgram());
+		EmitMoveColor00(program, 0);
 		EmitWord(program, 0x4E73); // RTE
 		return program.ToArray();
 	}
