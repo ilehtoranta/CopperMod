@@ -9,9 +9,9 @@ namespace CopperMod.Amiga.CustomChips.Denise
 {
     internal sealed partial class Display
     {
-        // Adoption is limited to the physical OCS PAL timeline. Other chipset
+        // OCS and ECS PAL use the same physical Copper slots. Other chipset
         // counter geometries retain their existing execution path.
-        internal bool UsesPhysicalCopperPipeline => _chipset == AmigaChipset.OcsPal;
+        internal bool UsesPhysicalCopperPipeline => _chipset == AmigaChipset.OcsPal || _chipset == AmigaChipset.EcsPal;
 
         internal void NotifyBlitterCompletionSignalsChanged(long cycle)
         {
