@@ -150,6 +150,22 @@ For CPU development and tests, see the [Copper68k migration notes](docs/COPPER68
 Some integration tests require local reference programs or media. Their absence
 is not evidence that the corresponding emulation behavior has been verified.
 
+To run the native graphics tests against a legally obtained 512 KiB Kickstart
+3.1 A500 ROM (40.63), set the path locally and pass it to the test host.
+These settings apply only to this run. Keep the ROM outside the repository.
+
+```powershell
+$rom = (Resolve-Path 'D:\path\to\kickstart-3.1-a500.rom').Path
+dotnet test CopperMod.Amiga.Tests -c Release `
+  --environment "COPPER_AMIGA_KICKSTART_ROM=$rom" `
+  --environment "COPPER_AMIGA_KICKSTART_VERSION=3.1" `
+  --filter "FullyQualifiedName~KickstartRomLayersDifferentialTests.NativeGraphics|FullyQualifiedName~KickstartRomLayersDifferentialTests.NativeReplacementMonitor"
+```
+
+With both settings absent, the 26 ROM-dependent methods are skipped. With
+the ROM configured, xUnit expands their PAL, NTSC and other inputs into
+individual test cases.
+
 Package build and publication helpers are under `scripts/nuget`. Windows
 self-contained and framework-dependent player archives are produced by
 `scripts/release/publish-coppermod.ps1`; the corresponding release helper uses
