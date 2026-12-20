@@ -93,6 +93,9 @@ jobs:
       - name: Build full Amiga integration suite
         run: dotnet build CopperMod.Amiga.Tests/CopperMod.Amiga.Tests.csproj --configuration Release -p:CopperStartRoot="${{ github.workspace }}/CopperStart"
 
+      - name: Test MC68000 interpreter and Amiga bus timing
+        run: dotnet test CopperMod.Amiga.Tests/CopperMod.Amiga.Tests.csproj --configuration Release --no-build -p:CopperStartRoot="${{ github.workspace }}/CopperStart" --filter "FullyQualifiedName~CopperMod.Amiga.Tests.M68kInterpreterTests.|FullyQualifiedName~CopperMod.Amiga.Tests.AmigaBusTimingTests."
+
       - name: Test full graphics scaffold, native fonts, image profiles, DBufInfo, RastPort ABI and copper lists
         run: dotnet test CopperMod.Amiga.Tests/CopperMod.Amiga.Tests.csproj --configuration Release --no-build -p:CopperStartRoot="${{ github.workspace }}/CopperStart" --filter "FullyQualifiedName~GraphicsLibraryPortableScaffoldTests|FullyQualifiedName~NativeGraphicsFontTests|FullyQualifiedName~NativeGraphicsImageProfileTests|FullyQualifiedName~NativeGraphicsUCopperListExecAbiTests|FullyQualifiedName~DBufInfo|FullyQualifiedName~DoubleBuffer|FullyQualifiedName~NativeGraphicsRastPortBytePublicAbiTests|FullyQualifiedName~NativeGraphicsSetOutlinePenPublicAbiTests"
 

@@ -1493,8 +1493,8 @@ public sealed class M68kInterpreterTests
 			bus.CpuBusPhases,
 			(M68kBusAccessKind.CpuInstructionFetch, 0x1000u, M68kOperandSize.Word, false, 20L, 22L),
 			(M68kBusAccessKind.CpuInstructionFetch, 0x1002u, M68kOperandSize.Word, false, 22L, 24L),
-			(M68kBusAccessKind.CpuInstructionFetch, 0x1006u, M68kOperandSize.Word, false, 24L, 26L),
-			(M68kBusAccessKind.CpuInstructionFetch, 0x1008u, M68kOperandSize.Word, false, 26L, 28L));
+			(M68kBusAccessKind.CpuInstructionFetch, 0x1006u, M68kOperandSize.Word, false, 26L, 28L),
+			(M68kBusAccessKind.CpuInstructionFetch, 0x1008u, M68kOperandSize.Word, false, 28L, 30L));
 	}
 	[Fact]
 	public void DbraTakenBusSequenceSuppressesFallthroughAndPrimesTarget()
@@ -1654,7 +1654,7 @@ public sealed class M68kInterpreterTests
 			(M68kBusAccessKind.CpuInstructionFetch, 0x2002u, M68kOperandSize.Word, false, 30L, 32L));
 	}
 	[Fact]
-	public void JsrAbsoluteLongBusSequencePrefetchesFallthroughWritesStackThenPrimesTargetOpcode()
+	public void JsrAbsoluteLongFetchesTargetAroundReturnAddressWrites()
 	{
 		var bus = new CycleCountingBus();
 		Write(bus.Memory, 0x1000,
@@ -1681,10 +1681,10 @@ public sealed class M68kInterpreterTests
 			(M68kBusAccessKind.CpuInstructionFetch, 0x1000u, M68kOperandSize.Word, false, 20L, 22L),
 			(M68kBusAccessKind.CpuInstructionFetch, 0x1002u, M68kOperandSize.Word, false, 22L, 24L),
 			(M68kBusAccessKind.CpuInstructionFetch, 0x1004u, M68kOperandSize.Word, false, 24L, 26L),
-			(M68kBusAccessKind.CpuInstructionFetch, 0x1006u, M68kOperandSize.Word, false, 26L, 28L),
-			(M68kBusAccessKind.CpuDataWrite, 0x2FFEu, M68kOperandSize.Word, true, 28L, 30L),
-			(M68kBusAccessKind.CpuDataWrite, 0x2FFCu, M68kOperandSize.Word, true, 30L, 32L),
-			(M68kBusAccessKind.CpuInstructionFetch, 0x2000u, M68kOperandSize.Word, false, 32L, 34L));
+			(M68kBusAccessKind.CpuInstructionFetch, 0x2000u, M68kOperandSize.Word, false, 26L, 28L),
+			(M68kBusAccessKind.CpuDataWrite, 0x2FFCu, M68kOperandSize.Word, true, 28L, 30L),
+			(M68kBusAccessKind.CpuDataWrite, 0x2FFEu, M68kOperandSize.Word, true, 30L, 32L),
+			(M68kBusAccessKind.CpuInstructionFetch, 0x2002u, M68kOperandSize.Word, false, 32L, 34L));
 	}
 
 	[Fact]
@@ -1781,13 +1781,14 @@ public sealed class M68kInterpreterTests
 		Assert.Equal(38L, rtsStart);
 		AssertCpuPhaseSequence(
 			rtsPhases,
-			(M68kBusAccessKind.CpuDataRead, 0x2FFCu, M68kOperandSize.Long, false, 38L, 42L),
+			(M68kBusAccessKind.CpuDataRead, 0x2FFCu, M68kOperandSize.Word, false, 38L, 40L),
+			(M68kBusAccessKind.CpuDataRead, 0x2FFEu, M68kOperandSize.Word, false, 40L, 42L),
 			(M68kBusAccessKind.CpuInstructionFetch, 0x1002u, M68kOperandSize.Word, false, 42L, 44L),
 			(M68kBusAccessKind.CpuInstructionFetch, 0x1004u, M68kOperandSize.Word, false, 44L, 46L));
 	}
 
 	[Fact]
-	public void JsrAddressRegisterBusSequencePrefetchesFallthroughWritesStackThenPrimesTargetOpcode()
+	public void JsrAddressRegisterFetchesTargetAroundReturnAddressWrites()
 	{
 		var bus = new CycleCountingBus();
 		Write(bus.Memory, 0x1000,
@@ -1812,14 +1813,14 @@ public sealed class M68kInterpreterTests
 			bus.CpuBusPhases,
 			(M68kBusAccessKind.CpuInstructionFetch, 0x1000u, M68kOperandSize.Word, false, 20L, 22L),
 			(M68kBusAccessKind.CpuInstructionFetch, 0x1002u, M68kOperandSize.Word, false, 22L, 24L),
-			(M68kBusAccessKind.CpuInstructionFetch, 0x1004u, M68kOperandSize.Word, false, 24L, 26L),
-			(M68kBusAccessKind.CpuDataWrite, 0x2FFEu, M68kOperandSize.Word, true, 26L, 28L),
-			(M68kBusAccessKind.CpuDataWrite, 0x2FFCu, M68kOperandSize.Word, true, 28L, 30L),
-			(M68kBusAccessKind.CpuInstructionFetch, 0x2000u, M68kOperandSize.Word, false, 30L, 32L));
+			(M68kBusAccessKind.CpuInstructionFetch, 0x2000u, M68kOperandSize.Word, false, 24L, 26L),
+			(M68kBusAccessKind.CpuDataWrite, 0x2FFCu, M68kOperandSize.Word, true, 26L, 28L),
+			(M68kBusAccessKind.CpuDataWrite, 0x2FFEu, M68kOperandSize.Word, true, 28L, 30L),
+			(M68kBusAccessKind.CpuInstructionFetch, 0x2002u, M68kOperandSize.Word, false, 30L, 32L));
 	}
 
 	[Fact]
-	public void JsrPcDisplacementBusSequencePrefetchesFallthroughWritesStackThenPrimesTargetOpcode()
+	public void JsrPcDisplacementFetchesTargetAroundReturnAddressWrites()
 	{
 		var bus = new CycleCountingBus();
 		Write(bus.Memory, 0x1000,
@@ -1843,14 +1844,14 @@ public sealed class M68kInterpreterTests
 			bus.CpuBusPhases,
 			(M68kBusAccessKind.CpuInstructionFetch, 0x1000u, M68kOperandSize.Word, false, 20L, 22L),
 			(M68kBusAccessKind.CpuInstructionFetch, 0x1002u, M68kOperandSize.Word, false, 22L, 24L),
-			(M68kBusAccessKind.CpuInstructionFetch, 0x1004u, M68kOperandSize.Word, false, 24L, 26L),
-			(M68kBusAccessKind.CpuDataWrite, 0x2FFEu, M68kOperandSize.Word, true, 26L, 28L),
+			(M68kBusAccessKind.CpuInstructionFetch, 0x1006u, M68kOperandSize.Word, false, 26L, 28L),
 			(M68kBusAccessKind.CpuDataWrite, 0x2FFCu, M68kOperandSize.Word, true, 28L, 30L),
-			(M68kBusAccessKind.CpuInstructionFetch, 0x1006u, M68kOperandSize.Word, false, 30L, 32L));
+			(M68kBusAccessKind.CpuDataWrite, 0x2FFEu, M68kOperandSize.Word, true, 30L, 32L),
+			(M68kBusAccessKind.CpuInstructionFetch, 0x1008u, M68kOperandSize.Word, false, 32L, 34L));
 	}
 
 	[Fact]
-	public void JsrAddressDisplacementPrefetchesFallthroughBeforeStackWriteThenPrimesTarget()
+	public void JsrAddressDisplacementFetchesTargetAroundReturnAddressWrites()
 	{
 		var bus = new CycleCountingBus();
 		Write(bus.Memory, 0x1000,
@@ -1867,30 +1868,19 @@ public sealed class M68kInterpreterTests
 		cpu.State.A[0] = 0x2000;
 
 		var cycles = cpu.ExecuteInstruction();
-		var phases = bus.CpuBusPhases.ToArray();
-		var diagnostic = FormatCpuBusPhases(phases);
-		var extensionFetchIndex = Array.FindIndex(phases, phase =>
-			phase.AccessKind == M68kBusAccessKind.CpuInstructionFetch &&
-			phase.Address == 0x1002);
-		var fallthroughFetchIndex = Array.FindLastIndex(phases, phase =>
-			phase.AccessKind == M68kBusAccessKind.CpuInstructionFetch &&
-			phase.Address == 0x1004);
-		var stackWriteIndex = Array.FindIndex(phases, phase =>
-			phase.AccessKind == M68kBusAccessKind.CpuDataWrite &&
-			phase.Address == 0x2FFE);
-		var targetFetchIndex = Array.FindIndex(phases, phase =>
-			phase.AccessKind == M68kBusAccessKind.CpuInstructionFetch &&
-			phase.Address == 0x2004);
-
 		Assert.Equal(18, cycles);
 		Assert.Equal(0x2004u, cpu.State.ProgramCounter);
 		Assert.Equal(0x2FFCu, cpu.State.A[7]);
 		Assert.Equal(0x0000u, ReadWord(bus.Memory, 0x2FFC));
 		Assert.Equal(0x1004u, ReadWord(bus.Memory, 0x2FFE));
-		Assert.True(extensionFetchIndex >= 0, diagnostic);
-		Assert.True(fallthroughFetchIndex > extensionFetchIndex, diagnostic);
-		Assert.True(stackWriteIndex > fallthroughFetchIndex, diagnostic);
-		Assert.True(targetFetchIndex > stackWriteIndex, diagnostic);
+		AssertCpuPhaseSequence(
+			bus.CpuBusPhases,
+			(M68kBusAccessKind.CpuInstructionFetch, 0x1000u, M68kOperandSize.Word, false, 20L, 22L),
+			(M68kBusAccessKind.CpuInstructionFetch, 0x1002u, M68kOperandSize.Word, false, 22L, 24L),
+			(M68kBusAccessKind.CpuInstructionFetch, 0x2004u, M68kOperandSize.Word, false, 26L, 28L),
+			(M68kBusAccessKind.CpuDataWrite, 0x2FFCu, M68kOperandSize.Word, true, 28L, 30L),
+			(M68kBusAccessKind.CpuDataWrite, 0x2FFEu, M68kOperandSize.Word, true, 30L, 32L),
+			(M68kBusAccessKind.CpuInstructionFetch, 0x2006u, M68kOperandSize.Word, false, 32L, 34L));
 	}
 	[Fact]
 	public void RtsBusSequencePullsReturnAddressBeforePrimingDestination()
@@ -1917,7 +1907,8 @@ public sealed class M68kInterpreterTests
 			bus.CpuBusPhases,
 			(M68kBusAccessKind.CpuInstructionFetch, 0x1000u, M68kOperandSize.Word, false, 20L, 22L),
 			(M68kBusAccessKind.CpuInstructionFetch, 0x1002u, M68kOperandSize.Word, false, 22L, 24L),
-			(M68kBusAccessKind.CpuDataRead, 0x3000u, M68kOperandSize.Long, false, 24L, 28L),
+			(M68kBusAccessKind.CpuDataRead, 0x3000u, M68kOperandSize.Word, false, 24L, 26L),
+			(M68kBusAccessKind.CpuDataRead, 0x3002u, M68kOperandSize.Word, false, 26L, 28L),
 			(M68kBusAccessKind.CpuInstructionFetch, 0x2000u, M68kOperandSize.Word, false, 28L, 30L),
 			(M68kBusAccessKind.CpuInstructionFetch, 0x2002u, M68kOperandSize.Word, false, 30L, 32L));
 	}
@@ -2991,14 +2982,25 @@ public sealed class M68kInterpreterTests
 		Assert.Equal(20, cycles);
 		Assert.Equal(0x1234u, cpu.State.D[0] & 0xFFFF);
 	}
+
+	// A taken branch fills both queue words. Measure the instruction separately
+	// from the two chip-bus fetches paid by an empty queue after Reset.
+	private static void PrimeArithmeticQueue(AmigaBus bus, IM68kCore cpu)
+	{
+		Write(bus.ChipRam, 0x0FFC, 0x60, 0x02); // BRA.S $1000
+		cpu.Reset(0x0FFC, 0x2000);
+		cpu.State.Cycles = 20;
+		cpu.ExecuteInstruction();
+		Assert.Equal(0x1000u, cpu.State.ProgramCounter);
+	}
+
 	[Fact]
 	public void ImmediateBtstDataRegisterUsesDocumentedCyclesWithoutAddingExtensionFetchTime()
 	{
 		var bus = new AmigaBus();
 		Write(bus.ChipRam, 0x1000, 0x08, 0x00, 0x00, 0x0E); // BTST #14,D0
 		var cpu = new M68kInterpreter(bus);
-		cpu.Reset(0x1000, 0x2000);
-		cpu.State.Cycles = 20;
+		PrimeArithmeticQueue(bus, cpu);
 		cpu.State.D[0] = 0x4000;
 		var cycles = cpu.ExecuteInstruction();
 		Assert.Equal(10, cycles);
@@ -3011,8 +3013,7 @@ public sealed class M68kInterpreterTests
 		var bus = new AmigaBus();
 		Write(bus.ChipRam, 0x1000, 0x08, 0x00, 0x00, 0x0F); // BTST #15,D0
 		var cpu = new M68kInterpreter(bus);
-		cpu.Reset(0x1000, 0x2000);
-		cpu.State.Cycles = 20;
+		PrimeArithmeticQueue(bus, cpu);
 		cpu.State.D[0] = 0x8000;
 		var cycles = cpu.ExecuteInstruction();
 		Assert.Equal(10, cycles);
@@ -3025,8 +3026,7 @@ public sealed class M68kInterpreterTests
 		var bus = new AmigaBus();
 		Write(bus.ChipRam, 0x1000, 0x08, 0x00, 0x00, 0x0F); // BTST #15,D0
 		using var cpu = AmigaM68kCoreFactory.Default.Create(M68kBackendKind.AccurateM68000, bus);
-		cpu.Reset(0x1000, 0x2000);
-		cpu.State.Cycles = 20;
+		PrimeArithmeticQueue(bus, cpu);
 		cpu.State.D[0] = 0x8000;
 		var cycles = cpu.ExecuteInstruction();
 		Assert.Equal(10, cycles);
@@ -3058,8 +3058,7 @@ public sealed class M68kInterpreterTests
 		var bus = new AmigaBus();
 		Write(bus.ChipRam, 0x1000, 0xC0, 0xFC, 0x55, 0x55); // MULU.W #$5555,D0
 		var cpu = new M68kInterpreter(bus);
-		cpu.Reset(0x1000, 0x2000);
-		cpu.State.Cycles = 20;
+		PrimeArithmeticQueue(bus, cpu);
 		cpu.State.D[0] = 3;
 		var cycles = cpu.ExecuteInstruction();
 		Assert.Equal(58, cycles);
@@ -3075,8 +3074,7 @@ public sealed class M68kInterpreterTests
 		var bus = new AmigaBus();
 		Write(bus.ChipRam, 0x1000, 0xC0, 0xC1); // MULU.W D1,D0
 		var cpu = new M68kInterpreter(bus);
-		cpu.Reset(0x1000, 0x2000);
-		cpu.State.Cycles = 20;
+		PrimeArithmeticQueue(bus, cpu);
 		cpu.State.D[0] = 3;
 		cpu.State.D[1] = 0x5555;
 		var cycles = cpu.ExecuteInstruction();
@@ -3089,8 +3087,7 @@ public sealed class M68kInterpreterTests
 		var bus = new AmigaBus();
 		Write(bus.ChipRam, 0x1000, 0xC0, 0xFC, 0x00, 0x00); // MULU.W #0,D0
 		var cpu = new M68kInterpreter(bus);
-		cpu.Reset(0x1000, 0x2000);
-		cpu.State.Cycles = 20;
+		PrimeArithmeticQueue(bus, cpu);
 		cpu.State.D[0] = 0x1234;
 		var cycles = cpu.ExecuteInstruction();
 		Assert.Equal(42, cycles);
@@ -3106,8 +3103,7 @@ public sealed class M68kInterpreterTests
 		var bus = new AmigaBus();
 		Write(bus.ChipRam, 0x1000, 0x80, 0xC1); // DIVU.W D1,D0
 		var cpu = new M68kInterpreter(bus);
-		cpu.Reset(0x1000, 0x2000);
-		cpu.State.Cycles = 20;
+		PrimeArithmeticQueue(bus, cpu);
 		cpu.State.D[0] = 6;
 		cpu.State.D[1] = 3;
 		var cycles = cpu.ExecuteInstruction();
@@ -3123,8 +3119,7 @@ public sealed class M68kInterpreterTests
 		Write(bus.ChipRam, 0x1000, 0x81, 0xD0); // DIVS.W (A0),D0
 		Write(bus.ChipRam, 0x2000, 0x00, 0x03);
 		var cpu = new M68kInterpreter(bus);
-		cpu.Reset(0x1000, 0x2000);
-		cpu.State.Cycles = 20;
+		PrimeArithmeticQueue(bus, cpu);
 		cpu.State.A[0] = 0x2000;
 		cpu.State.D[0] = 0xFFFF_FFF6; // -10
 		var cycles = cpu.ExecuteInstruction();
@@ -3225,12 +3220,19 @@ public sealed class M68kInterpreterTests
 	{
 		var program = new byte[] { 0x0C, 0x39, 0x00, 0xC8, 0x00, 0xDF, 0xF0, 0x06 }; // CMPI.B #$C8,$DFF006.L
 		var bus = CreateRomProgramBus(program);
-		var expectedDataCycle = 0L;
-		_ = new AmigaBus().ReadByte(0x00DFF006, ref expectedDataCycle, AmigaBusAccessKind.CpuDataRead);
 		var cpu = new M68kInterpreter(bus);
 		cpu.Reset(0x00FC0000, 0x3000);
 		cpu.ExecuteInstruction();
-		Assert.Equal(24, cpu.State.Cycles);
+		// Four instruction words plus the first refill precede the custom
+		// read. The second refill cannot start until the next bus slot.
+		var read = Assert.Single(bus.BusAccesses, a => a.Request.Kind == AmigaBusAccessKind.CpuDataRead);
+		Assert.Equal(0x00DFF006u, read.Request.Address);
+		Assert.Equal(22L, read.GrantedCycle);
+		Assert.Equal(24L, read.CompletedCycle);
+		var refill = bus.BusAccesses.Last();
+		Assert.Equal(0x00FC000Au, refill.Request.Address);
+		Assert.Equal(26L, refill.CompletedCycle);
+		Assert.Equal(refill.CompletedCycle, cpu.State.Cycles);
 		Assert.Equal(0x00FC0008u, cpu.State.ProgramCounter);
 	}
 	[Fact]

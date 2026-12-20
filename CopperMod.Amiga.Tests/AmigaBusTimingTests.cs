@@ -9927,8 +9927,8 @@ public sealed class AmigaBusTimingTests
 			{
 				(M68kBusAccessKind.CpuInstructionFetch, handlerAddress + 14),
 				(M68kBusAccessKind.CpuInstructionFetch, handlerAddress + 16),
-				(M68kBusAccessKind.CpuInstructionFetch, handlerAddress + 18),
-				(M68kBusAccessKind.CpuDataRead, 0x00DFF006u)
+				(M68kBusAccessKind.CpuDataRead, 0x00DFF006u),
+				(M68kBusAccessKind.CpuInstructionFetch, handlerAddress + 18)
 			},
 			movePhases);
 		Assert.Equal(read.GrantedCycle, read.SampleCycle);
@@ -12591,7 +12591,7 @@ public sealed class AmigaBusTimingTests
 	}
 
 	[Fact]
-	public void DeferredCpuInternalNoBusWindowRecordsChipFetchedMultiplyAndDivide()
+	public void ChipFetchedMultiplyAndDivideRetireThroughTheExactPrefetchPipeline()
 	{
 		var bus = new AmigaBus(
 			captureBusAccesses: false,
@@ -12613,12 +12613,13 @@ public sealed class AmigaBusTimingTests
 		Assert.Equal(0x0000_000Eu, cpu.State.D[0]);
 		Assert.Equal(0x1004u, cpu.State.ProgramCounter);
 		var scheduler = bus.CaptureHardwareSchedulerSnapshot();
-		Assert.True(scheduler.DeferredCpuInternalNoBusWindowAttempts >= 2);
-		Assert.True(scheduler.DeferredCpuInternalNoBusWindowUsed >= 2);
-		Assert.True(scheduler.DeferredCpuInternalNoBusWindowTotalCycles > 0);
-		Assert.True(scheduler.DeferredCpuInternalNoBusWindowAdvancedCycles > 0);
-		Assert.Equal(1, scheduler.DeferredCpuInternalNoBusWindowMultiply);
-		Assert.Equal(1, scheduler.DeferredCpuInternalNoBusWindowDivide);
+		// The MC68000 path commits a required refill for both operations.
+		// It cannot delegate those cycles to the generic no-bus window.
+		Assert.Equal(184L, cpu.State.Cycles);
+		Assert.Equal(0, scheduler.DeferredCpuInternalNoBusWindowAttempts);
+		Assert.Equal(0, scheduler.DeferredCpuInternalNoBusWindowUsed);
+		Assert.Equal(0, scheduler.DeferredCpuInternalNoBusWindowMultiply);
+		Assert.Equal(0, scheduler.DeferredCpuInternalNoBusWindowDivide);
 	}
 
 	[Fact]
