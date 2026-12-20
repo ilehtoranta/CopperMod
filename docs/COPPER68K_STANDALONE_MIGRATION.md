@@ -1,6 +1,6 @@
 # Copper68k in CopperMod
 
-CopperMod consumes [Copper68k 1.5.36](https://www.nuget.org/packages/Copper68k/1.5.36)
+CopperMod consumes [Copper68k 1.5.38](https://www.nuget.org/packages/Copper68k/1.5.38)
 through exact NuGet references. A CopperMod build needs no Copper68k checkout.
 Keep the direct package references at the same version when upgrading.
 
