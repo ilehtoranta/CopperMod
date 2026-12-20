@@ -1,7 +1,7 @@
 using System.Runtime.CompilerServices;
 using CopperMod.Amiga;
 namespace CopperMod.Amiga.Tests;
-public sealed class M68kInterpreterTests
+public sealed partial class M68kInterpreterTests
 {
 	[Fact]
 	public void PendingRetirementSuccessorPublishesItsOriginatingFloorToWindowBus()
@@ -2250,100 +2250,6 @@ public sealed class M68kInterpreterTests
 		// WaitCycles excludes the fixed request-to-grant transfer phase; no slot was lost.
 		Assert.True(waitCycles.All(wait => wait == 0), $"waitCycles={string.Join(",", waitCycles)} | {diagnostic}");
 	}
-	[Fact(Skip = "Diagnostic probe for synccpu3 loop bus phase; enable when inspecting instruction-level prefetch placement.")]
-	public void Synccpu3LoopChipRamRmwInstructionPrefetchProfile()
-	{
-		const int iterations = 12;
-		const long initialCycle = 64;
-		var bus = new AmigaBus(captureBusAccesses: true, enableLiveAgnusDma: true);
-		WriteSynccpu3Loop(bus.ChipRam, 0x1000);
-		Write(bus.ChipRam, 0x2000, 0x00, 0x11);
-		var cpu = AmigaM68kCoreFactory.Default.Create(M68kBackendKind.AccurateM68000, bus);
-		cpu.Reset(0x1000, 0x3000);
-		cpu.State.Cycles = initialCycle;
-		cpu.State.A[3] = 0x2000;
-
-		var instructionProfiles = new List<string>();
-		for (var iteration = 0; iteration < iterations; iteration++)
-		{
-			for (var instruction = 0; instruction < 5; instruction++)
-			{
-				var startCycle = cpu.State.Cycles;
-				var pc = cpu.State.ProgramCounter;
-				var phaseStart = bus.CpuBusPhases.Count;
-				var retiredCycles = cpu.ExecuteInstruction();
-				var endCycle = cpu.State.Cycles;
-				var phases = bus.CpuBusPhases
-					.Skip(phaseStart)
-					.Select(phase =>
-						$"{phase.CpuPhase.AccessKind}:{(phase.CpuPhase.IsWrite ? "W" : "R")}:0x{phase.CpuPhase.Address:X4}@+{phase.CpuPhase.RequestedCycle - startCycle}->{phase.CpuPhase.CompletedCycle - startCycle}")
-					.ToArray();
-				if (instruction is 0 or 4)
-				{
-					instructionProfiles.Add(
-						$"i{iteration}.{instruction} pc=0x{pc:X4} start={startCycle} end={endCycle} retired={retiredCycles} elapsed={endCycle - startCycle} phases=[{string.Join(",", phases)}]");
-				}
-			}
-
-			Assert.Equal(0x1000u, cpu.State.ProgramCounter);
-		}
-
-		Assert.Fail(string.Join(Environment.NewLine, instructionProfiles));
-	}
-	[Fact(Skip = "Diagnostic comparator for the working stable-slot prefetch model; enable to inspect first bus-timeline divergence.")]
-	public void Synccpu3LoopChipRamAndiTimelineComparedToStableExpectedModel()
-	{
-		const int warmupIterations = 2;
-		const int comparedIterations = 8;
-		const long initialCycle = 64;
-		var expected = new (M68kBusAccessKind Kind, uint Address, bool IsWrite, long RequestOffset)[]
-		{
-			(M68kBusAccessKind.CpuInstructionFetch, 0x1002u, false, 0),
-			(M68kBusAccessKind.CpuDataRead, 0x2000u, false, 4),
-			(M68kBusAccessKind.CpuInstructionFetch, 0x1004u, false, 8),
-			(M68kBusAccessKind.CpuDataWrite, 0x2000u, true, 12),
-			(M68kBusAccessKind.CpuInstructionFetch, 0x1006u, false, 16),
-		};
-		var bus = new AmigaBus(captureBusAccesses: true, enableLiveAgnusDma: true);
-		WriteSynccpu3Loop(bus.ChipRam, 0x1000);
-		Write(bus.ChipRam, 0x2000, 0x00, 0x11);
-		var cpu = AmigaM68kCoreFactory.Default.Create(M68kBackendKind.AccurateM68000, bus);
-		cpu.Reset(0x1000, 0x3000);
-		cpu.State.Cycles = initialCycle;
-		cpu.State.A[3] = 0x2000;
-
-		ExecuteSynccpu3LoopIterations(cpu, warmupIterations);
-
-		var reports = new List<string>();
-		for (var iteration = 0; iteration < comparedIterations; iteration++)
-		{
-			var loopStart = cpu.State.Cycles;
-			var phaseStart = bus.CpuBusPhases.Count;
-			cpu.ExecuteInstruction();
-			for (var instruction = 1; instruction < 5; instruction++)
-			{
-				cpu.ExecuteInstruction();
-			}
-
-			Assert.Equal(0x1000u, cpu.State.ProgramCounter);
-
-			var andiPhases = bus.CpuBusPhases
-				.Skip(phaseStart)
-				.Where(phase => phase.CpuPhase.InstructionProgramCounter == 0x1000)
-				.ToArray();
-			var mismatch = FindTimelineMismatch(expected, andiPhases, loopStart);
-			var actualTimeline = FormatRelativeCpuBusPhases(andiPhases, loopStart);
-			reports.Add($"i{iteration} start={loopStart} actual=[{actualTimeline}] mismatch={mismatch ?? "none"}");
-		}
-
-		var firstMismatch = reports.FirstOrDefault(report => !report.EndsWith("mismatch=none", StringComparison.Ordinal));
-		Assert.Fail(
-			$"expected=[{FormatExpectedTimeline(expected)}]" +
-			Environment.NewLine +
-			$"firstMismatch={firstMismatch ?? "none"}" +
-			Environment.NewLine +
-			string.Join(Environment.NewLine, reports));
-	}
 	[Fact]
 	public void Synccpu3LoopChipRamRmwDataReadPhaseWalksInsideStableNineteenSlotLoop()
 	{
@@ -2717,59 +2623,6 @@ public sealed class M68kInterpreterTests
 		Assert.Equal(128, colorWrite.RequestedCycle);
 		Assert.Equal(130, colorWrite.CompletedCycle);
 		Assert.Contains("pc=0x001014:CpuDataWrite:W:0xDFF180@128-130", diagnostic);
-	}
-	[Fact(Skip = "Diagnostic probe for taken-branch target restart timing; enable to inspect target immediate fetch offset.")]
-	public void TakenBneToAndiTargetImmediateFetchRestartProfile()
-	{
-		const int iterations = 8;
-		var bus = new AmigaBus(captureBusAccesses: true, enableLiveAgnusDma: true);
-		Write(bus.ChipRam, 0x1000,
-			0x02, 0x53, 0x00, 0x1F, // ANDI.W #$001F,(A3)
-			0x66, 0xFA);             // BNE.S back to ANDI
-		Write(bus.ChipRam, 0x2000, 0x00, 0x11);
-		var cpu = AmigaM68kCoreFactory.Default.Create(M68kBackendKind.AccurateM68000, bus);
-		cpu.Reset(0x1000, 0x3000);
-		cpu.State.Cycles = 64;
-		cpu.State.A[3] = 0x2000;
-
-		var reports = new List<string>();
-		for (var iteration = 0; iteration < iterations; iteration++)
-		{
-			var andiStart = cpu.State.Cycles;
-			var andiPhaseStart = bus.CpuBusPhases.Count;
-			var andiCycles = cpu.ExecuteInstruction();
-			var andiPhases = bus.CpuBusPhases.Skip(andiPhaseStart).ToArray();
-			Assert.Equal(0x1004u, cpu.State.ProgramCounter);
-
-			var branchStart = cpu.State.Cycles;
-			var branchPhaseStart = bus.CpuBusPhases.Count;
-			var branchCycles = cpu.ExecuteInstruction();
-			var branchPhases = bus.CpuBusPhases.Skip(branchPhaseStart).ToArray();
-			Assert.Equal(0x1000u, cpu.State.ProgramCounter);
-
-			var immediateFetch = andiPhases.FirstOrDefault(phase =>
-				phase.CpuPhase.AccessKind == M68kBusAccessKind.CpuInstructionFetch &&
-				phase.CpuPhase.Address == 0x1002);
-			var dataRead = andiPhases.FirstOrDefault(phase =>
-				phase.CpuPhase.AccessKind == M68kBusAccessKind.CpuDataRead &&
-				phase.CpuPhase.Address == 0x2000);
-			var targetOpcodeFetch = branchPhases.FirstOrDefault(phase =>
-				phase.CpuPhase.AccessKind == M68kBusAccessKind.CpuInstructionFetch &&
-				phase.CpuPhase.Address == 0x1000);
-			var targetImmediateFetchDuringBranch = branchPhases.FirstOrDefault(phase =>
-				phase.CpuPhase.AccessKind == M68kBusAccessKind.CpuInstructionFetch &&
-				phase.CpuPhase.Address == 0x1002);
-
-			reports.Add(
-				$"i{iteration} andiStart={andiStart} andiCycles={andiCycles} " +
-				$"imm={FormatRelativeCpuBusPhase(immediateFetch, andiStart)} " +
-				$"read={FormatRelativeCpuBusPhase(dataRead, andiStart)} " +
-				$"branchStart={branchStart} branchCycles={branchCycles} " +
-				$"target={FormatRelativeCpuBusPhase(targetOpcodeFetch, branchStart)} " +
-				$"branchImm={FormatRelativeCpuBusPhase(targetImmediateFetchDuringBranch, branchStart)}");
-		}
-
-		Assert.Fail(string.Join(Environment.NewLine, reports));
 	}
 	[Fact]
 	public void WarmedAndiMemoryTargetPrefetchesAroundRequiredDataAccesses()
@@ -4068,42 +3921,6 @@ public sealed class M68kInterpreterTests
 			$"{phase.CpuPhase.AccessKind}:0x{phase.CpuPhase.Address:X6}@{phase.CpuPhase.RequestedCycle}-{phase.CpuPhase.CompletedCycle}"));
 		return $"before[{FormatState(before)}] after[{FormatState(after)}] phases[{phaseText}]";
 	}
-	private static string? FindTimelineMismatch(
-		IReadOnlyList<(M68kBusAccessKind Kind, uint Address, bool IsWrite, long RequestOffset)> expected,
-		IReadOnlyList<AmigaCpuBusPhaseTrace> actual,
-		long loopStart)
-	{
-		if (actual.Count != expected.Count)
-		{
-			return $"count expected={expected.Count} actual={actual.Count}";
-		}
-
-		for (var i = 0; i < expected.Count; i++)
-		{
-			var expectedPhase = expected[i];
-			var actualPhase = actual[i].CpuPhase;
-			var actualOffset = actualPhase.RequestedCycle - loopStart;
-			if (actualPhase.AccessKind != expectedPhase.Kind ||
-				actualPhase.Address != expectedPhase.Address ||
-				actualPhase.IsWrite != expectedPhase.IsWrite ||
-				actualOffset != expectedPhase.RequestOffset)
-			{
-				return $"index={i} expected={FormatExpectedTimelineEntry(expectedPhase)} actual={FormatRelativeCpuBusPhase(actual[i], loopStart)}";
-			}
-		}
-
-		return null;
-	}
-	private static string FormatExpectedTimeline(
-		IEnumerable<(M68kBusAccessKind Kind, uint Address, bool IsWrite, long RequestOffset)> phases)
-		=> string.Join(",", phases.Select(FormatExpectedTimelineEntry));
-	private static string FormatExpectedTimelineEntry(
-		(M68kBusAccessKind Kind, uint Address, bool IsWrite, long RequestOffset) phase)
-		=> $"{phase.Kind}:{(phase.IsWrite ? "W" : "R")}:0x{phase.Address:X6}@+{phase.RequestOffset}";
-	private static string FormatRelativeCpuBusPhases(IEnumerable<AmigaCpuBusPhaseTrace> phases, long baseCycle)
-		=> string.Join(",", phases.Select(phase => FormatRelativeCpuBusPhase(phase, baseCycle)));
-	private static string FormatRelativeCpuBusPhase(AmigaCpuBusPhaseTrace phase, long baseCycle)
-		=> $"{phase.CpuPhase.AccessKind}:{(phase.CpuPhase.IsWrite ? "W" : "R")}:0x{phase.CpuPhase.Address:X6}@+{phase.CpuPhase.RequestedCycle - baseCycle}->{phase.CpuPhase.CompletedCycle - baseCycle}";
 	private static void AssertCpuPhaseSequence(
 		IReadOnlyList<M68kCpuBusPhase> actual,
 		params (M68kBusAccessKind Kind, uint Address, M68kOperandSize Size, bool IsWrite, long RequestedCycle, long CompletedCycle)[] expected)
