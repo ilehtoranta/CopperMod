@@ -2006,8 +2006,8 @@ public sealed class M68kInterpreterTests
 			$"actualCycles={cpu.State.Cycles - 20}, retired={string.Join("/", retiredCycles)}, recentBus={string.Join(",", bus.BusAccesses.Select(access => $"{access.Request.Kind}:{(access.Request.IsWrite ? "W" : "R")}:0x{access.Request.Address:X6}@{access.GrantedCycle}").TakeLast(16))}");
 		Assert.Equal(0x1000u, cpu.State.ProgramCounter);
 	}
-	[Fact(Skip = "Documents unresolved AmigaBus CPU request phase: disabling live DMA still produces the chip-RAM 36/40-cycle data-read cadence.")]
-	public void Synccpu3LoopAmigaBusWithoutLiveDmaDataReadRequestPhaseStaysStableAfterPrefetchWarmup()
+	[Fact]
+	public void Synccpu3LoopAmigaBusWithoutLiveDmaDataReadRequestsAccountForRefresh()
 	{
 		const int iterations = 32;
 		var bus = new AmigaBus(captureBusAccesses: true, enableLiveAgnusDma: false);
@@ -2021,13 +2021,8 @@ public sealed class M68kInterpreterTests
 		ExecuteSynccpu3LoopIterations(cpu, iterations);
 
 		var reads = GetSynccpu3DataReads(bus, 0x2000).ToArray();
-		var requestDeltas = GetRequestDeltas(reads);
-		var diagnostic = BuildSynccpu3ReadPhaseDiagnostic(bus, reads);
-
 		Assert.Equal(iterations, reads.Length);
-		Assert.True(
-			requestDeltas.Skip(1).All(delta => delta == 38),
-			$"requestDeltas={string.Join(",", requestDeltas)} | {diagnostic}");
+		AssertPalRefreshCadence(bus, reads, firstRequest: 64 + 12, period: 16 + 3 * 4 + 10);
 	}
 	[Fact]
 	public void Synccpu3LoopAmigaBusRealFastRamDataReadRequestPhaseStaysStableAfterPrefetchWarmup()
@@ -2066,8 +2061,8 @@ public sealed class M68kInterpreterTests
 			requestDeltas.Skip(1).All(delta => delta == 38),
 			$"requestDeltas={string.Join(",", requestDeltas)} | {diagnostic}");
 	}
-	[Fact(Skip = "Documents unresolved chip-RAM RMW loop phase: target instruction fetch request cadence shows 36/40 excursions before settling.")]
-	public void Synccpu3LoopChipRamInstructionFetchRequestPhaseStaysStableAfterPrefetchWarmup()
+	[Fact]
+	public void Synccpu3LoopChipRamInstructionFetchRequestsAccountForRefresh()
 	{
 		const int iterations = 32;
 		var bus = new AmigaBus(captureBusAccesses: true, enableLiveAgnusDma: true);
@@ -2081,16 +2076,11 @@ public sealed class M68kInterpreterTests
 		ExecuteSynccpu3LoopIterations(cpu, iterations);
 
 		var fetches = GetInstructionFetches(bus, address: 0x1000, instructionProgramCounter: 0x100A).ToArray();
-		var requestDeltas = GetRequestDeltas(fetches);
-		var diagnostic = BuildCpuPhaseCadenceDiagnostic(bus, fetches);
-
 		Assert.Equal(iterations, fetches.Length);
-		Assert.True(
-			requestDeltas.Skip(1).All(delta => delta == 38),
-			$"requestDeltas={string.Join(",", requestDeltas)} | {diagnostic}");
+		AssertPalRefreshCadence(bus, fetches, firstRequest: 64 + 38, period: 16 + 3 * 4 + 10);
 	}
-	[Fact(Skip = "Documents unresolved chip-RAM RMW loop phase: ANDI.W memory writeback request cadence keeps 36/40/42 excursions.")]
-	public void Synccpu3LoopChipRamDataWriteRequestPhaseStaysStableAfterPrefetchWarmup()
+	[Fact]
+	public void Synccpu3LoopChipRamDataWriteRequestsAccountForRefresh()
 	{
 		const int iterations = 32;
 		var bus = new AmigaBus(captureBusAccesses: true, enableLiveAgnusDma: true);
@@ -2108,13 +2098,8 @@ public sealed class M68kInterpreterTests
 			address: 0x2000,
 			instructionProgramCounter: 0x1000,
 			M68kBusAccessKind.CpuDataWrite).ToArray();
-		var requestDeltas = GetRequestDeltas(writes);
-		var diagnostic = BuildCpuPhaseCadenceDiagnostic(bus, writes);
-
 		Assert.Equal(iterations, writes.Length);
-		Assert.True(
-			requestDeltas.Skip(1).All(delta => delta == 38),
-			$"requestDeltas={string.Join(",", requestDeltas)} | {diagnostic}");
+		AssertPalRefreshCadence(bus, writes, firstRequest: 64 + 20, period: 16 + 3 * 4 + 10);
 	}
 	[Fact]
 	public void Synccpu2LoopRetiresAndRequestsVhposrEvery26Cycles()
@@ -2212,8 +2197,8 @@ public sealed class M68kInterpreterTests
 			requestDeltas.Skip(2).Distinct().Count() == 1,
 			$"requestDeltas={string.Join(",", requestDeltas)} | {diagnostic}");
 	}
-	[Fact(Skip = "Documents the old full-target-prefetch cadence assumption; one-word Bcc target prime intentionally produces a 24/28-cycle target-fetch cadence.")]
-	public void Synccpu3LoopChipRamInstructionOnlyShapeBranchFetchRequestPhaseStaysStableAfterPrefetchWarmup()
+	[Fact]
+	public void Synccpu3LoopChipRamInstructionOnlyShapeBranchFetchRequestsAccountForRefresh()
 	{
 		const int iterations = 32;
 		const int instructionsPerIteration = 5;
@@ -2226,13 +2211,8 @@ public sealed class M68kInterpreterTests
 		ExecuteLoopIterations(cpu, iterations, instructionsPerIteration);
 
 		var fetches = GetInstructionFetches(bus, address: 0x1000, instructionProgramCounter: 0x1008).ToArray();
-		var requestDeltas = GetRequestDeltas(fetches);
-		var diagnostic = BuildCpuPhaseCadenceDiagnostic(bus, fetches);
-
 		Assert.Equal(iterations, fetches.Length);
-		Assert.True(
-			requestDeltas.Skip(4).Distinct().Count() == 1,
-			$"requestDeltas={string.Join(",", requestDeltas)} | {diagnostic}");
+		AssertPalRefreshCadence(bus, fetches, firstRequest: 64 + 24, period: 4 * 4 + 10);
 	}
 	[Fact]
 	public void Synccpu3LoopChipRamDataReadRequestGrantAndCompletionCadenceWalkTogether()
@@ -2846,8 +2826,8 @@ public sealed class M68kInterpreterTests
 		Assert.True(dataRead.CpuPhase.CompletedCycle <= followingFetch.CpuPhase.RequestedCycle, diagnostic);
 		Assert.True(followingFetch.CpuPhase.CompletedCycle <= dataWrite.CpuPhase.RequestedCycle, diagnostic);
 	}
-	[Fact(Skip = "Documents unresolved synccpu3 loop bus-request phase: current chip-RAM reads use a 36/40-cycle cadence instead of a simple 38-cycle cadence.")]
-	public void Synccpu3LoopChipRamDataReadRequestPhaseStaysStableAcrossIterations()
+	[Fact]
+	public void Synccpu3LoopChipRamDataReadRequestsAccountForRefresh()
 	{
 		const int iterations = 32;
 		var bus = new AmigaBus(captureBusAccesses: true, enableLiveAgnusDma: true);
@@ -2861,16 +2841,11 @@ public sealed class M68kInterpreterTests
 		ExecuteSynccpu3LoopIterations(cpu, iterations);
 
 		var reads = GetSynccpu3DataReads(bus, 0x2000).ToArray();
-		var requestDeltas = GetRequestDeltas(reads);
-		var diagnostic = BuildSynccpu3ReadPhaseDiagnostic(bus, reads);
-
 		Assert.Equal(iterations, reads.Length);
-		Assert.True(
-			requestDeltas.All(delta => delta == 38),
-			$"requestDeltas={string.Join(",", requestDeltas)} | {diagnostic}");
+		AssertPalRefreshCadence(bus, reads, firstRequest: 64 + 12, period: 16 + 3 * 4 + 10);
 	}
-	[Fact(Skip = "Documents unresolved synccpu3 loop bus-request phase: VHPOSR reads match the chip-RAM 36/40-cycle cadence, so this is not custom-register specific.")]
-	public void Synccpu3LoopVhposrDataReadRequestPhaseStaysStableAcrossIterations()
+	[Fact]
+	public void Synccpu3LoopVhposrDataReadRequestsAccountForRefresh()
 	{
 		const int iterations = 16;
 		var bus = new AmigaBus(captureBusAccesses: true, enableLiveAgnusDma: true);
@@ -2883,13 +2858,8 @@ public sealed class M68kInterpreterTests
 		ExecuteSynccpu3LoopIterations(cpu, iterations);
 
 		var reads = GetSynccpu3DataReads(bus, 0x00DFF006).ToArray();
-		var requestDeltas = GetRequestDeltas(reads);
-		var diagnostic = BuildSynccpu3ReadPhaseDiagnostic(bus, reads);
-
 		Assert.Equal(iterations, reads.Length);
-		Assert.True(
-			requestDeltas.All(delta => delta == 38),
-			$"requestDeltas={string.Join(",", requestDeltas)} | {diagnostic}");
+		AssertPalRefreshCadence(bus, reads, firstRequest: 240L * AmigaConstants.A500PalCpuCyclesPerRasterLine + 64 + 12, period: 16 + 3 * 4 + 10);
 	}
 	[Fact]
 	public void AndiWordMemoryDestinationPrefetchesFallthroughBeforeWriteBack()
@@ -3718,6 +3688,42 @@ public sealed class M68kInterpreterTests
 			scalar.ExecuteInstruction();
 			planned.ExecuteInstruction();
 		}
+	}
+	// MC68000 User's Manual §8: ANDI.W (An) costs 12 + 4 clocks, NOP 4,
+	// taken BNE.S/BRA.S 10. These are uncontended periods, not wall time.
+	// Amiga Hardware Reference Manual ch. 6 reserves four refresh slots per line.
+	// In our PAL slot coordinates these fixtures hit the first one on each
+	// crossed line. The stalled fetch shifts subsequent requests by one CCK.
+	private static void AssertPalRefreshCadence(
+		AmigaBus bus, AmigaCpuBusPhaseTrace[] samples, long firstRequest, int period)
+	{
+		const int line = 227 * 2;
+		const int cck = 2;
+		var nextLine = (firstRequest / line + 1) * line;
+		var expected = firstRequest;
+		var stalls = bus.CpuBusPhases
+			.Where(p => p.BusAccess is { WaitCycles: > 0 })
+			.ToArray();
+		var stallIndex = 0;
+		foreach (var sample in samples)
+		{
+			// A delayed transfer cannot change its own request timestamp.
+			if (expected > nextLine - cck)
+			{
+				Assert.True(stallIndex < stalls.Length, $"Missing refresh delay at cycle {nextLine}");
+				var stall = stalls[stallIndex++];
+				Assert.Equal(M68kBusAccessKind.CpuInstructionFetch, stall.CpuPhase.AccessKind);
+				Assert.Equal(nextLine - cck, stall.CpuPhase.RequestedCycle);
+				Assert.Equal(nextLine + cck, GetGrantCycle(stall));
+				expected += cck;
+				nextLine += line;
+			}
+
+			Assert.Equal(expected, sample.CpuPhase.RequestedCycle);
+			expected += period;
+		}
+
+		Assert.Equal(stalls.Length, stallIndex);
 	}
 	private static void WriteSynccpu3Loop(byte[] memory, int address)
 	{
