@@ -8520,6 +8520,28 @@ public sealed class AmigaBusTimingTests
 	}
 
 	[Fact]
+	public void CpuBoundaryRetiresAcceptedCopperWordWithLiveAgnusDmaDisabled()
+	{
+		var bus = new AmigaBus(enableLiveAgnusDma: false);
+		WriteCopperList(bus, 0x1000, (0x0180, 0x0123), (0xFFFF, 0xFFFE));
+		bus.WriteWord(0xDFF082, 0x1000);
+		bus.WriteWord(0xDFF088, 0);
+		bus.WriteWord(0xDFF096, 0x8280);
+		Assert.Equal(long.MaxValue, bus.GetNextCpuVisibleAgnusEventCycle(0, 100));
+
+		// Accept the first word at cycle 0. Only its output is due one slot later.
+		bus.Display.AdvanceLiveDmaTo(0);
+		const long output = 2;
+		Assert.Equal(output, bus.Display.NextAcceptedDisplayWordCycle);
+		Assert.Equal(long.MaxValue, bus.GetNextCpuVisibleAgnusEventCycle(0, output - 1));
+		Assert.Equal(output, bus.GetNextCpuVisibleAgnusEventCycle(0, output + 2));
+		Assert.Equal(output, bus.GetNextCpuVisibleAgnusEventCycle(output, output));
+		bus.AdvanceHardwareEventsTo(output + 2);
+		Assert.Single(bus.BusAccesses, a => a.Request.Requester == AmigaBusRequester.Copper &&
+			a.GrantedCycle == output);
+	}
+
+	[Fact]
 	public void SlotKernelCpuBoundaryWakesForAcceptedBitplaneWordWithCopperDisabled()
 	{
 		var bus = new AmigaBus(agnusBusArbitration: AgnusBusArbitrationMode.SlotKernel,

@@ -44,8 +44,10 @@ public sealed class KickstartRomCyberGraphicsCorpusTests
 		Assert.Equal(boot.CyberGraphics.LibraryBase, cpu.State.D[0]);
 	}
 
-	[Fact]
-	public void CyberGraphicsOpenLibraryProbeIsAvailableToRealKickstart()
+	[Theory]
+	[InlineData(true)]
+	[InlineData(false)]
+	public void CyberGraphicsOpenLibraryProbeIsAvailableToRealKickstart(bool liveDma)
 	{
 		if (!TryLoadConfiguredRom(out var rom, out var version, out var description))
 		{
@@ -58,7 +60,7 @@ public sealed class KickstartRomCyberGraphicsCorpusTests
 			.WithCpu(AmigaM68kCoreFactory.Default, M68kBackendKind.AccurateM68040)
 			.WithRtgVram(16L * 1024 * 1024)
 			.WithKickstart(KickstartConfiguration.FromRomImage(version, rom))
-			.WithLiveAgnusDma(true));
+			.WithLiveAgnusDma(liveDma));
 		var boot = new AmigaBootController(machine);
 		boot.StartKickstartRomBoot(CreateCyberGraphicsOpenLibraryProbeAdf());
 
