@@ -147,6 +147,10 @@ public sealed class AutoconfigBusTests
 		bus.ConfigureAutoconfigRtgForHost();
 		var board = Assert.IsType<AutoconfigRtgBoard>(bus.AutoconfigRtg);
 		var diagBase = board.ConfiguredBase + (uint)CyberGraphicsRtgFirmware.DiagAreaOffset;
+		var bootPoint = bus.ReadWord(diagBase + 6);
+		Assert.InRange((int)bootPoint, 14, CyberGraphicsRtgFirmware.DiagAreaCopySize - 4);
+		Assert.Equal(0x70004E75u, bus.ReadLong(diagBase + bootPoint));
+
 		const uint copyBase = 0x3000;
 		for (var offset = 0; offset < CyberGraphicsRtgFirmware.DiagAreaCopySize; offset++)
 		{

@@ -14,6 +14,7 @@ namespace CopperMod.Amiga.Video.Rtg.CyberGraphics
         internal const int DiagAreaOffset = 0x4000;
         internal const int DiagAreaCopySize = 0x1000;
         internal const int DiagPointOffset = 0x20;
+        internal const int BootPointOffset = 0x28;
         internal const int ResidentOffset = 0x40;
         internal const int NameOffset = 0x100;
         internal const int IdStringOffset = 0x120;
@@ -157,6 +158,10 @@ namespace CopperMod.Amiga.Video.Rtg.CyberGraphics
             rom[DiagAreaOffset] = 0x90;
             WriteUInt16(rom, DiagAreaOffset + 0x02, DiagAreaCopySize);
             WriteUInt16(rom, DiagAreaOffset + 0x04, DiagPointOffset);
+            // Kickstart 3.1 skips the diagnostic image if da_BootPoint is zero.
+            WriteUInt16(rom, DiagAreaOffset + 0x06, BootPointOffset);
+            WriteUInt16(rom, DiagAreaOffset + BootPointOffset, 0x7000); // MOVEQ #0,D0 (no boot device)
+            WriteUInt16(rom, DiagAreaOffset + BootPointOffset + 2, 0x4E75); // RTS
             WriteUInt16(rom, DiagAreaOffset + 0x08, NameOffset);
             WriteReturnStub(rom, DiagPointOffset);
             WriteReturnStub(rom, ResidentInitOffset);
