@@ -166,19 +166,43 @@ With both settings absent, the 26 ROM-dependent methods are skipped. With
 the ROM configured, xUnit expands their PAL, NTSC and other inputs into
 individual test cases.
 
-For the full Amiga suite, keep the 3.1 settings above and supply a separate
-A1200 Kickstart 3.0 ROM (39.106) for the PAL and NTSC empty-disk tests.
+### Full Amiga integration suite
+
+Run the unfiltered Release suite with both legally obtained raw ROMs outside
+the checkout. Use PowerShell 7 and the same dependency checkouts as CI.
 
 ```powershell
-$a1200 = (Resolve-Path 'D:\path\to\kickstart-3.0-a1200.rom').Path
-dotnet test CopperMod.Amiga.Tests -c Release `
-  --environment "COPPER_AMIGA_KICKSTART_ROM=$rom" `
-  --environment "COPPER_AMIGA_KICKSTART_VERSION=3.1" `
-  --environment "COPPER_AMIGA_A1200_KICKSTART_30_ROM=$a1200"
+./scripts/test-amiga-full.ps1 -Kickstart31 'D:\path\to\kickstart-3.1-a500.rom' `
+  -Kickstart30 'D:\path\to\kickstart-3.0-a1200.rom'
 ```
 
-The A1200 tests prefer the dedicated path. They also accept the shared ROM
-when its version is set to 3.0. Without either selection they report a skip.
+The script also accepts `COPPER_AMIGA_KICKSTART_ROM` (A500 40.63) and
+`COPPER_AMIGA_A1200_KICKSTART_30_ROM` (A1200 39.106) as defaults. It sets
+the shared version to 3.1 for the test host. Use `-CopperStartRoot`,
+`-CopperFSRoot` and `-CopperSharp68kRoot` for nonstandard checkout paths.
+
+The command checks ROM lengths and revision headers, then requires a successful
+test process and a complete TRX report with every case passing. Any failure,
+skip or total below the 21,478-case baseline fails the run. New tests can
+increase the total. Each run writes `artifacts/amiga-full/<run-id>/full.trx`.
+Keep these reports private because test output can include local paths.
+
+For GitHub Actions, configure an isolated Windows runner with the `amiga-roms`
+label, PowerShell 7, and both ROM path variables in its service environment.
+Use a runner restricted to trusted workflows on `main`. Keep the ROMs outside
+the runner workspace. The job uses the existing `COPPERSTART_READ_TOKEN` and
+the dependency revisions from the regular build. It does not upload ROMs or
+TRX files.
+
+- For a manual run, select **CI → Run workflow** on `main` and enable
+  **Run the full Amiga suite on main with runner-local ROMs**.
+- To run on every push to `main`, set the repository variable
+  `AMIGA_FULL_ON_MAIN` to `true` after provisioning the runner.
+- Pull requests run the ROM-free report validation tests on hosted CI.
+  The ROM-backed job is excluded from pull requests.
+
+For standalone A1200 tests the shared ROM with version 3.0 remains a fallback.
+Without a compatible selection those tests report a skip.
 
 Package build and publication helpers are under `scripts/nuget`. Windows
 self-contained and framework-dependent player archives are produced by
