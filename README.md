@@ -166,6 +166,20 @@ With both settings absent, the 26 ROM-dependent methods are skipped. With
 the ROM configured, xUnit expands their PAL, NTSC and other inputs into
 individual test cases.
 
+For the full Amiga suite, keep the 3.1 settings above and supply a separate
+A1200 Kickstart 3.0 ROM (39.106) for the PAL and NTSC empty-disk tests.
+
+```powershell
+$a1200 = (Resolve-Path 'D:\path\to\kickstart-3.0-a1200.rom').Path
+dotnet test CopperMod.Amiga.Tests -c Release `
+  --environment "COPPER_AMIGA_KICKSTART_ROM=$rom" `
+  --environment "COPPER_AMIGA_KICKSTART_VERSION=3.1" `
+  --environment "COPPER_AMIGA_A1200_KICKSTART_30_ROM=$a1200"
+```
+
+The A1200 tests prefer the dedicated path. They also accept the shared ROM
+when its version is set to 3.0. Without either selection they report a skip.
+
 Package build and publication helpers are under `scripts/nuget`. Windows
 self-contained and framework-dependent player archives are produced by
 `scripts/release/publish-coppermod.ps1`; the corresponding release helper uses
