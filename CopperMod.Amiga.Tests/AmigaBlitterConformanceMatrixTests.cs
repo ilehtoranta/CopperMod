@@ -356,7 +356,7 @@ public sealed class AmigaBlitterConformanceMatrixTests
 
 	[Theory]
 	[MemberData(nameof(LineTextureRows))]
-	public void BlitterLineTextureStartPhaseMatchesHrmReference(object rowObject)
+	public void BlitterLineTextureStartsAtBShiftAndWrapsAfterBitZero(object rowObject)
 	{
 		var row = Assert.IsType<LineTextureRow>(rowObject);
 		var bus = new AmigaBus();
@@ -364,10 +364,36 @@ public sealed class AmigaBlitterConformanceMatrixTests
 		var bltcon1 = (ushort)(0x0001 | (row.ShiftB << 12));
 
 		ConfigureLineBlit(bus, baseAddress, LineRowStride, bltcon1, texture: 0x8000);
-		bus.WriteWord(0x00DFF058, 0x0042);
-		RunBlitterUntilIdle(bus);
+		StartBlitAndRun(bus, widthWords: 2, height: 17);
 
-		Assert.Equal(row.ShiftB == 0, IsLinePixelSet(bus, baseAddress, LineRowStride, 0, 0));
+		// HRM, Register Summary for Line Mode. Only bit 15 is set.
+		// It appears first for BSH=15, otherwise immediately after bit 0.
+		var first = row.ShiftB == 15 ? 0 : row.ShiftB + 1;
+		for (var dot = 0; dot < 17; dot++)
+		{
+			Assert.Equal(dot == first || dot == first + 16,
+				IsLinePixelSet(bus, baseAddress, LineRowStride, dot, dot));
+		}
+	}
+
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public void BlitterLineTexturePreservesClippedKickstartDrawPhase(bool bounded)
+	{
+		var bus = new AmigaBus(captureBusAccesses: true, enableLiveAgnusDma: false);
+		bus.SetBlitterAdvanceMode(bounded ? BlitterAdvanceMode.Bounded : BlitterAdvanceMode.Reference);
+		bus.Blitter.SetBoundedExtendedModesEnabledForTest(bounded);
+
+		// Kickstart 40.63 clips a JAM2 line from x=2..9 to x=7..9.
+		// Five omitted dots leave BSH=10. A640 bits 10,9,8 are 1,1,0.
+		WriteWord(bus, DestinationD, 0xE6E6);
+		ConfigureLineBlit(bus, DestinationD, rowStride: 4, bltcon1: 0xA051,
+			texture: 0xA640, initialAccumulator: -4, aModulo: -8);
+		bus.WriteWord(0x00DFF040, 0x7BCA); // Start at x=7, copy B through the A mask.
+		StartBlitAndRun(bus, widthWords: 2, height: 3);
+
+		Assert.Equal(0xE7A6, ReadWord(bus, DestinationD));
 	}
 
 	[Fact]
@@ -771,7 +797,7 @@ public sealed class AmigaBlitterConformanceMatrixTests
 			bus,
 			baseAddress,
 			LineRowStride,
-			bltcon1: 0x0001,
+			bltcon1: 0xF001,
 			bModulo: 2,
 			channelMask: 0x0F00);
 
@@ -1068,7 +1094,7 @@ public sealed class AmigaBlitterConformanceMatrixTests
 		var baseAddress = DestinationD + 0x3000;
 		WriteWord(bus, SourceB, 0x8000);
 		WriteWord(bus, SourceB + 2, 0x4000);
-		ConfigureLineBlit(bus, baseAddress, LineRowStride, bltcon1: 0x0001, bModulo: 2, channelMask: 0x0F00);
+		ConfigureLineBlit(bus, baseAddress, LineRowStride, bltcon1: 0xF001, bModulo: 2, channelMask: 0x0F00);
 
 		bus.WriteWord(0x00DFF058, 0x0082);
 		RunBlitterUntilIdle(bus);

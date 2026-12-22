@@ -3926,6 +3926,14 @@ namespace CopperMod.Amiga.CustomChips.Blitter
             _lineMicroOpNextCycle += waitCycles;
         }
 
+        // In line mode BLTCON1.BSH is a bit number in BLTBDAT (0 = LSB).
+        // Each dot selects the next lower bit, wrapping from bit 0 to bit 15.
+        private ushort GetLineTexture()
+        {
+            var bit = (_shiftB - _lineIndex) & 0x0F;
+            return (_dataB & (1 << bit)) != 0 ? ushort.MaxValue : (ushort)0;
+        }
+
         private void EnsureLineMicroOpOutputReady()
         {
             if (_lineMicroOpOutputReady)
@@ -3934,8 +3942,7 @@ namespace CopperMod.Amiga.CustomChips.Blitter
             }
 
             var lineMask = RotateRight(_dataA, _lineBit);
-            var textureBit = (_dataB & (0x8000 >> ((_shiftB + _lineIndex) & 0x0F))) != 0;
-            var texture = textureBit ? (ushort)0xFFFF : (ushort)0;
+            var texture = GetLineTexture();
             _lineMicroOpOutput = ExecuteLineFromSourceLatches(lineMask, texture, _lineMicroOpSourceC);
             if (_lineMicroOpOutput != 0)
             {
@@ -4396,8 +4403,7 @@ namespace CopperMod.Amiga.CustomChips.Blitter
 
                 nextCycle = Math.Max(nextCycle, sourceCAccess.CompletedCycle);
                 var lineMask = RotateRight(_dataA, _lineBit);
-                var textureBit = (_dataB & (0x8000 >> ((_shiftB + _lineIndex) & 0x0F))) != 0;
-                var texture = textureBit ? (ushort)0xFFFF : (ushort)0;
+                var texture = GetLineTexture();
                 var output = ExecuteLineFromSourceLatches(lineMask, texture, sourceC);
 
                 if (output != 0)
