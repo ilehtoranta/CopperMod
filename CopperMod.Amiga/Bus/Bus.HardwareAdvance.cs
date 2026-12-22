@@ -391,7 +391,9 @@ namespace CopperMod.Amiga.Bus
         {
             if (!LiveAgnusDmaEnabled)
             {
-                return long.MaxValue;
+                // Even with the general clock disabled, CPU arbitration can
+                // leave an accepted display word with an immutable OUT cycle.
+                return GetNextAgnusEventCycle(currentCycle, targetCycle);
             }
 
             var wake = Display.GetNextLiveCopperWakeCandidateCycle(currentCycle, targetCycle) ?? long.MaxValue;
