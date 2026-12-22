@@ -8,22 +8,32 @@ namespace CopperMod.Amiga.Tests;
 /// </summary>
 public sealed class A1200Kickstart30CorpusTests
 {
+    private const string A1200RomPathVariable = "COPPER_AMIGA_A1200_KICKSTART_30_ROM";
     private const string RomPathVariable = "COPPER_AMIGA_KICKSTART_ROM";
     private const string RomVersionVariable = "COPPER_AMIGA_KICKSTART_VERSION";
     private readonly ITestOutputHelper _output;
 
     public A1200Kickstart30CorpusTests(ITestOutputHelper output) => _output = output;
 
-    [Theory]
+    public sealed class A1200RomTheoryAttribute : TheoryAttribute
+    {
+        public A1200RomTheoryAttribute()
+        {
+            if (ConfiguredRomPath() is null)
+            {
+                Skip = $"Requires an A1200 Kickstart 3.0 ROM (39.106) in {A1200RomPathVariable}.";
+            }
+        }
+    }
+
+    [A1200RomTheory]
     [InlineData((int)MachineProfile.A1200AgaPal)]
     [InlineData((int)MachineProfile.A1200AgaNtsc)]
     public void Revision39106ReachesAnAnimatedEmptyDiskPrompt(int profileValue)
     {
-        if (!TryLoadRom(out var rom, out var path))
-        {
-            return;
-        }
-
+        var path = ConfiguredRomPath();
+        Assert.True(File.Exists(path), $"Set {A1200RomPathVariable} to an existing A1200 Kickstart 3.0 ROM.");
+        var rom = File.ReadAllBytes(path);
         Assert.True(rom.Length >= 16, "Kickstart ROM is too short to contain its resident metadata.");
         Assert.Equal(39, BigEndian.ReadUInt16(rom, 12, "Kickstart version"));
         Assert.Equal(106, BigEndian.ReadUInt16(rom, 14, "Kickstart revision"));
@@ -34,8 +44,7 @@ public sealed class A1200Kickstart30CorpusTests
         var boot = new AmigaBootController(machine);
         boot.StartKickstartRomBoot();
 
-        var timing = RasterTiming.For(machine.Options.Chipset.VideoStandard);
-        var frameCycles = timing.GetFrameCycles(timing.LongFrameLines);
+        long frameStart = 0;
         var pixels = new uint[machine.Bus.Display.Width * machine.Bus.Display.Height];
         var recentHashes = new Queue<ulong>();
         var observedProgramCounters = new HashSet<uint>();
@@ -44,12 +53,13 @@ public sealed class A1200Kickstart30CorpusTests
 
         for (var frame = 0; frame < maximumFrames; frame++)
         {
-            var frameStart = frame * frameCycles;
-            var frameStop = frameStart + frameCycles;
+            // Kickstart can change field length. Follow the same beam clock as live DMA.
+            var frameStop = machine.Bus.GetNextFrameStartCycle(frameStart);
             machine.Bus.Display.BeginPresentationFrame(
                 new PresentationFrameTarget(pixels), frameStart, frameStop);
             var result = boot.ContinueExecutionUntilCycle(frameStop, maxInstructions: 250_000);
             machine.Bus.Display.CompletePresentationFrame(frameStop);
+            frameStart = frameStop;
 
             Assert.Empty(result.Diagnostics);
             Assert.False(machine.Cpu.State.Halted);
@@ -78,29 +88,30 @@ public sealed class A1200Kickstart30CorpusTests
         Assert.Fail($"{profile} did not reach an animated empty-disk display within {maximumFrames} frames.");
     }
 
-    private static bool TryLoadRom(out byte[] rom, out string path)
+    private static string? ConfiguredRomPath()
+        => SelectRomPath(Environment.GetEnvironmentVariable(A1200RomPathVariable),
+            Environment.GetEnvironmentVariable(RomPathVariable),
+            Environment.GetEnvironmentVariable(RomVersionVariable));
+
+    private static string? SelectRomPath(string? dedicated, string? shared, string? version)
     {
-        rom = Array.Empty<byte>();
-        path = Environment.GetEnvironmentVariable(RomPathVariable) ?? string.Empty;
-        var version = Environment.GetEnvironmentVariable(RomVersionVariable);
-        if (string.IsNullOrWhiteSpace(path) && string.IsNullOrWhiteSpace(version))
+        if (!string.IsNullOrWhiteSpace(dedicated))
         {
-            return false;
+            return dedicated;
         }
 
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-        {
-            throw new InvalidOperationException($"{RomPathVariable} must name an existing Kickstart ROM.");
-        }
-
-        if (!string.Equals(version?.Trim(), "3.0", StringComparison.Ordinal))
-        {
-            throw new InvalidOperationException($"{RomVersionVariable} must be exactly '3.0'.");
-        }
-
-        rom = File.ReadAllBytes(path);
-        return true;
+        // Preserve the single-ROM configuration for standalone 3.0 runs.
+        return version?.Trim() is "3.0" or "30" ? shared ?? string.Empty : null;
     }
+
+    [Theory]
+    [InlineData("a1200", "a500", "3.1", "a1200")]
+    [InlineData("a1200", null, null, "a1200")]
+    [InlineData(null, "a1200", "3.0", "a1200")]
+    [InlineData(null, "a500", "3.1", null)]
+    [InlineData(null, null, null, null)]
+    public void SelectsOnlyCompatibleRomPaths(string? dedicated, string? shared, string? version, string? expected)
+        => Assert.Equal(expected, SelectRomPath(dedicated, shared, version));
 
     private static ulong HashFrame(ReadOnlySpan<uint> pixels)
     {
