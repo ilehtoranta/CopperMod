@@ -3711,6 +3711,9 @@ namespace CopperMod.Amiga.Bus
             }
 
             var target = ClassifyTarget(address);
+            // The 68040 fetches aligned longs. A six-byte gateway can start in
+            // either word, and its token continues into the next fetch.
+            var fetchGateway = IsHostGatewayFetchLong(address, accessKind);
             if (target == AmigaBusAccessTarget.ChipRam &&
                 TryReadExactCpuDataLong(address, ref cycle, out var causalChipValue))
             {
@@ -3754,7 +3757,7 @@ namespace CopperMod.Amiga.Bus
                 var fastValue = (sampleCustomAtGrantedCycle && target == AmigaBusAccessTarget.CustomRegisters) ||
                     target == AmigaBusAccessTarget.ChipRam
                     ? ReadRawLong(address, grantedCycle, secondWordCycle)
-                    : ReadRawLong(address);
+                    : fetchGateway ? ReadHostLong(address) : ReadRawLong(address);
                 if (target == AmigaBusAccessTarget.ChipRam)
                 {
                     RememberChipDataBusWord((ushort)(fastValue >> 16), grantedCycle, wasDma: false);
@@ -3770,7 +3773,7 @@ namespace CopperMod.Amiga.Bus
             var value = (sampleCustomAtGrantedCycle && target == AmigaBusAccessTarget.CustomRegisters) ||
                 target == AmigaBusAccessTarget.ChipRam
                 ? ReadRawLong(address, access.GrantedCycle, GetSecondWordCycle(access))
-                : ReadRawLong(address);
+                : fetchGateway ? ReadHostLong(address) : ReadRawLong(address);
             if (target == AmigaBusAccessTarget.ChipRam)
             {
                 RememberChipDataBusWord((ushort)(value >> 16), access.GrantedCycle, wasDma: false);
@@ -4353,6 +4356,13 @@ namespace CopperMod.Amiga.Bus
             if ((uint)(byteCount - 1) > uint.MaxValue - address)
             {
                 return false;
+            }
+
+            // An aligned 68040 fetch may include a padding word beside the gateway.
+            if (byteCount == 4 && (address & 3) == 0 &&
+                IsHostGatewayFetchLong(address, accessKind))
+            {
+                return true;
             }
 
             if (byteCount > 0x0100_0000)
@@ -6293,6 +6303,10 @@ namespace CopperMod.Amiga.Bus
 
             return cia.ReadRegister(ciaRegister);
         }
+
+        private bool IsHostGatewayFetchLong(uint address, AmigaBusAccessKind accessKind)
+            => accessKind == AmigaBusAccessKind.CpuInstructionFetch &&
+                (TryReadHostTrapStubByte(address, out _) || TryReadHostTrapStubByte(address + 2, out _));
 
         private bool TryReadHostTrapStubByte(uint address, out byte value)
         {

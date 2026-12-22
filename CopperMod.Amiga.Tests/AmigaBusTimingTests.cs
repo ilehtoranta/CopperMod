@@ -10649,6 +10649,25 @@ public sealed class AmigaBusTimingTests
 		Assert.Equal(customByte.GrantedCycle, write.Cycle);
 	}
 
+	[Theory]
+	[InlineData(0u)]
+	[InlineData(2u)]
+	public void LongInstructionFetchSeesGatewayAcrossAlignedReads(uint offset)
+	{
+		const uint address = 0x00F08200;
+		var bus = new AmigaBus();
+		bus.RegisterHostGateway(address + offset, _ => { });
+		long cycle = 0;
+		for (uint i = address; i < address + 8; i += 4)
+		{
+			Assert.True(bus.IsCpuPhysicalAddressMapped(i, 4, AmigaBusAccessKind.CpuInstructionFetch));
+			var expected = bus.ReadLong(i);
+			Assert.NotEqual(0u, expected);
+			Assert.Equal(expected, bus.ReadLong(i, ref cycle, AmigaBusAccessKind.CpuInstructionFetch));
+			Assert.Equal(0u, bus.ReadLong(i, ref cycle, AmigaBusAccessKind.CpuDataRead));
+		}
+	}
+
 	[Fact]
 	public void AmigaBusClassifiesCpuAccessTargetsForArbitration()
 	{
