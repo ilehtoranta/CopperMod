@@ -44,16 +44,29 @@ public sealed class KickstartRomCyberGraphicsCorpusTests
 		Assert.Equal(boot.CyberGraphics.LibraryBase, cpu.State.D[0]);
 	}
 
-	[Theory]
+	public sealed class CyberGraphicsRomTheoryAttribute : TheoryAttribute
+	{
+		public CyberGraphicsRomTheoryAttribute()
+		{
+			if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(RomPathVariable)) &&
+				string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(RomVersionVariable)))
+			{
+				Skip = $"Set {RomPathVariable} and {RomVersionVariable} to run the real-ROM probe.";
+			}
+		}
+	}
+
+	[CyberGraphicsRomTheory]
 	[InlineData(true)]
 	[InlineData(false)]
 	public void CyberGraphicsOpenLibraryProbeIsAvailableToRealKickstart(bool liveDma)
 	{
-		if (!TryLoadConfiguredRom(out var rom, out var version, out var description))
-		{
-			return;
-		}
-		_output.WriteLine($"CGX OpenLibrary corpus probe: {description}");
+		var (rom, version) = LoadConfiguredRom();
+		var major = BigEndian.ReadUInt16(rom, 12, "Kickstart version");
+		var revision = BigEndian.ReadUInt16(rom, 14, "Kickstart revision");
+		var description = $"Kickstart {major}.{revision}, live DMA={liveDma}";
+		_output.WriteLine(description);
+		Assert.Equal(version == KickstartVersion.Kickstart31 ? 40 : 39, major);
 
 		using var machine = new Machine(MachineOptions
 			.ForProfile(MachineProfile.A500Pal512KBoot)
@@ -70,13 +83,16 @@ public sealed class KickstartRomCyberGraphicsCorpusTests
 			boot.ContinueExecution(200_000);
 			if (state.D[7] == CompletionMarker && machine.Bus.ReadWord(state.ProgramCounter) == 0x60FE)
 			{
-				Assert.NotEqual(0u, boot.CyberGraphics.LibraryBase);
-				Assert.Equal(boot.CyberGraphics.LibraryBase, state.D[0]);
+				var library = boot.CyberGraphics;
+				_output.WriteLine($"OpenLibrary returned D0={state.D[0]:X8}, installed base={library.LibraryBase:X8}, open count={library.OpenCount}.");
+				Assert.NotEqual(0u, library.LibraryBase);
+				Assert.Equal(library.LibraryBase, state.D[0]);
+				Assert.True(library.OpenCount > 0, "CyberGraphX has no open reference after OpenLibrary.");
 				return;
 			}
 		}
 
-		Assert.Fail($"CyberGraphX probe did not finish with {description}. PC={state.ProgramCounter:X8}, D0={state.D[0]:X8}");
+		Assert.Fail($"CyberGraphX probe did not finish with {description}. PC={state.ProgramCounter:X8}, D0={state.D[0]:X8}, D7={state.D[7]:X8}, base={boot.CyberGraphics.LibraryBase:X8}, halted={state.Halted}");
 	}
 
 	internal static AmigaDiskImage CreateCyberGraphicsOpenLibraryProbeAdf()
@@ -107,19 +123,16 @@ public sealed class KickstartRomCyberGraphicsCorpusTests
 		return AmigaDiskImage.FromAdfBytes(data, "cgx-openlibrary-probe.adf");
 	}
 
-	private static bool TryLoadConfiguredRom(out byte[] rom, out KickstartVersion version, out string description)
+	private static (byte[] Rom, KickstartVersion Version) LoadConfiguredRom()
 	{
-		rom = Array.Empty<byte>();
-		version = KickstartVersion.Kickstart13;
-		description = string.Empty;
 		var path = Environment.GetEnvironmentVariable(RomPathVariable);
 		var versionValue = Environment.GetEnvironmentVariable(RomVersionVariable);
 		if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(versionValue))
 		{
-			return false;
+			throw new InvalidOperationException($"Set both {RomPathVariable} and {RomVersionVariable} for the CyberGraphX probe.");
 		}
 
-		version = versionValue.Trim() switch
+		var version = versionValue.Trim() switch
 		{
 			"3.0" or "30" => KickstartVersion.Kickstart30,
 			"3.1" or "31" => KickstartVersion.Kickstart31,
@@ -127,9 +140,7 @@ public sealed class KickstartRomCyberGraphicsCorpusTests
 				$"{RomVersionVariable} must be 3.0 or 3.1 because CyberGraphX requires Kickstart 3.0 or newer; received '{versionValue}'.")
 		};
 
-		rom = File.ReadAllBytes(path);
-		description = $"Kickstart {versionValue.Trim()} ({path})";
-		return true;
+		return (File.ReadAllBytes(path), version);
 	}
 
 	private static void WriteWord(byte[] target, ref int offset, ushort value)
